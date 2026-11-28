@@ -1293,7 +1293,7 @@ pub(crate) fn targets(this: This, color: &[u64], depth: u64) {
         // the target, not the whole array (Metal's depth attachment renders into one layer).
         let depth = depth_record.and_then(|r| t.dsv_target_of(r));
         if tracing_targets() {
-            trace_depth_target(&depth_record, depth_key);
+            trace_depth_target(&depth_record, depth.is_some());
         }
         l.target_keys = views.iter().flatten().map(|r| r.resource as usize).chain(depth_key).collect();
         // A view the host cannot make keeps its slot: binding the rest would move every later
@@ -1337,43 +1337,97 @@ pub(crate) fn targets(this: This, color: &[u64], depth: u64) {
 }
 
 /// `VICTORY_TRACE_TARGETS=1`: the first distinct depth attachments bound, with the subresource
-/// their view asks for, so a view of one array slice is told from a whole-array binding.
+/// their view asks for, so a view of one array slice is told from a whole-array binding. A depth
+/// view description is `[format, view dimension, flags, mip, first slice, slice count]`.
 #[cfg(target_os = "macos")]
-fn trace_depth_target(
-    record: &Option<crate::descriptor::RtvRecord>,
-    key: Option<usize>,
-) {
+fn trace_depth_target(record: &Option<crate::descriptor::RtvRecord>, made: bool) {
     use std::collections::HashSet;
     use std::sync::Mutex;
-    static SEEN: Mutex<Option<HashSet<(usize, u32, u32, u32)>>> = Mutex::new(None);
+    static SEEN: Mutex<Option<HashSet<(usize, [u32; 6])>>> = Mutex::new(None);
     let Some(record) = record else { return };
     let (words, described) = record.words();
     let at = record.resource as usize;
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     let seen = seen.get_or_insert_default();
-    if seen.len() >= 64 || !seen.insert((at, words[1], words[2], words[3])) {
+    if seen.len() >= 64 || !seen.insert((at, words)) {
         return;
     }
     let info = crate::resource::texture_info(record.resource);
-    let (w, h, layers, mips, flags) = info.as_ref().map_or((0, 0, 0, 0, 0), |i| {
-        (i.width, i.height, i.depth_or_layers, i.layout.mips.len().max(1), i.flags)
+    let (w, h, layers, mips, samples, flags) = info.as_ref().map_or((0, 0, 0, 0, 0, 0), |i| {
+        (
+            i.width,
+            i.height,
+            i.depth_or_layers,
+            i.layout.mips.len().max(1),
+            i.layout.desc.samples,
+            i.flags,
+        )
     });
-    let made = key.is_some();
     tracing::info!(
         at = format!("{at:#x}"),
         described,
         ?words,
         format = words[0],
         view_dimension = words[1],
-        mip = words[2],
-        slice = words[3],
+        view_flags = words[2],
+        mip = words[3],
+        slice = words[4],
+        slices = words[5],
         w,
         h,
         layers,
         mips,
+        samples,
         flags,
         made,
         "depth attachment"
+    );
+}
+
+/// `VICTORY_TRACE_TARGETS=1`: why a view of a title texture could not be made, once per distinct
+/// view. A pass binding one is refused as a whole and warns once without saying which view failed.
+#[cfg(target_os = "macos")]
+pub(crate) fn trace_no_target(
+    record: crate::descriptor::RtvRecord,
+    info: &crate::native::textures::TextureInfo,
+    why: &str,
+) {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    static SEEN: Mutex<Option<HashSet<(usize, [u32; 6], u32, u32, u32)>>> = Mutex::new(None);
+    if !tracing_targets() {
+        return;
+    }
+    let (words, _) = record.words();
+    let at = record.resource as usize;
+    let key = (
+        at,
+        words,
+        info.depth_or_layers,
+        info.layout.mips.len().max(1) as u32,
+        info.layout.desc.samples,
+    );
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = seen.get_or_insert_default();
+    if seen.len() >= 64 || !seen.insert(key) {
+        return;
+    }
+    tracing::warn!(
+        at = format!("{at:#x}"),
+        why,
+        ?words,
+        format = words[0],
+        view_dimension = words[1],
+        view_flags = words[2],
+        mip = words[3],
+        slice = words[4],
+        slices = words[5],
+        w = info.width,
+        h = info.height,
+        layers = info.depth_or_layers,
+        mips = info.layout.mips.len().max(1),
+        samples = info.layout.desc.samples,
+        "a target view the host cannot make"
     );
 }
 
