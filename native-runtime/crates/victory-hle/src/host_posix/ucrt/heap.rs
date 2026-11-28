@@ -287,4 +287,70 @@ mod tests {
         assert_eq!(unsafe { z.cast::<u8>().read() }, 0);
         free(z);
     }
+
+    /// The title's heap under the load the game puts on it: eight threads, blocks of 16 B to
+    /// 64 KiB, mostly small, allocating, reallocating and freeing. A measurement, not a check.
+    ///
+    /// `cargo test --release -p victory-hle --target x86_64-apple-darwin --
+    /// --ignored bench_the_title_heap --nocapture`
+    #[test]
+    #[ignore = "a measurement, not a check: run it by name with --release"]
+    fn bench_the_title_heap() {
+        for threads in [1usize, 8] {
+            let wall = std::time::Instant::now();
+            std::thread::scope(|s| {
+                for t in 0..threads as u64 {
+                    s.spawn(move || bench_one_thread(t));
+                }
+            });
+            let ns = wall.elapsed().as_nanos() as f64 / (BENCH_OPS * threads) as f64;
+            println!("title heap: {threads} thread(s): {ns:.1} ns/op");
+        }
+    }
+
+    /// Blocks per op, and the operations each thread of [`bench_the_title_heap`] does.
+    const BENCH_OPS: usize = 500_000;
+    const BENCH_SLOTS: usize = 64;
+
+    /// A game-like size mix: mostly small, a few large (16 B to 64 KiB).
+    fn bench_size(r: u64) -> usize {
+        match r % 10 {
+            0..=6 => 16 << (r / 10 % 5),   // 16 B to 256 B
+            7..=8 => 256 << (r / 10 % 4),  // 256 B to 2 KiB
+            _ => 4096 << (r / 10 % 5),     // 4 KiB to 64 KiB
+        }
+    }
+
+    fn bench_one_thread(thread: u64) {
+        let mut state = 0x2545_f491_4f6c_dd1d ^ (thread + 1);
+        let mut slots = [std::ptr::null_mut::<c_void>(); BENCH_SLOTS];
+        for _ in 0..BENCH_OPS {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let slot = (state as usize) & (BENCH_SLOTS - 1);
+            let n = bench_size(state >> 12);
+            match (state >> 40) % 10 {
+                // Churn: free what was there, then allocate again.
+                0..=5 => {
+                    free(slots[slot]);
+                    slots[slot] = malloc(n);
+                }
+                6 => slots[slot] = realloc(slots[slot], n),
+                // Free and leave the slot empty.
+                7..=8 => {
+                    free(slots[slot]);
+                    slots[slot] = std::ptr::null_mut();
+                }
+                // A zeroed block, as the title's pools are.
+                _ => {
+                    free(slots[slot]);
+                    slots[slot] = calloc(1, n);
+                }
+            }
+        }
+        for p in slots {
+            free(p);
+        }
+    }
 }
