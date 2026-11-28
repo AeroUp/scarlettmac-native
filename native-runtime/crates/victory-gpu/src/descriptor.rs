@@ -1177,14 +1177,6 @@ pub(crate) mod tests {
         assert_eq!(slice.native_dsv_range(6, 1, 1), Some((0, 3, 1)));
         assert_eq!(slice.native_dsv_subresource(Tex2d, 3, 1, 1), None, "slice 3 of three layers");
         assert_eq!(slice.native_dsv_subresource(Tex3d, 6, 1, 1), None, "not a 2D resource");
-        // A read-only depth view's flags are not its mip: the light passes bind
-        // D3D12_DSV_FLAG_READ_ONLY_DEPTH (1) and both bits (3) over mip 0 of one-mip textures.
-        let read_only = explicit([20, 3, 1, 0, 0, 0]);
-        assert_eq!(read_only.native_dsv_subresource(Tex2d, 1, 1, 1), Some((0, 0)));
-        assert_eq!(read_only.native_dsv_range(1, 1, 1), Some((0, 0, 1)));
-        let both = explicit([20, 3, 3, 0, 0, 0]);
-        assert_eq!(both.native_dsv_subresource(Tex2d, 1, 1, 1), Some((0, 0)));
-        assert_eq!(both.native_dsv_range(1, 1, 1), Some((0, 0, 1)));
         // The sun's cascades bind one slice of a three-layer array, the first included.
         assert_eq!(explicit([55, 4, 0, 0, 0, 1]).native_dsv_subresource(Tex2d, 3, 1, 1), Some((0, 0)));
         assert_eq!(explicit([55, 4, 0, 0, 2, 1]).native_dsv_subresource(Tex2d, 3, 1, 1), Some((0, 2)));
@@ -1207,6 +1199,37 @@ pub(crate) mod tests {
         // 1D forms number 1 and 2.
         assert_eq!(explicit([53, 1, 0, 0, 0, 0]).native_dsv_subresource(Tex1d, 1, 1, 1), Some((0, 0)));
         assert_eq!(explicit([53, 2, 0, 1, 1, 1]).native_dsv_range(2, 2, 1), Some((1, 1, 1)));
+    }
+
+    /// A read-only depth view keeps its mip: the flags word is not the mip. The light passes bind
+    /// the world's depth texture read-only (`D3D12_DSV_FLAG_READ_ONLY_DEPTH` 1, both bits 3) over
+    /// mip 0, and reading the flags as the mip named a mip the one-mip texture does not have.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_read_only_depth_view_keeps_its_mip() {
+        use super::{DSV_TAG, RtvRecord};
+        use victory_formats::texture::Dimension::Tex2d;
+
+        let explicit = |desc| RtvRecord {
+            tag: DSV_TAG,
+            described: 1,
+            resource: std::ptr::null(),
+            desc,
+        };
+        // The words the runtime log showed for 1280x720, one layer, one mip: the read-only flags
+        // over mip 0. Reading them as the mip named mip 1 and mip 3 of a one-mip texture.
+        for flags in [1, 3] {
+            let view = explicit([20, 3, flags, 0, 0, 0]);
+            assert_eq!(view.native_dsv_subresource(Tex2d, 1, 1, 1), Some((0, 0)), "flags {flags}");
+            assert_eq!(view.native_dsv_range(1, 1, 1), Some((0, 0, 1)), "flags {flags}");
+        }
+        // Flags and a mip together: the mip is still the fourth word, of a two-mip texture.
+        for flags in [0, 1, 3] {
+            let mip = explicit([20, 3, flags, 1, 0, 0]);
+            assert_eq!(mip.native_dsv_subresource(Tex2d, 1, 2, 1), Some((1, 0)), "flags {flags}");
+        }
+        // A mip the texture does not have is still refused, whatever the flags say.
+        assert_eq!(explicit([20, 3, 3, 1, 0, 0]).native_dsv_subresource(Tex2d, 1, 1, 1), None);
     }
 
     /// Work to run while `make_read` makes the textures of a read slot (the
