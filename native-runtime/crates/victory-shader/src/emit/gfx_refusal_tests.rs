@@ -3407,10 +3407,15 @@ fn a_mask_join_of_a_saved_mask_and_other_data_stays_refused() {
 /// A wave64 mesh program of `threads` lanes with one table root at user-data dword 8, through
 /// `lower` as the native host runs it.
 fn lower_ms(words: &[u32], threads: u32) -> Result<Lowered, ShaderError> {
+    lower_ms_wave(words, threads, true)
+}
+
+/// [`lower_ms`] for a program of either wave size.
+fn lower_ms_wave(words: &[u32], threads: u32, wave64: bool) -> Result<Lowered, ShaderError> {
     use crate::native::{MeshIo, RootParam, RootType, VsOutput};
     let native = NativeProgram {
         stage: HwStage::Ms,
-        wave64: true,
+        wave64,
         vgprs: 16,
         layout: vec![RootParam {
             root: RootType::Table,

@@ -618,6 +618,11 @@ impl Shader {
         // The flags of what lowering made, as the module writes it: what only
         // unread values or never-taken edges used is not written.
         let uses = self.m.uses_with_plan(&plan);
+        // `VICTORY_STATS=1`: the DXIL's size and how many `select`s a lane guard cost, for the
+        // corpus measurements of docs/native-host.md, "Guarded writes".
+        if std::env::var_os("VICTORY_STATS").is_some() {
+            eprintln!("stats: selects={}", self.m.selects);
+        }
         self.finish_with_metadata(ud_size, uses, |m| m.write_with_plan(plan))
     }
 
@@ -973,6 +978,10 @@ impl Shader {
         self.m.named_md("dx.entryPoints", vec![entry]);
 
         let bitcode = write_bitcode(&self.m);
+        // `VICTORY_STATS=1`: the bitcode's size beside the `select` count (`finish`, above).
+        if std::env::var_os("VICTORY_STATS").is_some() {
+            eprintln!("stats: bytes={}", bitcode.len());
+        }
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());
         dxil.extend((((24 + bitcode.len()) / 4) as u32).to_le_bytes());

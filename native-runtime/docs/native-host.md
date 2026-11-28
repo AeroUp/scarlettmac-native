@@ -329,9 +329,61 @@ The window carries a dark translucent panel in its top-left corner with live fig
   blocks of 1 MiB or more and the rest. Beside it, `host structures` lists the host's maps by
   entries and by the size of an entry, largest first (`NativeHost::structure_report` plus the
   title's own), because the 912 MiB was 236 MiB of shader containers and 147 MiB of DXIL and some
-  530 MiB nothing named: that line names the per-entry descriptor-heap maps (`mirrored` 12 bytes a
-  record, `title_views` 24, `images` 8 an entry and 4 dwords a texture), the texture copies and
-  the budget's names, without allocating anything to do it. Of the same run's process malloc
+  530 MiB nothing named: that line names the per-entry descriptor-heap maps (`images` 8 an entry
+  and 4 dwords a texture), the texture copies and the budget's names, without allocating anything
+  to do it. **The per-entry records are slot vectors now** (`list::Slots`): a heap's entries are
+  numbered `0..count` and a world heap has 112,000 of them, so `mirrored` and `title_views` are
+  indexed by slot — a 12-byte record in 13 bytes an entry, where std's hash table charged about 40
+  (key, value, a control byte, at most 7/8 full) — and `host structures` reports their real bytes.
+  Test: `a_slots_record_per_heap_slot_costs_what_it_holds`.
+  **A kept shader container is a mapping of the cache's file (29 November).** A run holds the
+  container of every distinct vertex and pixel shader it registers (a rectangle-list draw
+  translates a vertex program again, an integer colour target a pixel program): 21,600 of them,
+  236 MiB in the run of 16:47, all of it dirty anonymous memory for bytes that never change.
+  `Shader::new` writes each container to `<cache>/native-shaders/containers/<two hex>/<hash>`
+  (hash = the container's own blake3 prefix, so one file per content, written through a temporary
+  name and a rename) and keeps `pipeline::Container::Mapped` — a window of that file — so the pages
+  are clean and file-backed and `containers_mib` counts only what is still owned. A file that is
+  not these bytes (cut, or another build's) is not served: the host keeps its own copy. The folder
+  is the shader cache's, so `VICTORY_NO_SHADER_CACHE=1` turns it off with the rest. Test:
+  `a_kept_container_is_mapped_from_the_shader_cache`.
+  **How much of the title's pool is resident (29 November).** `title_resident_mib` and
+  `title_mapped_mib` on the memory line are `mem::resident_bytes` (`mincore`) summed over the
+  pools' own mappings, and the bytes the title maps: the second is `title_pools_mib`'s own count,
+  the first says how much of it the system actually holds. A page the host *reads* faults in (the
+  scanner's rounds read every watched texture whole) and a fresh anonymous page is dirty, so a
+  `title_resident_mib` that follows the mapped figure up is the host's own reading pulling in pages
+  the title never wrote — the measurement to make before any code stops touching them. Tests:
+  `resident_bytes_counts_the_pages_the_system_holds`,
+  `the_pools_residency_counts_mapped_and_resident_bytes`.
+  **The scanner leaves untouched pages alone (29 November).** The scanner hashes every watched
+  texture whole, round after round, and a read of a page nobody has written faults it in — a fresh
+  anonymous page, which counts as dirty — so a stream of textures could be made resident page by
+  page by the host's own reading. `textures::read_scanned` asks `mem::content_pages` (`mincore`)
+  for the 16 KiB pages of each MiB window first and reads only the pages that **hold content**; a
+  page the title has not written reads as zeros, which is what it holds, and a page it writes later
+  holds content, so the next round reads it. "Holds content" is `page_has_content`: `mincore`
+  reports *only* `MINCORE_ANONYMOUS` (0x80) for an untouched anonymous page — measured on this
+  macOS — and any other bit (`INCORE` 0x1, `REFERENCED` 0x2, `MODIFIED` 0x4, `*_OTHER` 0x8/0x10,
+  `PAGED_OUT` 0x20, `COPIED` 0x40) means the page has bytes, **including one paged out or in the
+  compressor**, which reports `MINCORE_PAGED_OUT` and not `MINCORE_INCORE`; the first version of
+  this checked only `MINCORE_INCORE` and would have read a swapped page as zeros, so the scanner
+  would have hashed zeros for a texture with content and the next upload would have made it black
+  under exactly the pressure that pages it out. A range `mincore` refuses (a hole, or memory no pool
+  maps) is read the way a submission reads it. Tests:
+  `the_scanner_does_not_touch_pages_the_title_never_wrote` (the page written reads as written, the
+  two beside it as zeros, and neither becomes resident) and
+  `only_a_page_with_nothing_but_the_anonymous_bit_is_empty` (every other bit counts as content,
+  plus the measured untouched/written pair). **The unit is the 16 KiB host page**
+  (`mem::HOST_PAGE`), not the process's page size: an x86-64 process under Rosetta asks
+  `getpagesize` for 4 KiB, while the kernel tracks residency in 16 KiB blocks and `mincore`
+  answers four bytes a block — writing one 4 KiB page makes its whole block count. `content_pages`
+  asks in host pages (four system pages a block, any of them content making the block content) and
+  refuses a range that does not start on one, which the caller then reads as before. The scanner's
+  windows are host pages already. The tests say so: a block written reads as written and the blocks
+  beside it as zeros, and the *empty* mapping's read is the evidence that a page is not faulted in —
+  what the kernel does to a written block's neighbours (it faults in blocks around it under
+  Rosetta) is not asserted. Of the same run's process malloc
   (619 MiB dirty at 2 minutes) 324 MiB was `Malloc Large (empty)` in vmmap: freed large blocks the
   zone kept, and the texture sync was the churn — one read buffer per thread per submission, sized
   to a texture and freed at the end of it. `textures::prepare` now takes its buffers from a pool
@@ -850,6 +902,16 @@ read them, so the join saw no value on that edge and was refused as "a join of m
 values" (`801407880d74a2cd`, 179 draws). Over the corpus 6 more translate, none regress and no
 output changes. Test: `gfx_refusal_tests::a_join_of_a_root_constant_and_a_value_is_a_number`.
 
+A join can bring another join of the same register (a loop's mask joined with the join that
+reaches it): that inner join is a mask on every path, so the outer one is that mask on the lanes
+of the edge that brings it, whatever another edge's mask is (`structure::mask_names_value`).
+Where the outer join's edge has no value of its own (a mask read as data a mesh program cannot
+number), the inner join's boolean is what the edge holds. Refused as "a lane-mask join of an
+untracked mask: a value the translation could not make" `b94321581f232286` (673 draws of the 27
+November run; 123 in the run of 28 November). Over the corpus 27 more translate, none regress
+and no output changes. Test:
+`structure::tests::a_mask_naming_the_edges_own_value_is_that_value`.
+
 In a mesh shader, a uniform branch can skip a block that replaces a scalar mask with a
 vector compare result. At the join each mesh thread uses its group index modulo the console
 wave size to read its bit. Wave64 takes lanes 32–63 from the high dword on the same edge.
@@ -915,7 +977,31 @@ that translated before refuses now. New tests:
 `an_exec_phi_read_as_data_is_the_join_of_the_edges_execs` and
 `a_64_bit_swap_in_a_32_lane_program_numbers_each_dword`.
 
-## Liveness of phi edges: a bound on the paths walked
+## Guarded writes: what a lane guard costs
+
+A VGPR write under a lane guard is a `select(guard, made, old)` per write
+(`Lower::write_placed`), and in the title's big compute programs those selects are about 40% of
+the DXIL (Metal's pipeline compile time tracks metallib size; an outside measurement on a
+120k-instruction compute shader dropped it from 820 to 491 KB and its compile from 2.9 to 0.8 s
+by removing them for timing). Measured here: of the 396 shaders a reference run bound, 146,800
+selects over 10.6 MB of bitcode (27.4 KB and 371 selects each; the largest has 8,277).
+`VICTORY_STATS=1` prints `stats: selects=` and `stats: bytes=` per translation, which is how a
+sweep counts them (the switch only reports; `TRANSLATION_SWITCHES` does not key the cache on it).
+
+What cannot be skipped without thinking:
+
+* A guard that holds for every lane entering the block (`bools.meet(&[(reach, true), (guard,
+  false)])` empty) needs no select, but a guard made *inside* the block by `s_and_saveexec` is
+  exactly the case where lanes outside it also enter, so this proves nothing for the selects
+  that matter; on the bound sample it skips none.
+* One branch per run of writes under the same guard (`begin_guarded`, already used for stores)
+  replaces N selects with a branch and a phi per register read afterwards, but a whole-wave
+  section's values (`wave::Section`, `section_lanes`) are shapes of the section's own
+  instruction list: wrapping instructions after a section in a branch and phis makes
+  `wave::tests::wave64_single_lane_and_salu_reductions_lower_while_partial_lanes_stay_refused`
+  translate (the phi hides a value the section proved partial), so the merge has to stop at
+  section boundaries *and* at values the section left. Not done yet.
+
 
 `Lower::live_edges` decides which incoming edges of a join can bring a value to a read: it walks back from the read phis, carrying the last four branch conditions a lane took (`MAX_KNOWN`), and an edge is dead if they contradict. It kept every distinct set of conditions it had walked a phi with and compared each new one with all of them. Six of the title's pixel shaders (`0c138380aac06bee`, `1dc240e3ad667c4a`, `3b005093d9f023ac`, `6569ab9190d883bc`, `b84cdfce7b2dcc1e`, `cf5c1203d7f09fa0`) are branchy enough that a phi gathered thousands of sets (150 phis, 3,520 sets on one after 32,768 steps) and the translation never finished. Once the root-view and descriptor changes of late November let these shaders get that far, the world frame's pipeline of vertex `fd0cfdb9141c858c` and pixel `b84cdfce7b2dcc1e` stopped every run: the thread making it waited on the translation under the title lock, nothing else logged but the audio thread, and the title's watchdog fired 30 s later (+120-133 s, warm or cold). Now a phi walked with 64 sets (`MAX_PATHS`) is walked once more knowing nothing, which covers every later set; knowing less only keeps more edges live (a refusal at worst, never wrong code), as the existing rule of four conditions already does. Over the 12,279 containers one run translated (dumped to a scratch folder, translated offline by the `guess` example, arm64 release), the six now finish in 2 s each (two translate, four are refused for a lane mask read as data) and the other 12,273 give byte-identical results; the slowest translation is a compute shader of 10-11 s, before and after. Test: `emit::lower::tests::liveness_through_joins_of_many_conditions_ends` (six joins of twelve branches each: 0.02 s, 80 s without the bound).
 
@@ -940,6 +1026,20 @@ Lockstep makes control flow uniform across the group because the group is one co
 * **Where it runs.** Only after a refusal, as lockstep runs today, so nothing that translates now changes. The static check `lockstep::split_branch` generalises: a branch is convertible when its condition is a per-lane mask computable from uniform or per-lane data; a branch on a scalar a vector instruction writes per lane (waterfall first-lane reads) stays refused unless the value is wave-uniform.
 * **Cost bound (guess).** Groups of at most 4 console waves (256 threads on a 32-lane host): Metal threadgroups allow up to 1024 threads, but each predicated arm costs every thread, and the exchange tree grows with W; beyond the bound, refuse as today. Both arms running is the main cost for unbalanced branches — measure on the corpus before raising the bound.
 * **Open:** the current count of multi-wave refusals (the 74 was measured 27 November; a fresh `VICTORY_DUMP_REFUSED` corpus sweep answers it, #282), and whether any of them branch on per-lane scalars (those stay refused even under predication).
+* **The case to start from (28 November).** The corpuses' biggest refusal of this class is
+  `ab95b63f73b77253`: wave64 compute, `numthreads(16,16,1)` — four console waves a group, so
+  lockstep cannot run it — refused as "a cross-lane operation between host waves in divergent
+  code" at 0x19c4, and 182 pipelines of a run bind its output (suspected of writing GPU-built
+  vertex data). Its cross-lane operations are the `v_readfirstlane_b32` of the waterfall loops
+  around its scalar buffer loads (`f4081404 … s_load_dwordx4` after them), not a `ds_bpermute`:
+  each console wave's first lane differs, so a group of eight host waves must exchange the first
+  lane per wave through LDS with the barriers the divergent region does not reach. The smallest
+  piece to land first is the *predication* of one such region: a branch on a per-lane condition
+  whose arms hold only register writes (no waterfall read) becomes both arms straight-line with
+  the writes predicated (the selects `Lower::write_placed` already makes), so every thread
+  reaches the barrier; the boundary is already pinned by
+  `emit::gfx_refusal_tests::divergent_readlane_in_a_two_wave_group_is_refused` (128 threads, still
+  refused until the exchange is group-wide).
 
 ## Console pipeline descriptions (device slots 0x1c8 and 0x218)
 
@@ -1123,6 +1223,20 @@ constraint there (`tex_deferred` 0 to 9 submissions a frame), and 25.8% of the r
 dropped for pipelines not made (`no_pipeline`), which the title pays for twice (recorded, then
 dropped). What remains is the resident set: 17.5 GB asked of residency at the end
 (`residency sets emptied sets=5 mb=17507`).
+
+**No residency sets at all as the control (`VICTORY_METAL_RESIDENCY_SETS=0`, 28 November).** Run
+`20261128-154609-iG3imu` (18 GiB M3 Pro, otherwise as `wdog6`) held the best in-world frame time of
+any run so far, 1.30 s median (0.77 fps, against 0.17 to 0.34 fps with the sets), at the highest
+swap (5,087 MB median, 6,983 MB peak, against 4,051): 327,749 `useResource` calls for the run name
+what the sets used to. It still ended at the watchdog, and the stall report shows how: `no_frame_for`
+15.7 s and then 15.2 s with no scope active (`scopes=Some([])`), the render thread's host phase
+`encoding command lists (host lock)`, then the fail-fast store at `image+0x23cf683`. So the last
+minute was a frame whose encode held the lock, every other title thread asleep in `Sleep` (the dump
+names one host function from 30 call sites), and the title's own heartbeat -- not the word at
+`image+0x971fb8`, which never changes in this build, so the monitor's `heartbeat_unchanged_for` is
+not to be trusted -- went 30 s without an update. Both directions are now measured: the sets cost
+frame time and buy swap back; the per-command-buffer form (`=cb`) is what should keep the frame time
+without pinning the pools.
 
 **Where the pools are not pinned, they ride with each command buffer (28 November).** The pool set
 is every range of title memory a submission touches -- the whole 7.6 GiB on Series S -- joined to

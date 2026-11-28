@@ -223,6 +223,9 @@ pub(crate) struct Module {
     /// Structures chosen between by a condition: `(cond, other)` by the
     /// one taken where `cond` holds. [`Module::extract`] chooses the field.
     pub chosen: Map<V, (V, V)>,
+    /// `select`s made ([`Module::select`]): what a lane guard costs per write,
+    /// reported by `VICTORY_STATS` (docs/native-host.md, "Guarded writes").
+    pub selects: usize,
 }
 
 impl Module {
@@ -415,6 +418,7 @@ impl Module {
         self.push(block, t, Op::Cmp(pred, a, b))
     }
     pub fn select(&mut self, block: usize, c: V, t: V, f: V) -> V {
+        self.selects += 1;
         let ty = self.type_of(t);
         self.push(block, ty, Op::Select(c, t, f))
     }

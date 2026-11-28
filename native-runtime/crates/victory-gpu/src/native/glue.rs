@@ -3160,7 +3160,7 @@ fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool) -> Option<b
                     seen.push(key);
                     let wraps: Vec<(usize, u64, u64)> = views
                         .iter()
-                        .map(|(&i, &(a, l, _))| (i, a, l))
+                        .map(|(i, &(a, l, _))| (i, a, l))
                         .take(8)
                         .collect();
                     tracing::info!(
@@ -4143,6 +4143,13 @@ pub struct MemoryParts {
 /// The host's own bookkeeping by structure, as `(name, entries, bytes)`, largest first: what the
 /// memory line's `rust_heap_mib` is made of beyond the shader containers and DXIL
 /// ([`NativeHost::structure_report`]).
+/// The title's mapped bytes and its pools' resident bytes (`PoolTable::residency`), for the memory
+/// line: `(mapped, resident)`.
+#[cfg(target_os = "macos")]
+pub fn title_residency() -> (u64, u64) {
+    with_title(|t| t.host.memory().residency()).unwrap_or((0, 0))
+}
+
 pub fn structure_report() -> Vec<(&'static str, usize, usize)> {
     with_title(|t| {
         let mut out = t.host.structure_report();

@@ -66,7 +66,7 @@ pub type Host = host::NativeHost<victory_metal::metal::Metal>;
 pub use glue::{
     FramePacing, MemoryParts, create_layer, draws, frame_pacing, frames_presented, gpu_busy_nanos,
     last_frame, last_frame_size, memory_parts, pool_observer, pools, render_target_shapes, set_event_hook,
-    set_caller_hook, set_layer, shader_stats, structure_report, texture_budget_bytes,
+    set_caller_hook, set_layer, shader_stats, structure_report, texture_budget_bytes, title_residency,
 };
 
 /// Frames presented so far, read without the host's lock: a stall report must not wait behind the

@@ -478,6 +478,21 @@ pub struct Structured {
     pub lockstep: bool,
 }
 
+/// Whether every atom of `m` is uniform or the join of `v` itself: a mask the structurisation
+/// knows only as the register's own value, which is what a join edge bringing `v` holds. Such a
+/// mask is that register's lane function on the lanes of the edge that brings `v`, whatever
+/// another edge's mask is. A value no join names (an opaque mask) keeps the path its number
+/// takes.
+pub(crate) fn mask_names_value(bools: &Bools, m: Bool, v: Value) -> bool {
+    let support = bools.support(m);
+    support.iter().any(|a| matches!(a, Atom::Phi(_)))
+        && support.iter().all(|a| match a {
+            Atom::Phi(id) => *id == v,
+            Atom::Uniform(_) => true,
+            _ => false,
+        })
+}
+
 impl Structured {
     pub(crate) fn mask_bits(&self, low: Value, high: Option<Value>) -> Option<Bool> {
         match high {
@@ -3256,6 +3271,31 @@ mod tests {
             }
         }
         f
+    }
+
+    /// A mask whose atoms all name one register value is that value's lane function on an edge
+    /// that brings it (`mask_names_value`): a join it is read as, and no other value's.
+    #[test]
+    fn a_mask_naming_the_edges_own_value_is_that_value() {
+        let mut b = Bools::new();
+        let (v, w) = (Value(1), Value(2));
+        let phi = b.atom(Atom::Phi(v), 0);
+        assert!(mask_names_value(&b, phi, v));
+        assert!(!mask_names_value(&b, phi, w));
+        // A value no join names keeps its own path.
+        let opaque = b.atom(Atom::Opaque(v, v), 0);
+        assert!(!mask_names_value(&b, opaque, v));
+        // A uniform atom alone names no register value.
+        let uniform = b.atom(Atom::Uniform(w), 0);
+        assert!(!mask_names_value(&b, uniform, v));
+        // A mask that also tests another value is not this value's.
+        let other = b.atom(Atom::Phi(w), 1);
+        let mixed = b.and(phi, other);
+        assert!(!mask_names_value(&b, mixed, v));
+        // Two joins of the same value are still its mask.
+        let also = b.atom(Atom::Phi(v), 2);
+        let either = b.and(phi, also);
+        assert!(mask_names_value(&b, either, v));
     }
 
     /// Atoms `0..n` of a fresh [`Bools`], in variable order.

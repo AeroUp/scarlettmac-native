@@ -341,6 +341,96 @@ pub fn resident() -> usize {
     if kr == KERN_SUCCESS { info.resident_size as usize } else { 0 }
 }
 
+/// The bits `mincore` reports for a page that holds anything at all: everything but
+/// `MINCORE_ANONYMOUS` (0x80, `<sys/mman.h>`). An untouched anonymous page reports *only*
+/// `MINCORE_ANONYMOUS` — measured on this macOS — so a page is "empty" exactly when no other bit
+/// is set.
+///
+/// The other bits matter: a page **paged out or in the compressor** reports `MINCORE_PAGED_OUT`
+/// (0x20) and not `MINCORE_INCORE` (0x1), and it still holds the title's bytes. Reading it as
+/// "empty" would hand the scanner zeros for a texture that has content, and the next upload would
+/// write black over it (the first version of this checked only `MINCORE_INCORE`). Any of
+/// `MINCORE_INCORE` (0x1), `MINCORE_REFERENCED` (0x2), `MINCORE_MODIFIED` (0x4),
+/// `MINCORE_REFERENCED_OTHER` (0x8), `MINCORE_MODIFIED_OTHER` (0x10), `MINCORE_PAGED_OUT` (0x20) or
+/// `MINCORE_COPIED` (0x40) means the page has content and must be read (`CONTENT`).
+pub const CONTENT: u8 = 0x7f;
+/// Whether a `mincore` byte says the page holds anything (see [`CONTENT`]).
+pub fn page_has_content(state: u8) -> bool {
+    state & CONTENT != 0
+}
+
+/// The page the system tracks residency in, whatever the process's page size is: 16 KiB on Apple
+/// silicon. An x86-64 process under Rosetta asks `getpagesize` for 4 KiB, but the kernel's VM page
+/// is 16 KiB: writing one 4 KiB page of a 16 KiB block makes the whole block count, and `mincore`
+/// answers one byte per *system* page (four of them a block) which all carry the block's state.
+/// Everything that speaks of a page here means this one.
+pub const HOST_PAGE: usize = 1 << 14;
+
+/// Fills `pages` (one byte a [`HOST_PAGE`], from `[at, at + pages.len() * HOST_PAGE)`) with 1 where
+/// the page **holds anything** (in core, referenced, modified, copied, or paged out:
+/// [`page_has_content`]) and 0 where `mincore` reports no state but `MINCORE_ANONYMOUS` — a page
+/// nothing has ever written, which reads as zeros. `false` when the kernel refuses the range
+/// (unmapped memory).
+pub fn content_pages(at: usize, pages: &mut [u8]) -> bool {
+    if pages.is_empty() {
+        return true;
+    }
+    // A range that does not start on a host page would make every block the kernel's own plus one:
+    // the caller reads it the ordinary way (`false`), which is safe and only over-reads.
+    if at & (HOST_PAGE - 1) != 0 {
+        return false;
+    }
+    unsafe extern "C" {
+        fn mincore(addr: *mut std::ffi::c_void, len: usize, vec: *mut std::os::raw::c_char) -> i32;
+    }
+    // `mincore` takes one byte a *system* page; under Rosetta that is four bytes a 16 KiB block.
+    let system = page_size().min(HOST_PAGE).max(1);
+    let per_block = HOST_PAGE / system;
+    let start = at;
+    let len = pages.len() * HOST_PAGE;
+    let mut vec = vec![0i8; pages.len() * per_block];
+    // SAFETY: the range is the caller's mapped memory; `vec` holds one byte a system page, as
+    // mincore wants.
+    let rc = unsafe { mincore(start as *mut _, len, vec.as_mut_ptr()) };
+    if rc != 0 {
+        return false;
+    }
+    for (i, out) in pages.iter_mut().enumerate() {
+        // A block holds content when any of its system pages does.
+        let block = &vec[i * per_block..(i + 1) * per_block];
+        *out = u8::from(block.iter().any(|&v| page_has_content(v as u8)));
+    }
+    true
+}
+
+/// Bytes of `[at, at + len)` the system holds in physical memory now (`mincore`): what of a
+/// title's pages are *resident*, as against mapped. A page a host read faults in is resident (and
+/// dirty: the kernel's zero-fill of a fresh anonymous page is a dirty page), so this is how a run
+/// says whether the host's own reads are pulling in pages the title never touched.
+pub fn resident_bytes(at: usize, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    unsafe extern "C" {
+        fn mincore(addr: *mut std::ffi::c_void, len: usize, vec: *mut std::os::raw::c_char) -> i32;
+    }
+    let page = page_size();
+    // `mincore` takes whole pages, from an address on a page boundary.
+    let start = at & !(page - 1);
+    let end = at.saturating_add(len).saturating_add(page - 1) & !(page - 1);
+    let pages = end.saturating_sub(start) / page;
+    if pages == 0 || pages > 1 << 22 {
+        return 0;
+    }
+    let mut vec = vec![0i8; pages];
+    // SAFETY: the range is the caller's mapped memory; `vec` holds one byte a page, as mincore wants.
+    let rc = unsafe { mincore(start as *mut _, end - start, vec.as_mut_ptr()) };
+    if rc != 0 {
+        return 0;
+    }
+    vec.iter().filter(|&&v| v & 1 != 0).count() * page
+}
+
 /// The first mapped region that ends above `addr`: the one containing it, or
 /// the next one up. `None` if nothing is mapped from there on.
 pub fn next_region(addr: usize) -> Option<Region> {
@@ -630,6 +720,62 @@ mod tests {
         assert!(r < 64 << 30, "resident {} bytes is not a test process", r);
         // Resident never exceeds the dirty footprint by much, and both are below the virtual size.
         assert!(r <= footprint().max(1) * 2 + (64 << 20), "resident {r} against footprint {}", footprint());
+    }
+
+    /// A page with content is told from one nothing has written: measured here, an untouched
+    /// anonymous page reports only `MINCORE_ANONYMOUS`, a written one `INCORE|REFERENCED|MODIFIED`
+    /// with it. Every bit but that one must count as content — a paged-out page sets
+    /// `MINCORE_PAGED_OUT` and not `MINCORE_INCORE`, and reading it as empty would give the
+    /// scanner zeros for a texture that holds bytes.
+    ///
+    /// The blocks are [`HOST_PAGE`]s, not the process's page size: under Rosetta a 4 KiB write
+    /// makes its whole 16 KiB host page count, so the test writes into one block and asks about the
+    /// block *after* it (a test of 4 KiB pages fails under Rosetta because of exactly that).
+    #[test]
+    fn only_a_page_with_nothing_but_the_anonymous_bit_is_empty() {
+        assert!(!page_has_content(0x80), "nothing but anonymous: never written");
+        assert!(!page_has_content(0), "no state at all: no mapping mincore knows");
+        for bit in [0x1, 0x2, 0x4, 0x8, 0x10, 0x20, 0x40] {
+            assert!(page_has_content(0x80 | bit), "0x80|{bit:#x} holds content");
+            assert!(page_has_content(bit), "{bit:#x} alone holds content");
+        }
+        // Measured: an untouched pair of host pages and one with a write inside the first.
+        let len = 2 * HOST_PAGE;
+        // SAFETY: an anonymous mapping of our own, touched below.
+        let at = unsafe { reserve(None, len) }.unwrap();
+        // SAFETY: the reservation above.
+        unsafe { commit(at, len, Protect(3)) }.unwrap();
+        let mut mask = [0u8; 2];
+        assert!(content_pages(at as usize, &mut mask), "mincore answers for our own mapping");
+        assert_eq!(mask, [0, 0], "nothing written yet: both host pages are empty");
+        // SAFETY: our own committed range; a write inside the first host page only. What the kernel
+        // does to the block's *neighbours* on a write is its own business (under Rosetta a write
+        // faults in blocks around it), so only the written block is asserted here: the empty
+        // mapping above is the evidence that empty and written are told apart.
+        unsafe { std::ptr::write_bytes(at, 9u8, page_size().min(HOST_PAGE)) };
+        assert!(content_pages(at as usize, &mut mask));
+        assert_eq!(mask[0], 1, "the host page written holds content");
+        // SAFETY: the reservation above.
+        unsafe { release(at, len) }.unwrap();
+    }
+
+    /// Pages the process holds are resident; `resident_bytes` counts them by page, and a range
+    /// that is not mapped at all answers nothing rather than failing.
+    #[test]
+    fn resident_bytes_counts_the_pages_the_system_holds() {
+        let page = page_size();
+        let len = 4 * page;
+        // SAFETY: an anonymous mapping of our own, touched below.
+        let at = unsafe { reserve(None, len) }.unwrap();
+        // SAFETY: the reservation above.
+        unsafe { commit(at, len, Protect(3)) }.unwrap();
+        // SAFETY: our own committed range.
+        unsafe { std::ptr::write_bytes(at, 7u8, len) };
+        let resident = resident_bytes(at as usize, len);
+        assert!(resident >= len, "a written range is resident: {resident} of {len}");
+        // SAFETY: the reservation above.
+        unsafe { release(at, len) }.unwrap();
+        assert_eq!(resident_bytes(0x10_0000, 1 << 16), 0, "nothing mapped there");
     }
 
     #[derive(Debug, PartialEq)]

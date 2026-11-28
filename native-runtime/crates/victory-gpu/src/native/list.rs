@@ -143,7 +143,7 @@ pub struct NativeHeap<B: GraphicsBackend> {
     /// current by every mirrored write after that.
     pub addresses: std::cell::RefCell<Option<Rc<super::addr::Pages<B>>>>,
     /// The title record (tag, view index, generation) each entry was last mirrored from.
-    pub mirrored: std::cell::RefCell<std::collections::HashMap<usize, [u8; 12]>>,
+    pub mirrored: std::cell::RefCell<Slots<[u8; 12]>>,
     /// Entries whose last mirror attempt could not complete yet, keyed by `(record, pool_gen, res_gen)`
     /// so unchanged entries are retried only once the pool table or registered resources change.
     pub pending_mirror: std::cell::RefCell<std::collections::HashMap<usize, PendingMirror>>,
@@ -155,10 +155,79 @@ pub struct NativeHeap<B: GraphicsBackend> {
     /// of the title's mappings under it when the entry was written ([`super::memory::PoolTable::
     /// signature`]): `Some` for a wrap of the title's own pages, `None` for the null view a gap
     /// left. The host mirrors such an entry again when that changes (`NativeHost::follow_title_pages`).
-    pub title_views: std::cell::RefCell<std::collections::HashMap<usize, TitleView>>,
+    pub title_views: std::cell::RefCell<Slots<TitleView>>,
     /// Unmaterialized `texture_buffer` entry bits set by `NativeHost::mirror` and promoted lazily
     /// at draw or dispatch when a bound shader uses DXIL `TypedBuffer` operations.
     pub typed_pending: std::cell::RefCell<PendingTyped>,
+}
+
+/// One value a heap slot may hold, kept dense: a heap's entries are numbered `0..count` and a world
+/// heap has 112,000 of them (1.28 M across the heaps of the run of 28 November 16:47), so a map
+/// from an index to a 12-byte record costs three times what the records do — std's hash table
+/// holds the key, the value and a control byte, at most 7/8 full. An `Option<T>` an entry keeps the
+/// empty slot in the same vector: 13 bytes for a 12-byte record, and no hashing or allocation per
+/// entry beyond the vector's growth.
+pub struct Slots<T> {
+    values: Vec<Option<T>>,
+    /// Entries that hold something (a `len` that does not walk the vector).
+    count: usize,
+}
+
+impl<T: Copy> Default for Slots<T> {
+    fn default() -> Slots<T> {
+        Slots { values: Vec::new(), count: 0 }
+    }
+}
+
+impl<T: Copy> Slots<T> {
+    pub fn get(&self, index: usize) -> Option<T> {
+        self.values.get(index).copied().flatten()
+    }
+
+    pub fn contains(&self, index: usize) -> bool {
+        self.values.get(index).is_some_and(Option::is_some)
+    }
+
+    pub fn insert(&mut self, index: usize, value: T) {
+        if self.values.len() <= index {
+            self.values.resize(index + 1, None);
+        }
+        if self.values[index].replace(value).is_none() {
+            self.count += 1;
+        }
+    }
+
+    pub fn remove(&mut self, index: usize) {
+        if let Some(slot) = self.values.get_mut(index)
+            && slot.take().is_some()
+        {
+            self.count -= 1;
+        }
+    }
+
+    /// Entries that hold something.
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// `(index, value)` for every entry that holds something.
+    pub fn iter(&self) -> impl Iterator<Item = (usize, &T)> {
+        self.values.iter().enumerate().filter_map(|(i, v)| Some((i, v.as_ref()?)))
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &T> {
+        self.values.iter().filter_map(Option::as_ref)
+    }
+
+    /// Bytes the vector holds (the report: `host structures`).
+    pub fn bytes(&self) -> usize {
+        self.values.capacity() * std::mem::size_of::<Option<T>>()
+    }
 }
 
 /// A heap buffer view over title memory: its address, length and the signature of the mappings
@@ -1714,7 +1783,37 @@ fn clamp_draw_call(call: DrawCall) -> DrawCall {
 
 #[cfg(test)]
 mod tests {
-    use super::{clamp_draw_call, groups};
+    use super::{Slots, clamp_draw_call, groups};
+
+    /// A heap's records are kept in a slot vector, not a map: a slot holds a record or nothing,
+    /// the count is the number that hold one, and the bytes are the vector's own — a 12-byte
+    /// record in 13 bytes an entry, where std's hash table charged about 40.
+    #[test]
+    fn a_slots_record_per_heap_slot_costs_what_it_holds() {
+        let mut records: Slots<[u8; 12]> = Slots::default();
+        assert!(records.is_empty() && records.len() == 0);
+        records.insert(3, [1; 12]);
+        assert!(records.contains(3) && !records.contains(2) && !records.contains(9));
+        assert_eq!(records.get(3), Some([1; 12]));
+        assert_eq!((records.len(), records.iter().count(), records.values().count()), (1, 1, 1));
+        // Inserting over a slot that holds one counts once.
+        records.insert(3, [2; 12]);
+        assert_eq!((records.len(), records.get(3)), (1, Some([2; 12])));
+        // A second entry grows the vector to it, and removing empties it without shrinking.
+        records.insert(40, [3; 12]);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records.iter().map(|(i, ..)| i).collect::<Vec<_>>(), [3, 40]);
+        records.remove(3);
+        assert!(!records.contains(3) && records.len() == 1);
+        records.remove(3);
+        assert_eq!(records.len(), 1, "removing an empty slot changes nothing");
+        records.remove(1000);
+        assert_eq!(records.len(), 1, "nor does removing past the vector");
+        // The vector holds `Option<[u8; 12]>` slots: 13 bytes for each index up to the last one.
+        assert_eq!(std::mem::size_of::<Option<[u8; 12]>>(), 13);
+        assert!(records.bytes() >= 41 * 13);
+        assert!(records.bytes() < 41 * 40, "a third of what a map of the same entries costs");
+    }
     use victory_backend::backend::MAX_DRAW_COUNTS;
     use victory_backend::resources::DrawCall;
 

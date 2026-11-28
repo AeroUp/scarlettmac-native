@@ -748,7 +748,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
         if matches!(looks, 1 | 10 | 100 | 1_000 | 10_000 | 100_000 | 1_000_000) {
             let large: Vec<String> = heaps
                 .iter()
-                .flat_map(|h| h.title_views.borrow().iter().filter(|v| v.1.1 >= 16 << 20).map(|(i, &(a, l, _))| format!("{i}: {a:#x}+{l:#x} {:?}", self.alias_signature(a, l).map(|s| format!("{s:#x}")))).collect::<Vec<_>>())
+                .flat_map(|h| h.title_views.borrow().iter().filter(|(_, v)| v.1 >= 16 << 20).map(|(i, &(a, l, _))| format!("{i}: {a:#x}+{l:#x} {:?}", self.alias_signature(a, l).map(|s| format!("{s:#x}")))).collect::<Vec<_>>())
                 .collect();
             tracing::info!(looks, generation, ?large, "following the title's pages under heap buffer views");
         }
@@ -760,7 +760,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
                 .title_views
                 .borrow()
                 .iter()
-                .filter_map(|(&index, &(addr, len, was))| {
+                .filter_map(|(index, &(addr, len, was))| {
                     let now = match Self::alias_range(addr, len) {
                         Some(range) => *walked.entry(range).or_insert_with(|| self.alias_signature(addr, len)),
                         None => None,
@@ -774,7 +774,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
                 if let Ok(false) = result {
                     // No longer a view the host can write (the title put another record there):
                     // nothing to follow until it is one again.
-                    heap.title_views.borrow_mut().remove(&index);
+                    heap.title_views.borrow_mut().remove(index);
                 }
                 // Large views apart, so the few that matter are not lost among small ones.
                 static LARGE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1008,7 +1008,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
             let step = Self::step(heap.kind);
             for &key in &alias_keys {
                 for index in heap.take_entries(key) {
-                    heap.mirrored.borrow_mut().remove(&index);
+                    heap.mirrored.borrow_mut().remove(index);
                     stale.push(heap.start + index as u64 * step);
                 }
             }
@@ -1069,7 +1069,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
             handle
                 .checked_sub(h.start)
                 .map(|at| (at / Self::step(h.kind)) as usize)
-                .is_some_and(|idx| idx < h.count && h.mirrored.borrow().contains_key(&idx))
+                .is_some_and(|idx| idx < h.count && h.mirrored.borrow().contains(idx))
         })
     }
 
@@ -1341,7 +1341,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
         // again: the record the title writes for the new one may equal the old one's.
         for heap in self.heaps.borrow().iter() {
             for index in heap.take_gone(key) {
-                heap.mirrored.borrow_mut().remove(&index);
+                heap.mirrored.borrow_mut().remove(index);
                 heap.pending_mirror.borrow_mut().remove(&index);
             }
         }
@@ -1567,8 +1567,10 @@ impl<B: GraphicsBackend> NativeHost<B> {
         out.push(per("gpu written", self.gpu_written.borrow().len(), 24));
         out.push(per("cleared entries", self.cleared_entries.borrow().len(), 48));
         let mut mirrored = 0;
+        let mut mirrored_bytes = 0;
         let mut pending = 0;
         let mut title_views = 0;
+        let mut title_view_bytes = 0;
         let mut images = 0;
         let mut image_entries = 0;
         let mut typed = 0;
@@ -1576,17 +1578,21 @@ impl<B: GraphicsBackend> NativeHost<B> {
         for h in self.heaps.borrow().iter() {
             let m = h.mirrored.borrow();
             mirrored += m.len();
+            mirrored_bytes += m.bytes();
             pending += h.pending_mirror.borrow().len();
-            title_views += h.title_views.borrow().len();
+            let views = h.title_views.borrow();
+            title_views += views.len();
+            title_view_bytes += views.bytes();
             let shown = h.images.borrow();
             images += shown.textures();
             image_entries += shown.entries();
             typed += h.typed_pending.borrow().words();
             used += h.used.borrow().len();
         }
-        out.push(per("heap mirrored", mirrored, 40));
+        // These two are slot vectors (`Slots`): their own bytes, not an estimate.
+        out.push(("heap mirrored", mirrored, mirrored_bytes));
         out.push(per("heap pending mirror", pending, 40));
-        out.push(per("heap title views", title_views, 48));
+        out.push(("heap title views", title_views, title_view_bytes));
         out.push(per("heap images", images, 32));
         out.push(per("heap image entries", image_entries, 8));
         out.push(per("heap typed pending words", typed, 8));
@@ -1676,7 +1682,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
         let Some(view) = view else {
             // Emptied (by the title's stores): not mirrored any more, so a submission does not
             // look at it again until the title writes a record there.
-            heap.mirrored.borrow_mut().remove(&index);
+            heap.mirrored.borrow_mut().remove(index);
             return Ok(false);
         };
         let resources = self.resources.borrow();
@@ -1684,7 +1690,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
             return Ok(false);
         };
         if !matches!(decoded, Decoded::Buffer { .. }) {
-            heap.title_views.borrow_mut().remove(&index);
+            heap.title_views.borrow_mut().remove(index);
         }
         #[cfg(target_os = "macos")]
         let writable = matches!(&view, crate::descriptor::View::Unordered(..) | crate::descriptor::View::Placed(true, ..));
@@ -1698,7 +1704,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
             // no pool, it was tried again after every change to the pool table, which world
             // streaming makes all the time. Not a view whose title pages are followed either.
             Decoded::Buffer { addr: 0, .. } => {
-                heap.title_views.borrow_mut().remove(&index);
+                heap.title_views.borrow_mut().remove(index);
                 let null = self.null_view()?;
                 self.backend.write_buffer(&heap.heap, index, &null.buf, null.ptr().cast_const(), 0);
                 // No typed view over the null view: one pending from the entry's last record goes.
@@ -1722,7 +1728,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
                                 views.insert(index, (addr, u64::from(size), Some(sig)));
                             }
                             None => {
-                                views.remove(&index);
+                                views.remove(index);
                             }
                         }
                         (buf, ptr)
@@ -1863,7 +1869,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
                         );
                         heap.typed_pending.borrow_mut().set(index, false, false);
                         // The null view has replaced whatever the cached record used to show.
-                        heap.mirrored.borrow_mut().remove(&index);
+                        heap.mirrored.borrow_mut().remove(index);
                         heap.pending_mirror.borrow_mut().insert(
                             index,
                             (
@@ -2163,7 +2169,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
                     record_at(handle)
                 };
                 checked += 1;
-                let seen = h.mirrored.borrow().get(&index).copied();
+                let seen = h.mirrored.borrow().get(index);
                 // An empty record is mirrored only if a view was mirrored there before: the title
                 // zeroed it with stores, and its view-stride dword must go to 0.
                 if seen == Some(record)

@@ -350,10 +350,10 @@ fn a_wrapped_view_follows_title_pages_remapped_or_unmapped_under_it() {
     // not the old pool page's words (which would give (i + 68) * 3 + 1).
     assert_eq!(pass(), expect(&|_| 0), "a view with an unmapped page reads zeros in the hole only");
     // A null view (address 0) written over a followed entry is not followed any more.
-    assert!(heap.title_views.borrow().contains_key(&0));
+    assert!(heap.title_views.borrow().contains(0));
     crate::descriptor::create_cbv(std::ptr::null_mut(), &[0, 0, 256, 0], start);
     assert!(h.mirror(start).unwrap());
-    assert!(!heap.title_views.borrow().contains_key(&0), "a null view's pages are followed");
+    assert!(!heap.title_views.borrow().contains(0), "a null view's pages are followed");
     drop(slots);
 }
 

@@ -183,6 +183,22 @@ impl PoolTable {
         })
     }
 
+    /// The pools' pages and the title's mappings: how many bytes the title maps, and how many of
+    /// the pools' own bytes the system holds resident now (`mem::resident_bytes`). A host read of
+    /// a page the title never wrote makes it resident (and dirty), so the two apart say whether
+    /// the host's own scanning is pulling in the title's memory.
+    #[cfg(target_os = "macos")]
+    pub fn residency(&self) -> (u64, u64) {
+        let g = self.lock();
+        let mapped: u64 = g.maps.values().map(|m| m.len as u64).sum();
+        let resident: u64 = g
+            .pools
+            .values()
+            .map(|p| victory_platform::mem::resident_bytes(p.base, p.len) as u64)
+            .sum();
+        (mapped, resident)
+    }
+
     /// Every mapping, by title address: `(at, len, pool, offset in the pool)`.
     pub fn mappings(&self) -> (u64, Vec<(usize, usize, PoolInfo, usize)>) {
         let g = self.lock();
@@ -556,6 +572,22 @@ mod tests {
         let second = t.mapping_at(0x6fff).unwrap();
         assert_eq!((second.at, second.len, second.pool, second.offset), (0x5000, 0x2000, 2, 0x800));
         assert!(t.mapping_at(0x7000).is_none());
+    }
+
+    /// The pools' residency: what the title maps, and what of the pools' own bytes the system holds
+    /// (`mincore`). A pool whose base is not mapped answers nothing resident, and the mapped figure
+    /// is the title's own.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_pools_residency_counts_mapped_and_resident_bytes() {
+        let t = PoolTable::default();
+        let pa = pool(1);
+        t.pool_created(&pa);
+        t.mapped(0x7000_0000, 0x2_0000, &pa, 0);
+        let (mapped, resident) = t.residency();
+        assert_eq!(mapped, 0x2_0000, "the title maps two pages");
+        assert_eq!(resident, 0, "a pool base that is no mapping holds nothing resident");
+        assert!(victory_platform::mem::resident_bytes(0x1000_0000, 0x100_0000) == 0);
     }
 
     #[test]
