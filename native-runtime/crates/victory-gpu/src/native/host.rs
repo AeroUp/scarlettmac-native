@@ -1668,7 +1668,13 @@ impl<B: GraphicsBackend> NativeHost<B> {
         let Some((heap, index)) = found else {
             return Ok(false);
         };
-        let view = crate::descriptor::view(handle);
+        // The record is read once, here: it is what the entry is remembered as mirrored from.
+        // Read again at the end, with a system call (`record_at`), it cost more than the rest of a
+        // buffer view's mirror (~480 of ~760 ns under Rosetta), and a record the title wrote in
+        // between was taken as mirrored though the entry showed the one before.
+        // `VICTORY_MIRROR_REUSE=0`: read again, as before.
+        let (record, view) = crate::descriptor::view_and_record(handle);
+        let record = || if mirror_reuse() { record } else { record_at(handle) };
         if heap.kind == HeapKind::Resource
             && let Some(strides) = &*heap.strides.borrow()
         {
@@ -1870,14 +1876,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
                         heap.typed_pending.borrow_mut().set(index, false, false);
                         // The null view has replaced whatever the cached record used to show.
                         heap.mirrored.borrow_mut().remove(index);
-                        heap.pending_mirror.borrow_mut().insert(
-                            index,
-                            (
-                                record_at(handle),
-                                pool_gen,
-                                res_gen,
-                            ),
-                        );
+                        heap.pending_mirror.borrow_mut().insert(index, (record(), pool_gen, res_gen));
                         heap.shows(index, None);
                         return Err(e);
                     }
@@ -1950,7 +1949,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
         }
         drop(resources);
         heap.pending_mirror.borrow_mut().remove(&index);
-        heap.mirrored.borrow_mut().insert(index, record_at(handle));
+        heap.mirrored.borrow_mut().insert(index, record());
         for h in remirror {
             if h != handle {
                 let _ = self.mirror(h);
@@ -4182,3 +4181,7 @@ mod tests {
         assert!(h.maps.borrow().is_none());
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "mirror_reuse_tests.rs"]
+mod mirror_reuse_tests;

@@ -135,12 +135,25 @@ pub(crate) enum Count {
     Checked,
     /// Of those, records that had changed.
     Changed,
-    /// Typed buffer views made (a Metal texture each).
+    /// Typed buffer views written into heap entries (made or reused: `TypedHits`, `TypedMisses`).
     TypedViews,
+    /// Texture views a heap write reused (`VICTORY_MIRROR_REUSE`), and made.
+    ViewHits,
+    ViewMisses,
+    /// Typed buffer views a heap write reused, and made (a Metal texture each).
+    TypedHits,
+    TypedMisses,
 }
 
-const COUNTS: [(Count, &str); 3] =
-    [(Count::Checked, "records_checked"), (Count::Changed, "records_changed"), (Count::TypedViews, "typed_views")];
+const COUNTS: [(Count, &str); 7] = [
+    (Count::Checked, "records_checked"),
+    (Count::Changed, "records_changed"),
+    (Count::TypedViews, "typed_views"),
+    (Count::ViewHits, "view_hits"),
+    (Count::ViewMisses, "view_misses"),
+    (Count::TypedHits, "typed_hits"),
+    (Count::TypedMisses, "typed_misses"),
+];
 
 static SITE_US: [AtomicU64; SITES.len()] = [const { AtomicU64::new(0) }; SITES.len()];
 static SITE_CALLS: [AtomicU64; SITES.len()] = [const { AtomicU64::new(0) }; SITES.len()];

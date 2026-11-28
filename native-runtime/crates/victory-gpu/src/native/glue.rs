@@ -1084,6 +1084,16 @@ fn frame_line() {
         "frame time"
     );
     // `VICTORY_TRACE_LOCK=1`: `lock_hold_ms` by where the lock was taken and by what ran under it.
+    if super::locktime::enabled()
+        && let Some([view_hits, view_misses, typed_hits, typed_misses]) =
+            with_title(|t| t.host.backend.take_view_counts())
+    {
+        use super::locktime::{Count, count};
+        count(Count::ViewHits, view_hits);
+        count(Count::ViewMisses, view_misses);
+        count(Count::TypedHits, typed_hits);
+        count(Count::TypedMisses, typed_misses);
+    }
     let lock = super::locktime::take_line();
     if !lock.is_empty() {
         tracing::info!("lock time frame={frame} {lock}");

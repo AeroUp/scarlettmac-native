@@ -882,8 +882,10 @@ after each frame line (`native/locktime.rs`):
   `resident`, `twins` and `metal` (`submit_passes`); on the texture side `names` (`keep_named`), `heap_shown`
   (its trace-only figures, below), `jobs` (`sync_jobs`, which contains `budget`); and the timer's `stuck`
   check. Parts nest, so they do not add up.
-- `records_checked`, `records_changed` (table remirrors) and `typed_views` (Metal texture-buffer views made;
-  the run above made about 3,600 a world frame by the `typed_views` total of `native draws so far`).
+- `records_checked`, `records_changed` (table remirrors) and `typed_views` (Metal texture-buffer views written;
+  the run above made about 3,600 a world frame by the `typed_views` total of `native draws so far`), and
+  `view_hits`/`view_misses` and `typed_hits`/`typed_misses`: texture views and typed buffer views a heap write
+  reused or made (below, "What one descriptor mirror costs").
 
 Off, each timer is one read of a cached switch.
 
@@ -1017,6 +1019,52 @@ about the extra build cost per frame make sense.
 
 **Not planned:** building acceleration structures for the *presentation* path, or a DXR compatibility
 layer. The title has no D3D12 AS objects, so there is nothing to translate one-to-one.
+
+## What one descriptor mirror costs (29 November)
+
+With the lock line on, a world frame made 61,000 to 85,000 `mirror` calls at 2.4 to 3.4 µs each, 190 to 250 ms
+of it under the lock: table records the title copied (`remirror_tables`, ~62,000 changed a frame), its device
+writes, the followed title pages and the depth twins. A same-build fit had already put ~7 ns on a record check
+and ~3.3 µs on a mirrored record. A throwaway benchmark (a 4,096-entry heap, 20,000 pool mappings, a world's
+worth of other heaps, heap residency sets on; M4 Max, macOS 27.2) timed one call and each of its stages:
+
+| one `NativeHost::mirror` | arm64 ns | x86-64 under Rosetta ns |
+|---|---|---|
+| buffer view (placed structured SRV over a pool), whole call | 537 | 748 |
+| of it: the record read again at the end (`record_at`, a `mach_vm_read`) | 371 | 478 |
+| of it: `backend.write_buffer` / `resolve_range` / each `HashMap` step | 34 / 25 / 5-9 | 66 / 44 / 12-16 |
+| of it: the decode, the view lookup (`descriptor::view`'s lock), finding the heap | 2-7 | 2-10 |
+| texture view of a mip range, whole call | 1,536 | 2,619 |
+| of it: `create_texture_view` (a new `MTLTexture`, and later freeing the one it replaced) | 722 | 1,224 |
+| sampler, whole call | 243 | 332 |
+| a typed buffer view (`write_typed_buffer`, at `materialize_typed_buffers`) | 1,041 | 1,781 |
+
+The decode, the pool table and the bookkeeping maps are a few percent. The costs are the second read of the
+record, which goes through the kernel; the Metal objects made for every write, though the title writes the same
+views into its tables every frame; and, in a world heap, each new view is a new allocation in the heap's
+residency set (added, then removed with the view it replaced at the next commit).
+
+**What changed.** `VICTORY_MIRROR_REUSE` (on unless `0`):
+
+- `mirror` reads the record once (`descriptor::view_and_record`) and remembers that one as mirrored. Read again
+  at the end, a record the title wrote in between was taken as mirrored though the entry showed the one before.
+- `create_texture_view` returns the view made before of the same texture with the same pixel format, type,
+  levels and layers. The views are kept on the texture object (`Texture::views`, at most 16), so they go with
+  it. A view is made from that object and that description and nothing else, so the one kept shows what a new
+  one would; whatever changes what an entry should show (a release, an eviction, a texture made again, a
+  depth twin) gives the host another texture object, which has no views yet.
+- `write_typed_buffer` returns the view made before over the same buffer object with the same offset, width,
+  pixel format and usage. They are kept on the `Buffer` (at most 1,024, then emptied). A pool the host forgets
+  (`forget_released`), a title-page wrap made again or a page-by-page wrap over holes (`title_holes`) is a new
+  `Buffer`, so a view never outlives the buffer object it was made for, and no wrap is kept alive by the cache
+  past the host letting go of it (a view holds its buffer; the heap entries that show one hold it as before).
+
+**Accounting.** A kept view is the bare Metal object, held in its parent's own list, never a `Texture` or
+`Buffer` of its own, so it carries no `alloc::Counted`: the bytes behind it are counted once, by the texture
+or buffer that made them (`texture_bytes`, `pool_bytes`, `buffer_bytes`), as a view made anew was before
+(`Counted::none`). A reused view handed out as a `Texture` gets `Counted::none` too. The list goes when its
+parent object drops, so the cache keeps no counted bytes, and no Metal memory, alive past the parent: only heap
+entries that still show a view do, as before. Typed buffer views were never counted, and still are not.
 
 A view is the same `MTLTexture` whichever entry shows it: an entry holds its own reference, so another entry's
 rewrite does not free it. With the change, under Rosetta, the benchmark's calls took 241 ns (buffer view), 423 ns

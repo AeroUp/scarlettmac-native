@@ -234,6 +234,15 @@ pub struct HeapAllocation {
 /// (`heap_address`), pushed into `RootArgs` like a root view. Resources a heap entry names are kept
 /// alive and resident by the heap until it is dropped (`MTLResidencySet`, or `useResource` per
 /// encoder where residency sets are unavailable).
+/// `VICTORY_MIRROR_REUSE`: whether descriptor writes reuse what they made before (on unless `0`):
+/// a backend's texture and typed buffer views (`victory-metal`'s `Metal::with_view_reuse`), and the
+/// native host's one read of a heap record (`victory-gpu`'s `NativeHost::mirror`). `0` is the path
+/// before, for a same-build comparison.
+pub fn mirror_reuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_MIRROR_REUSE").map_or(true, |v| v.trim() != "0"))
+}
+
 pub trait ResourceBackend: ComputeBackend {
     type Texture;
     type Sampler;

@@ -679,14 +679,26 @@ fn views_current(records: &[[u32; 3]]) -> Vec<bool> {
 
 /// The view recorded at `handle`, if one is (and its resource is alive).
 pub(crate) fn view(handle: u64) -> Option<View> {
+    view_and_record(handle).1
+}
+
+/// [`view`], with the record's 12 bytes (tag, view index, generation) as that one read found them:
+/// what a caller remembers as the record it mirrored is then the one it decoded, even while the
+/// title writes the slot.
+pub(crate) fn view_and_record(handle: u64) -> ([u8; 12], Option<View>) {
     if handle == 0 {
-        return None;
+        return ([0; 12], None);
     }
     // SAFETY: the handle is a descriptor slot the title passes back.
-    let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    let record = unsafe { (handle as *const [u8; 12]).read_unaligned() };
+    let word = |k: usize| u32::from_ne_bytes(record[4 * k..][..4].try_into().expect("4 bytes"));
+    let [tag, i, generation] = [word(0), word(1), word(2)];
     let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    let (view, current) = views.list.get(i as usize)?;
-    (tag == VIEW_TAG && *current == generation).then(|| view.clone())
+    let view = views
+        .list
+        .get(i as usize)
+        .and_then(|(view, current)| (tag == VIEW_TAG && *current == generation).then(|| view.clone()));
+    (record, view)
 }
 
 /// A description of `N` words, if the title passes one.

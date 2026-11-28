@@ -163,6 +163,36 @@ pub struct Texture {
     /// counts nothing: the allocation it views is counted once, by whoever made it.
     #[allow(dead_code)] // held for its Drop: it counts the bytes while the resource lives.
     counted: crate::alloc::Counted,
+    /// Views made of it, for reuse ([`Metal::reuse_views`]), at most [`VIEWS_KEPT`]. Each holds
+    /// `tex` and goes with this object: a texture the host releases or makes again takes its
+    /// views with it. A kept view is the bare Metal object, not a [`Texture`], so it holds no
+    /// [`Counted`](crate::alloc::Counted): the bytes stay counted once, by `counted` above, and
+    /// are taken back when this object goes, kept views and all.
+    views: RefCell<Vec<(ViewKey, crate::metal::TextureObject)>>,
+}
+
+/// A texture view's pixel format, type, levels and layers.
+type ViewKey = (MTLPixelFormat, MTLTextureType, NSRange, NSRange);
+
+/// Views kept a texture: few are made of one (a format or two, a mip range or two), so the oldest
+/// goes when a texture has more.
+const VIEWS_KEPT: usize = 16;
+
+/// Typed buffer views kept a buffer ([`Buffer`]'s `typed`): a pool buffer holds many title
+/// buffers, so the list is emptied when it reaches this (a view also lives on in the heap entries
+/// that show it). Small objects with no memory of their own, but a pool or a wrap lives long.
+const TYPED_KEPT: usize = 1024;
+
+impl Texture {
+    /// A texture over `tex`, counting `counted` while it lives ([`Counted::none`](crate::alloc::Counted::none)
+    /// for a view or a texture over a buffer, whose bytes are counted by what they view).
+    fn of(
+        tex: Retained<ProtocolObject<dyn MTLTexture>>,
+        format: Format,
+        counted: crate::alloc::Counted,
+    ) -> Texture {
+        Texture { tex, format, counted, views: RefCell::default() }
+    }
 }
 
 /// What a CPU transfer of a `w` x `h` x `d` mip needs of `format`: `(row bytes, total bytes)`, or the
@@ -1134,25 +1164,46 @@ impl ResourceBackend for Metal {
             self.write_buffer(heap, index, buffer, title, size);
             return false;
         }
-        let td = MTLTextureDescriptor::new();
-        td.setTextureType(MTLTextureType::TypeTextureBuffer);
-        td.setPixelFormat(pf);
-        // SAFETY: `width` is in `1..=(1 << 26)` and fits inside `buffer.buf`.
-        unsafe {
-            td.setWidth(width);
-        }
-        td.setStorageMode(MTLStorageMode::Shared);
         let mut usage = MTLTextureUsage::ShaderRead;
         if writable {
             usage |= MTLTextureUsage::ShaderWrite;
         }
-        td.setUsage(usage);
-        let Some(tex) = buffer
-            .buf
-            .newTextureWithDescriptor_offset_bytesPerRow(&td, offset, width * elem_bytes)
-        else {
-            self.write_buffer(heap, index, buffer, title, size);
-            return false;
+        // The view of these elements made before, if any (made at each draw that bound a table
+        // naming them, 8,000 a world frame, ~3.5 µs each under Rosetta).
+        let key = (offset, width, pf, usage);
+        let made = self.reuse_views.then(|| buffer.typed.borrow().get(&key).cloned()).flatten();
+        let tex = match made {
+            Some(tex) => {
+                self.count_view(true, true);
+                tex
+            }
+            None => {
+                let td = MTLTextureDescriptor::new();
+                td.setTextureType(MTLTextureType::TypeTextureBuffer);
+                td.setPixelFormat(pf);
+                // SAFETY: `width` is in `1..=(1 << 26)` and fits inside `buffer.buf`.
+                unsafe {
+                    td.setWidth(width);
+                }
+                td.setStorageMode(MTLStorageMode::Shared);
+                td.setUsage(usage);
+                let Some(tex) = buffer
+                    .buf
+                    .newTextureWithDescriptor_offset_bytesPerRow(&td, offset, width * elem_bytes)
+                else {
+                    self.write_buffer(heap, index, buffer, title, size);
+                    return false;
+                };
+                self.count_view(true, false);
+                if self.reuse_views {
+                    let mut typed = buffer.typed.borrow_mut();
+                    if typed.len() >= TYPED_KEPT {
+                        typed.clear();
+                    }
+                    typed.insert(key, tex.clone());
+                }
+                tex
+            }
         };
         let gpu = self.gpu_address(buffer, title);
         let tex_id = resource_id(tex.gpuResourceID());
@@ -1265,11 +1316,7 @@ impl ResourceBackend for Metal {
             crate::alloc::Kind::Texture,
             MTLResource::allocatedSize(&*tex) as usize,
         );
-        Ok(Texture {
-            tex,
-            format: d.format,
-            counted,
-        })
+        Ok(Texture::of(tex, d.format, counted))
     }
 
     fn create_texture_view(&self, t: &Texture, v: &ViewDesc) -> Result<Texture, String> {
@@ -1308,17 +1355,31 @@ impl ResourceBackend for Metal {
                 v.mips, v.slices
             ));
         };
+        // A view like one made before is that one: a heap record mirrored again (the title copies
+        // its records between tables every frame) made a texture each time, which the entry it
+        // replaced then freed, and each was a new allocation in the heap's residency set.
+        let key = (format, ty, levels, layers);
+        if self.reuse_views
+            && let Some((_, tex)) = t.views.borrow().iter().find(|(k, _)| *k == key)
+        {
+            self.count_view(false, true);
+            return Ok(Texture::of(tex.clone(), title_format, crate::alloc::Counted::none()));
+        }
         // SAFETY: the ranges are inside the texture.
         let tex = unsafe {
             t.tex
                 .newTextureViewWithPixelFormat_textureType_levels_slices(format, ty, levels, layers)
         }
         .ok_or("newTextureView refused (format not view-compatible)")?;
-        Ok(Texture {
-            tex,
-            format: title_format,
-            counted: crate::alloc::Counted::none(),
-        })
+        self.count_view(false, false);
+        if self.reuse_views {
+            let mut views = t.views.borrow_mut();
+            if views.len() >= VIEWS_KEPT {
+                views.remove(0);
+            }
+            views.push((key, tex.clone()));
+        }
+        Ok(Texture::of(tex, title_format, crate::alloc::Counted::none()))
     }
 
     fn create_texture_over_memory(
@@ -1353,11 +1414,7 @@ impl ResourceBackend for Metal {
             .buf
             .newTextureWithDescriptor_offset_bytesPerRow(&td, offset, row_pitch)
             .ok_or("buffer-backed texture refused (offset, pitch or format)")?;
-        Ok(Texture {
-            tex,
-            format: d.format,
-            counted: crate::alloc::Counted::none(),
-        })
+        Ok(Texture::of(tex, d.format, crate::alloc::Counted::none()))
     }
 
     fn linear_alignment(&self, f: Format) -> usize {
@@ -3509,14 +3566,11 @@ impl Metal {
             .dev
             .newTextureWithDescriptor(&td)
             .ok_or("no rectangular clear texture")?;
-        let scratch = Texture {
-            counted: crate::alloc::Counted::new(
-                crate::alloc::Kind::Texture,
-                MTLResource::allocatedSize(&*tex) as usize,
-            ),
-            tex,
-            format: target.format,
-        };
+        let counted = crate::alloc::Counted::new(
+            crate::alloc::Kind::Texture,
+            MTLResource::allocatedSize(&*tex) as usize,
+        );
+        let scratch = Texture::of(tex, target.format, counted);
         self.encode_render(
             cb,
             &RenderPass {
@@ -5636,6 +5690,125 @@ mod release_tests {
         m.write_texture(&heap, 0, &two, 0.0);
         assert!(gone.load().is_none(), "the texture the entry no longer shows is freed");
         assert!(heap.removed.borrow().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod view_reuse_tests {
+    use super::*;
+    use crate::backend::ComputeBackend;
+
+    fn same(a: &ProtocolObject<dyn MTLTexture>, b: &ProtocolObject<dyn MTLTexture>) -> bool {
+        std::ptr::eq(a, b)
+    }
+
+    /// A view like one made before of the same texture is that object (`VICTORY_MIRROR_REUSE`); a
+    /// view of another texture, format or range is not, and with reuse off each is new.
+    #[test]
+    fn a_texture_view_like_one_made_before_is_that_object() {
+        for reuse in [true, false] {
+            let m = Metal::new().unwrap().with_view_reuse(reuse);
+            let desc = TextureDesc { mips: 4, ..TextureDesc::d2(Format::Rgba8Unorm, 64, 64) };
+            let (t, other) = (m.create_texture(&desc).unwrap(), m.create_texture(&desc).unwrap());
+            let view = |t: &Texture, format, mips| {
+                m.create_texture_view(t, &ViewDesc { format, mips, slices: (0, usize::MAX) }).unwrap()
+            };
+            let a = view(&t, Format::Rgba8Unorm, (1, 2));
+            let b = view(&t, Format::Rgba8Unorm, (1, 2));
+            assert_eq!(same(&a.tex, &b.tex), reuse);
+            assert!(!same(&a.tex, &view(&t, Format::Rgba8Unorm, (0, 2)).tex));
+            assert!(!same(&a.tex, &view(&t, Format::Rgba8UnormSrgb, (1, 2)).tex));
+            let c = view(&other, Format::Rgba8Unorm, (1, 2));
+            assert!(!same(&a.tex, &c.tex));
+            let parent = c.tex.parentTexture().unwrap();
+            assert!(same(&parent, &other.tex), "a view of the texture asked for");
+            let counts = m.take_view_counts();
+            assert_eq!(counts[..2], if reuse { [1, 4] } else { [0, 5] });
+        }
+    }
+
+    /// A typed buffer view of the same elements of the same buffer is the view made before, in any
+    /// heap entry; another buffer over the same memory (a pool the host made again, a new wrap of
+    /// the title's pages) gets a view of its own, over itself.
+    #[test]
+    fn a_typed_buffer_view_is_reused_per_buffer_and_a_new_buffer_makes_its_own() {
+        let m = Metal::new().unwrap().with_view_reuse(true);
+        let heap = m.create_heap(HeapKind::Resource, 4).unwrap();
+        let (one, base) = m.host_buffer(1 << 16).unwrap();
+        let entry =
+            |i: usize| heap.refs.borrow().get(&i).and_then(|(_, t)| t.clone()).expect("a typed view");
+        for i in 0..2 {
+            assert!(m.write_typed_buffer(&heap, i, &one, base, 1024, Format::R32Float, false));
+        }
+        assert!(same(&entry(0), &entry(1)));
+        assert!(m.write_typed_buffer(&heap, 2, &one, base, 1024, Format::R32Float, true));
+        assert!(!same(&entry(0), &entry(2)), "a writable view is another view");
+        assert_eq!(m.take_view_counts()[2..], [1, 2]);
+
+        // `one`'s memory lives (and stays mapped) while `two` does.
+        let two = m.wrap_title_memory(base, 1 << 16).unwrap();
+        assert!(m.write_typed_buffer(&heap, 0, &two, base, 1024, Format::R32Float, false));
+        assert!(!same(&entry(0), &entry(1)));
+        let over = entry(0).buffer().unwrap();
+        assert!(std::ptr::eq(&*over, &*two.buf), "the view is over the new buffer");
+        assert_eq!(m.take_view_counts()[2..], [0, 1]);
+        drop(two);
+        drop(one);
+    }
+
+    /// Kept and reused views count nothing of their own: the parent's bytes are counted once,
+    /// however many views are made, kept or handed out again, and all of them are taken back when
+    /// the parent drops, its kept views with it (`alloc::counts`, process-wide: run alone).
+    #[test]
+    fn kept_and_reused_views_are_not_counted_again() {
+        let m = Metal::new().unwrap().with_view_reuse(true);
+        let heap = m.create_heap(HeapKind::Resource, 4).unwrap();
+        let before = crate::alloc::counts();
+        let desc = TextureDesc { mips: 4, ..TextureDesc::d2(Format::Rgba8Unorm, 64, 64) };
+        let t = m.create_texture(&desc).unwrap();
+        let (b, base) = m.host_buffer(1 << 16).unwrap();
+        let made = crate::alloc::counts();
+        assert!(made.texture_bytes > before.texture_bytes && made.buffer_bytes > before.buffer_bytes);
+        let mips = ViewDesc { format: Format::Rgba8Unorm, mips: (1, 2), slices: (0, usize::MAX) };
+        let views: Vec<_> = (0..3).map(|_| m.create_texture_view(&t, &mips).unwrap()).collect();
+        for i in 0..3 {
+            assert!(m.write_typed_buffer(&heap, i, &b, base, 1024, Format::R32Float, false));
+        }
+        assert_eq!(m.take_view_counts(), [2, 1, 2, 1], "one of each made, the rest reused");
+        assert_eq!(crate::alloc::counts(), made, "views, kept or reused, count nothing");
+        for i in 0..3 {
+            m.clear_entry(&heap, i);
+        }
+        drop((views, t, b));
+        assert_eq!(crate::alloc::counts(), before, "the parents' bytes go with them, kept views and all");
+    }
+
+    /// A reused view can be named again before the set commits its removal (an entry cleared, then
+    /// another written with the same view): the set still holds it after the commit. A view made
+    /// anew each time never met this; a kept one does every frame.
+    #[test]
+    fn a_reused_view_removed_and_named_again_before_a_commit_stays_resident() {
+        let m = Metal::new().unwrap().with_heap_sets().with_view_reuse(true);
+        let heap = m.create_heap(HeapKind::Resource, 2).unwrap();
+        let Some(set) = heap.set.clone() else {
+            eprintln!("skipped: no residency sets on this system");
+            return;
+        };
+        let desc = TextureDesc { mips: 4, ..TextureDesc::d2(Format::Rgba8Unorm, 64, 64) };
+        let t = m.create_texture(&desc).unwrap();
+        let mips = ViewDesc { format: Format::Rgba8Unorm, mips: (1, 2), slices: (0, usize::MAX) };
+        let v = m.create_texture_view(&t, &mips).unwrap();
+        m.write_texture(&heap, 0, &v, 0.0);
+        set.commit();
+        let r: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*v.tex);
+        assert!(set.containsAllocation(r));
+        m.clear_entry(&heap, 0);
+        assert_eq!(heap.removed.borrow().len(), 1, "the removal waits for a commit");
+        let again = m.create_texture_view(&t, &mips).unwrap();
+        assert!(same(&v.tex, &again.tex));
+        m.write_texture(&heap, 1, &again, 0.0);
+        set.commit();
+        assert!(set.containsAllocation(r), "removed, then added: still resident");
     }
 }
 

@@ -74,6 +74,13 @@ pub struct Metal {
     pub(crate) samplers: std::cell::RefCell<
         Vec<(crate::resources::SamplerDesc, Retained<ProtocolObject<dyn MTLSamplerState>>)>,
     >,
+    /// Texture views and typed buffer views are reused from the object they view
+    /// ([`Texture`](crate::gfx::Texture)'s and [`Buffer`]'s own lists) rather than made for each
+    /// heap write (`VICTORY_MIRROR_REUSE`, on unless `0`).
+    pub(crate) reuse_views: bool,
+    /// Views reused and made since the last [`Metal::take_view_counts`]: texture views, then
+    /// typed buffer views, each `[reused, made]` (made is counted with reuse off too).
+    pub(crate) view_counts: std::cell::Cell<[u64; 4]>,
 }
 
 /// The most passes of a submission in one command buffer unless `VICTORY_PASSES_PER_BUFFER` says
@@ -213,7 +220,17 @@ pub struct Buffer {
     /// host's own.
     #[allow(dead_code)] // held for its Drop: it counts the bytes while the resource lives.
     pub(crate) counted: crate::alloc::Counted,
+    /// Typed buffer views made over it, for reuse (`write_typed_buffer`). Each holds `buf`, and
+    /// goes with this object: a pool the host forgets or a wrap of title pages it makes again is
+    /// a new `Buffer`, whose views are made anew. They count nothing of their own (a typed view's
+    /// bytes are this buffer's, counted once by `counted`), and go when this object drops.
+    pub(crate) typed: std::cell::RefCell<std::collections::HashMap<TypedKey, TextureObject>>,
 }
+
+/// A typed buffer view's `(offset, width, pixel format, usage)` in its buffer.
+pub(crate) type TypedKey = (usize, usize, MTLPixelFormat, MTLTextureUsage);
+/// A Metal texture object (a view, or a typed buffer view).
+pub(crate) type TextureObject = Retained<ProtocolObject<dyn MTLTexture>>;
 
 impl Drop for Buffer {
     fn drop(&mut self) {
@@ -367,7 +384,30 @@ impl Metal {
             gate: Default::default(),
             ambient: Default::default(),
             samplers: Default::default(),
+            reuse_views: crate::resources::mirror_reuse(),
+            view_counts: Default::default(),
         })
+    }
+
+    /// Views reused or made from here on (tests; the default is
+    /// [`mirror_reuse`](crate::resources::mirror_reuse)).
+    pub fn with_view_reuse(mut self, on: bool) -> Metal {
+        self.reuse_views = on;
+        self
+    }
+
+    /// Views reused and made since the last call: `[texture views reused, made, typed buffer views
+    /// reused, made]` (the `lock time` line's `view_hits`, `view_misses`, `typed_hits`,
+    /// `typed_misses`).
+    pub fn take_view_counts(&self) -> [u64; 4] {
+        self.view_counts.take()
+    }
+
+    /// Counts a view reused (`hit`) or made, `typed` for a typed buffer view.
+    pub(crate) fn count_view(&self, typed: bool, hit: bool) {
+        let mut c = self.view_counts.get();
+        c[usize::from(typed) * 2 + usize::from(!hit)] += 1;
+        self.view_counts.set(c);
     }
 
     pub(crate) fn msc(&self) -> Result<&Msc, String> {
@@ -595,6 +635,7 @@ impl ComputeBackend for Metal {
             base: ptr,
             resident: Default::default(),
             counted,
+            typed: Default::default(),
         })
     }
 
@@ -613,6 +654,7 @@ impl ComputeBackend for Metal {
             base,
             resident: Default::default(),
             counted,
+            typed: Default::default(),
         };
         Ok((buffer, base))
     }
