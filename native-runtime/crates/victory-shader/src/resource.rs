@@ -2228,9 +2228,7 @@ impl<'a> Tracer<'a> {
         let block = &self.p.blocks[b];
         let lanes = self.lanes.ok_or(LOOP)?;
         let exit = block.insts.last().ok_or(LOOP)?;
-        if !matches!(block.exit, Exit::Branch { taken, not_taken } if taken == b && not_taken != b)
-            || exit.name() != "s_cbranch_execnz"
-        {
+        if !matches!(block.exit, Exit::Branch { taken, not_taken } if taken == b && not_taken != b) {
             return Err(LOOP);
         }
         let mask = |low: Option<Value>, high: Option<Value>| {
@@ -2254,7 +2252,41 @@ impl<'a> Tracer<'a> {
         {
             return Err(SELECT);
         }
-        let retry = exec(exit).ok_or(RETRY)?;
+        // The lanes the back edge retries with, from the condition it tests.
+        // `s_cbranch_execnz` tests EXEC there; the title's compiler writes the
+        // console's other form instead: `s_andn2_wrexec D, S0` leaves
+        // `EXEC = S0 & ~EXEC` (the lanes the pass did not serve), `D = EXEC`,
+        // and `SCC = (EXEC != 0)` (RDNA2 ISA, `S_ANDN2_WREXEC_B32/64`), so
+        // the `s_cbranch_scc1` after it is taken exactly when some lane is
+        // still waiting: the same condition, on the EXEC the wrexec leaves.
+        let retry = match exit.name() {
+            "s_cbranch_execnz" => exec(exit).ok_or(RETRY)?,
+            "s_cbranch_scc1" if std::env::var_os("VICTORY_NO_WREXEC_LOOP").is_none() => {
+                let scc = exit.read(Reg::Scc).ok_or(LOOP)?;
+                let last = block.insts.len() - 1;
+                let at = (0..last)
+                    .rev()
+                    .find(|&i| block.insts[i].write(Reg::Scc).is_some())
+                    .ok_or(LOOP)?;
+                let wrexec = &block.insts[at];
+                // That wrexec is the one the branch reads SCC of, of the form
+                // whose EXEC is the lanes left waiting, and not overwritten
+                // before the branch.
+                let overwritten = (at + 1..last).any(|i| {
+                    block.insts[i].write(Reg::S(EXEC)).is_some()
+                        || self.p.wave64 && block.insts[i].write(Reg::S(EXEC + 1)).is_some()
+                });
+                if wrexec.write(Reg::Scc) != Some(scc)
+                    || !matches!(wrexec.name(), "s_andn2_wrexec_b32" | "s_andn2_wrexec_b64")
+                    || overwritten
+                {
+                    return Err(LOOP);
+                }
+                mask(wrexec.write(Reg::S(EXEC)), wrexec.write(Reg::S(EXEC + 1)))
+                    .ok_or(RETRY)?
+            }
+            _ => return Err(LOOP),
+        };
         let first = self.defs[reads[0].0 as usize].ok_or(LOOP)?;
         let remaining = exec(self.inst(first)).ok_or(SELECT)?;
         if reads.iter().any(|v| {
@@ -4506,6 +4538,55 @@ pub(crate) mod tests {
                 assert_eq!(r.waterfall.reads.len(), 8, "{wave64} {folded}");
             }
         }
+    }
+
+    /// [`cmpx_waterfall`]'s loop with the back edge the title's compiler
+    /// writes for it: the `s_andn2_wrexec` leaves the lanes still waiting in
+    /// EXEC and sets SCC to "some are left", and `s_cbranch_scc1` reads that
+    /// SCC instead of testing EXEC.
+    fn scc_waterfall(wave64: bool) -> Vec<u32> {
+        let mut w = cmpx_waterfall(wave64, true);
+        let wrexec = word_at(&w, if wave64 { 0xBE96_3A16 } else { 0xBE95_4715 });
+        w[wrexec + 1] = 0xBF85_FFF0; // s_cbranch_scc1, the same back edge
+        w
+    }
+
+    #[test]
+    fn a_waterfall_retried_through_a_wrexecs_scc_is_one() {
+        // The same loop, its exit taken on the SCC `s_andn2_wrexec` sets
+        // (`EXEC = S0 & ~EXEC`, `SCC = EXEC != 0`) rather than on EXEC.
+        for wave64 in [false, true] {
+            let execnz = waterfall(&cmpx_waterfall(wave64, true), wave64)
+                .unwrap_or_else(|e| panic!("wave64 {wave64} execnz: {e:?}"));
+            let scc = waterfall(&scc_waterfall(wave64), wave64)
+                .unwrap_or_else(|e| panic!("wave64 {wave64} scc: {e:?}"));
+            assert_eq!(scc.waterfall.compares.len(), 4, "wave64 {wave64}");
+            assert_eq!(scc.waterfall.reads.len(), 8, "wave64 {wave64}");
+            // One per-lane descriptor access either way, the same one.
+            assert_eq!(scc, execnz, "wave64 {wave64}");
+        }
+    }
+
+    #[test]
+    fn a_wrexec_retry_of_other_lanes_than_those_waiting_is_no_waterfall() {
+        // s_andn2_wrexec_b32 s21, vcc_lo: VCC holds the lanes an earlier
+        // compare made (below 16), not the lanes the loop has left waiting,
+        // so the retry drops lanes that had no pass yet.
+        let mut words = scc_waterfall(false);
+        let wrexec = word_at(&words, 0xBE95_4715);
+        words[wrexec] = 0xBE95_476A;
+        assert_eq!(refusal(&words, false), BAD_RETRY);
+    }
+
+    #[test]
+    fn a_wrexec_retry_whose_scc_is_overwritten_is_no_waterfall() {
+        // s_cmp_eq_u32 s0, s0 between the wrexec and the back edge: the SCC
+        // the branch reads is no longer the one the wrexec set.
+        let mut words = scc_waterfall(false);
+        let branch = word_at(&words, 0xBF85_FFF0);
+        words.insert(branch, 0xBF06_0000);
+        words[branch + 1] = 0xBF85_FFEF; // the back edge, one word on
+        assert_eq!(refusal(&words, false), NO_LOOP);
     }
 
     #[test]

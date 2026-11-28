@@ -535,6 +535,44 @@ The 32-lane halves of a wave64 mask that a 32-bit scalar ALU instruction writes 
 
 That program's next refusal was a join, not the lanes that broke out: after a loop that an EXEC skip (`s_cbranch_execz`, `s_cmp_eq_u64 exec, 0` and `s_cbranch_scc1` once lockstep rewrites it) can jump over, an SGPR that holds the loop's mask on one edge and leftover data on the skip's (descriptor dwords, the high one with no value) is read only ANDed with EXEC. On the skip's edge that EXEC is the one the skip found empty, so the AND keeps no lane whatever the SGPR holds: the edge is not needed (`Lower::unneeded_edges` now knows that edge, where the lane algebra could not prove it), and a join that lockstep takes as a number no longer asks for that edge's dwords first. Measured offline (27 November) on the 4,129 refused containers of a boot run: with both changes 28 compute programs translate (`9e5a12054881a74d`, `2fcb1ef0e54c7df4`, an HDR writer, and `113a4779d954d6d2`, `a81f1b5bb0d7ba01`, `dd1d8e07445421e6` among them), 2 more stop at a later refusal, nothing else changes; Metal made the compute pipelines of 21 of the 28 (not run) and the host refused the other 7 as "needs view addresses or write marks". Test: `gfx_refusal_tests::a_join_read_only_with_exec_needs_nothing_from_an_exec_skip` (refused before as "data whose high dword is not known"). The rule also follows the value through one unconditional relay: a join that is not read in its own block but passed unchanged by a single jump into the next block's phi, and read there only ANDed with an EXEC that the skip found empty (a compute program, `d3ff71633430b06d`, was refused as "a lane-mask join of an untracked mask" for want of that). Only one hop and only reads in the relayed-to block count. Tests: `gfx_refusal_tests::a_join_relayed_by_a_jump_and_read_only_with_exec_needs_nothing_from_an_exec_skip` (refused before), the two that stay refused, `a_relay_block_that_rewrites_exec_still_needs_the_data` and `a_wave64_relay_skip_on_exec_lo_alone_does_not_make_an_edge_unneeded`, and on Metal `split_wave_tests::a_mask_relayed_by_a_jump_and_read_only_with_exec_is_its_lanes_in_lockstep`.
 
+## Waterfall loops whose back edge is an `s_andn2_wrexec`'s SCC
+
+The proof that a descriptor read from the first lane is a waterfall loop (`resource::Tracer::waterfall`) took one exit
+form: `s_cbranch_execnz`, the loop running again while EXEC holds a lane. This title's compiler writes the same loop the
+other way round, and the compute container that is 68-95% of a frame's logged GPU time (`383aded38e260005`, whose name is
+not established) keeps all 13 of its waterfall loops that way:
+
+```
+000624: v_readfirstlane_b32 s15, v5        ; the first lane's descriptor index
+000628: v_cmpx_eq_i32 exec_lo, s15, v5     ; EXEC = the lanes sharing it
+000630: s_load_dwordx4 s[28:31], s[22:23], s15
+00063c: buffer_store_format_xyzw ...       ; the access, for those lanes
+000644: s_andn2_wrexec_b32 s20, s20        ; EXEC = s20 & ~EXEC, s20 = EXEC, SCC = EXEC != 0
+000648: s_cbranch_scc1 0x624               ; not s_cbranch_execnz
+```
+
+GFX10's `S_ANDN2_WREXEC_B32 D, S0` sets `EXEC = S0 & ~EXEC`, `D = EXEC` and `SCC = (EXEC != 0)` (RDNA2 ISA, the
+`_saveexec`/`_wrexec` pair), so here EXEC becomes the lanes the pass did not serve, `s20` holds the same, and SCC says
+whether any is left: the branch is taken exactly when `s_cbranch_execnz` would have been. The proof now accepts that
+pair, on the condition that the wrexec is the last writer of SCC in the block, that the branch reads the SCC it writes,
+that it is an `s_andn2_wrexec_b32`/`_b64`, and that nothing between it and the branch rewrites EXEC. The retry mask is
+then the wrexec's own EXEC write, and the three checks that already guard the retry (it keeps no lane that is not
+waiting, no lane the pass served, and no waiting lane it did not serve) apply to it unchanged: the lane model
+(`structure::Lanes`) already knows `_wrexec` writes both its destination and EXEC and sets SCC from the result, so a
+wrexec whose source is not the saved remaining-lanes mask is still refused as "a waterfall loop whose retry does not keep
+the lanes still waiting". Nothing else in the proof changed. `VICTORY_NO_WREXEC_LOOP=1` refuses that form again, to
+compare (it is in `TRANSLATION_SWITCHES`, so the shader cache keys on it).
+
+Measured offline on this container, translated with the native host's options (28 November): the DXIL goes from 28,300 to
+28,148 bytes and the AIR's `air.simd_broadcast_first` calls from 13 to 3, so 10 of the 13 loops are proven away; the
+three that remain are two `buffer_store_format_xyzw` loops (the UAV store, a per-lane table offset) and one that reads a
+descriptor from the heap by a per-lane address. A dispatch of 35x1x1 costs about 2 us either way on an M5 Pro with no
+data behind the descriptors (its root constants and heap empty, so no lane differs and no loop iterates). Tests: no GPU,
+`resource::tests::a_waterfall_retried_through_a_wrexecs_scc_is_one` (wave32 and wave64: the same per-lane access as the
+execnz form), `a_wrexec_retry_of_other_lanes_than_those_waiting_is_no_waterfall`,
+`a_wrexec_retry_whose_scc_is_overwritten_is_no_waterfall`; with a container a run kept,
+`hot_tests::a_hot_containers_loops_come_out_both_ways` (`victory-gpu`, Metal) translates it both ways and times both.
+
 ## Shader and pipeline cache on disk (native path)
 
 On by default; `VICTORY_NO_SHADER_CACHE=1` turns it off (an empty value or `0` leaves it on). Everything lives under the cache folder (`cache_subdir("native-shaders")`, for example `~/.cache/victory/native-shaders/<translator>/`), never in the repo, and is never sent anywhere. Three layers, each written to a temporary name and renamed:

@@ -118,3 +118,84 @@ fn a_hot_containers_dispatch_costs_this_much() {
         }
     }
 }
+
+/// The same container translated both ways, the two forms of the back edge of the waterfall loops
+/// it keeps: with `resource::Tracer::waterfall` taking the title's `s_andn2_wrexec` + `s_cbranch_scc1`
+/// retry (the proof as it stands), and with that form refused (`VICTORY_NO_WREXEC_LOOP=1`, the loops
+/// left whole as before). Prints what each translation made, the DXIL of each (VICTORY_HOT_DUMP),
+/// and what the dispatch costs either way on this GPU.
+///
+/// Ignored: it reads a container a run kept and is no behaviour test. Run it with
+/// `VICTORY_HOT_CONTAINER=<file> cargo test -p victory-gpu --release --lib hot_tests -- --ignored
+/// --test-threads=1`; one thread, because the switch is the process's environment.
+#[test]
+#[ignore = "measures one kept container, translated two ways"]
+fn a_hot_containers_loops_come_out_both_ways() {
+    let Some((path, bytes)) = container() else {
+        eprintln!("skipped: VICTORY_HOT_CONTAINER unset");
+        return;
+    };
+    println!("container {path} ({} B)", bytes.len());
+    let options = || Options {
+        wave32_host: true,
+        zero_copy_memory: true,
+        ..Options::default()
+    };
+    let proven = translate_with(&bytes, options());
+    // SAFETY: this test is run on its own (`--test-threads=1`), and the switch only removes an
+    // acceptance from the waterfall proof, so no other translation in this process reads it.
+    let kept = unsafe {
+        std::env::set_var("VICTORY_NO_WREXEC_LOOP", "1");
+        let kept = translate_with(&bytes, options());
+        std::env::remove_var("VICTORY_NO_WREXEC_LOOP");
+        kept
+    };
+    let (proven, kept) = match (proven, kept) {
+        (Ok(p), Ok(k)) => (p, k),
+        (a, b) => {
+            println!("refused: wrexec proof {:?}, without it {:?}", a.err(), b.err());
+            return;
+        }
+    };
+    describe("wrexec", &proven);
+    describe("kept", &kept);
+    println!(
+        "  dxil with the proof {} B, without {} B, {} bytes differ",
+        proven.dxil.len(),
+        kept.dxil.len(),
+        proven
+            .dxil
+            .iter()
+            .zip(&kept.dxil)
+            .filter(|(a, b)| a != b)
+            .count()
+    );
+    let mut t = Title::new(Metal::new().unwrap(), Arc::new(PoolTable::default()));
+    for (label, shader) in [("wrexec", &proven), ("kept", &kept)] {
+        let pso = match t.compute_pipe(shader, label) {
+            Pipe::Compute(pso) => Pipe::Compute(pso),
+            _ => {
+                println!("{label}: no compute pipeline (refusals {})", t.shaders.refusals());
+                continue;
+            }
+        };
+        let n = shader.user_data_dwords() as usize;
+        for (what, words) in [
+            ("zeros", vec![0; n]),
+            ("counts", (0..n as u32).map(|i| i + 1).collect()),
+            ("spread", (0..n as u32).map(|i| 0x1000 * (i + 1) + 7).collect()),
+        ] {
+            for (k, groups) in [(1usize, (35, 1, 1)), (51, (35, 1, 1))] {
+                let took = time(k, groups, &words, &pso, &t);
+                println!(
+                    "  {label} {what}: {k}x of {}x{}x{} in {:.3} ms ({:.2} us each)",
+                    groups.0,
+                    groups.1,
+                    groups.2,
+                    took.as_secs_f64() * 1e3,
+                    took.as_secs_f64() * 1e6 / k as f64
+                );
+            }
+        }
+    }
+}
