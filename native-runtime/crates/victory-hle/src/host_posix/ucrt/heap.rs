@@ -1,50 +1,113 @@
-//! `api-ms-win-crt-heap`: the host allocator (16-byte aligned, and
-//! `_aligned_*` memory is freeable by `free`, so either free works).
+//! `api-ms-win-crt-heap`: the title's allocator -- mimalloc (16-byte aligned, and `_aligned_*`
+//! memory is freeable by `free`, so either free works).
+//!
+//! The title calls `malloc`/`free` from every thread it has, many times a frame. On macOS the
+//! process runs x86-64 under Rosetta, where even a relaxed atomic read-modify-write costs a
+//! handshake mimalloc's own counters avoid: the live-bytes accounting is therefore per thread (see
+//! [`heap_bytes`]).
 
+use std::cell::Cell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicIsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
-use super::{EINVAL, ENOMEM, exports, libc, set_errno};
+use libmimalloc_sys as mi;
+
+use super::{EINVAL, ENOMEM, exports, set_errno};
+
+unsafe extern "C" {
+    /// `mi_usable_size`, which the bindings only declare behind their `extended` feature: the bytes
+    /// a block holds (at least what was asked for, rounded up as the allocator's size class is).
+    fn mi_usable_size(p: *const c_void) -> usize;
+}
 
 static NEW_MODE: AtomicI32 = AtomicI32::new(0);
 
-/// Bytes live in the title's C runtime heap -- the host allocator behind its `malloc`/`new`.
+/// Every thread's live-bytes counter, for [`heap_bytes`]: this thread's is in [`LIVE`].
+///
+/// A thread's counter is a cache line of its own that only that thread writes -- a plain load and a
+/// store, never a read-modify-write, which under Rosetta costs a handshake between the cores. A
+/// counter stays here after its thread ends, because a block can outlive the thread that allocated
+/// it and be freed by another one: that free counts against the dead thread's counter, and dropping
+/// the counter would lose it. The cost is one cache line per thread that has ever allocated.
+static COUNTERS: OnceLock<Mutex<Vec<&'static AtomicIsize>>> = OnceLock::new();
+
+fn registry() -> &'static Mutex<Vec<&'static AtomicIsize>> {
+    COUNTERS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+thread_local! {
+    /// This thread's counter, or null until it first allocates.
+    static LIVE: Cell<*const AtomicIsize> = const { Cell::new(std::ptr::null()) };
+}
+
+/// This thread's live-bytes counter, made on first use.
+fn counter() -> &'static AtomicIsize {
+    LIVE.with(|slot| {
+        let p = slot.get();
+        if !p.is_null() {
+            // SAFETY: the counter this thread registered, which never leaves the registry.
+            return unsafe { &*p };
+        }
+        let counter: &'static AtomicIsize = Box::leak(Box::new(AtomicIsize::new(0)));
+        registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(counter);
+        slot.set(counter);
+        counter
+    })
+}
+
+/// Counts `delta` bytes into this thread's counter.
+#[inline]
+fn count(delta: isize) {
+    let c = counter();
+    c.store(c.load(Ordering::Relaxed) + delta, Ordering::Relaxed);
+}
+
+/// Bytes live in the title's C runtime heap -- the allocator behind its `malloc`/`new`.
 ///
 /// On the console this heap comes out of the title's memory budget like everything else, so it is
 /// counted as the title's (not the host's): `xmem::title_memory` reports it, and the memory line
 /// shows it. Without this the title's pools (7,607 MiB, its whole console budget) plus 2+ GB of
 /// heap looked like 7.6 GB used, while the process held 13 GB.
-static HEAP_LIVE: AtomicUsize = AtomicUsize::new(0);
-
-/// [`HEAP_LIVE`] in bytes.
+///
+/// The figure is the sum of the threads' counters ([`COUNTERS`]), clamped at zero: a block freed on
+/// another thread than the one that allocated it counts against that thread, which may take its own
+/// figure below zero.
 pub fn heap_bytes() -> u64 {
-    HEAP_LIVE.load(Ordering::Relaxed) as u64
+    let live: i64 = registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|c| c.load(Ordering::Relaxed) as i64)
+        .sum();
+    live.max(0) as u64
 }
 
-/// Counts `p` (a live block) into [`HEAP_LIVE`], and returns it.
-fn counted(p: *mut c_void) -> *mut c_void {
-    // SAFETY: a block this module allocated.
-    let bytes = if p.is_null() { 0 } else { unsafe { libc::malloc_size(p) } };
-    HEAP_LIVE.fetch_add(bytes, Ordering::Relaxed);
-    p
+/// The block `p` holds, in bytes (0 for null).
+fn block_size(p: *const c_void) -> usize {
+    if p.is_null() {
+        return 0;
+    }
+    // SAFETY: a block this module allocated, and has not freed yet.
+    unsafe { mi_usable_size(p) }
 }
 
-/// The block `p` held, for [`free`] and `realloc` (0 for null).
-fn block_size(p: *mut c_void) -> usize {
-    // SAFETY: a block this module allocated.
-    if p.is_null() { 0 } else { unsafe { libc::malloc_size(p) } }
-}
-
+/// Counts `p` (a live block) and returns it; a null answer is out of memory.
 fn checked(p: *mut c_void) -> *mut c_void {
     if p.is_null() {
         set_errno(ENOMEM);
+        return p;
     }
-    counted(p)
+    count(block_size(p) as isize);
+    p
 }
 
 pub extern "system" fn malloc(size: usize) -> *mut c_void {
     // SAFETY: plain allocation.
-    checked(unsafe { libc::malloc(size.max(1)) })
+    checked(unsafe { mi::mi_malloc(size.max(1)) })
 }
 
 pub extern "system" fn calloc(count: usize, size: usize) -> *mut c_void {
@@ -53,35 +116,38 @@ pub extern "system" fn calloc(count: usize, size: usize) -> *mut c_void {
     } else {
         (count, size)
     };
-    // SAFETY: plain allocation (overflow gives null).
-    checked(unsafe { libc::calloc(count, size) })
+    let Some(total) = count.checked_mul(size) else {
+        set_errno(ENOMEM);
+        return std::ptr::null_mut();
+    };
+    // SAFETY: plain zeroed allocation.
+    checked(unsafe { mi::mi_zalloc(total) })
 }
 
 pub extern "system" fn realloc(p: *mut c_void, size: usize) -> *mut c_void {
     if size == 0 && !p.is_null() {
         // The CRT frees on a zero size and returns null.
-        // SAFETY: the title's own allocation.
-        unsafe { libc::free(p) };
+        free(p);
         return std::ptr::null_mut();
     }
     let before = block_size(p);
-    // SAFETY: null or the title's own allocation.
-    let q = unsafe { libc::realloc(p, size.max(1)) };
+    // SAFETY: null or the title's own allocation; on failure the old block stays live.
+    let q = unsafe { mi::mi_realloc(p, size.max(1)) };
     if q.is_null() {
-        // The old block is still the title's.
         set_errno(ENOMEM);
         return q;
     }
-    HEAP_LIVE.fetch_sub(before, Ordering::Relaxed);
-    checked(q)
+    count(block_size(q) as isize - before as isize);
+    q
 }
 
 pub extern "system" fn free(p: *mut c_void) {
-    if !p.is_null() {
-        HEAP_LIVE.fetch_sub(block_size(p), Ordering::Relaxed);
-        // SAFETY: the title's own allocation.
-        unsafe { libc::free(p) };
+    if p.is_null() {
+        return;
     }
+    count(-(block_size(p) as isize));
+    // SAFETY: the title's own allocation (aligned ones included).
+    unsafe { mi::mi_free(p) };
 }
 
 pub extern "system" fn _recalloc(p: *mut c_void, count: usize, size: usize) -> *mut c_void {
@@ -97,12 +163,7 @@ pub extern "system" fn _recalloc(p: *mut c_void, count: usize, size: usize) -> *
             std::ptr::null_mut()
         };
     }
-    let old = if p.is_null() {
-        0
-    } else {
-        // SAFETY: the title's own allocation.
-        unsafe { libc::malloc_size(p) }
-    };
+    let old = block_size(p);
     let q = realloc(p, total);
     if !q.is_null() && total > old {
         // SAFETY: the new tail of the block just resized.
@@ -116,8 +177,7 @@ pub extern "system" fn _msize(p: *mut c_void) -> usize {
         set_errno(EINVAL);
         return usize::MAX;
     }
-    // SAFETY: the title's own allocation.
-    unsafe { libc::malloc_size(p) }
+    block_size(p)
 }
 
 pub extern "system" fn _expand(_p: *mut c_void, _size: usize) -> *mut c_void {
@@ -130,17 +190,12 @@ pub extern "system" fn _aligned_malloc(size: usize, align: usize) -> *mut c_void
         set_errno(EINVAL);
         return std::ptr::null_mut();
     }
-    let mut out = std::ptr::null_mut();
-    // SAFETY: a valid out pointer; `align` is a power of two.
-    let r = unsafe { libc::posix_memalign(&mut out, align.max(16), size.max(1)) };
-    if r != 0 {
-        set_errno(ENOMEM);
-        return std::ptr::null_mut();
-    }
-    counted(out)
+    // SAFETY: `align` is a power of two, at least 16 as the CRT's own blocks are.
+    checked(unsafe { mi::mi_malloc_aligned(size.max(1), align.max(16)) })
 }
 
 pub extern "system" fn _aligned_free(p: *mut c_void) {
+    // Aligned blocks are freed by the plain `free`, as the CRT documents.
     free(p);
 }
 
@@ -152,15 +207,18 @@ pub extern "system" fn _aligned_realloc(p: *mut c_void, size: usize, align: usiz
         free(p);
         return std::ptr::null_mut();
     }
-    let q = _aligned_malloc(size, align);
-    if !q.is_null() {
-        // SAFETY: both are live blocks of at least the copied length.
-        unsafe {
-            let n = libc::malloc_size(p).min(size);
-            std::ptr::copy_nonoverlapping(p.cast::<u8>(), q.cast::<u8>(), n);
-        }
-        free(p);
+    if !align.is_power_of_two() {
+        set_errno(EINVAL);
+        return std::ptr::null_mut();
     }
+    let before = block_size(p);
+    // SAFETY: the title's own allocation; on failure the old block stays live.
+    let q = unsafe { mi::mi_realloc_aligned(p, size, align.max(16)) };
+    if q.is_null() {
+        set_errno(ENOMEM);
+        return q;
+    }
+    count(block_size(q) as isize - before as isize);
     q
 }
 
@@ -230,6 +288,18 @@ mod tests {
         assert!(!a.is_null());
         assert!(heap_bytes() >= before + 65536, "and a later block is counted too");
         free(a);
+    }
+
+    /// A block freed on another thread than it was allocated on still leaves the sum.
+    #[test]
+    fn the_sum_survives_a_block_freed_by_another_thread() {
+        let before = heap_bytes();
+        let p = malloc(1 << 20) as usize;
+        assert!(heap_bytes() >= before + (1 << 20));
+        std::thread::spawn(move || free(p as *mut c_void))
+            .join()
+            .unwrap();
+        assert!(heap_bytes() <= before + 4096, "the freed megabyte is gone");
     }
 
     #[test]
@@ -315,9 +385,9 @@ mod tests {
     /// A game-like size mix: mostly small, a few large (16 B to 64 KiB).
     fn bench_size(r: u64) -> usize {
         match r % 10 {
-            0..=6 => 16 << (r / 10 % 5),   // 16 B to 256 B
-            7..=8 => 256 << (r / 10 % 4),  // 256 B to 2 KiB
-            _ => 4096 << (r / 10 % 5),     // 4 KiB to 64 KiB
+            0..=6 => 16 << (r / 10 % 5),  // 16 B to 256 B
+            7..=8 => 256 << (r / 10 % 4), // 256 B to 2 KiB
+            _ => 4096 << (r / 10 % 5),    // 4 KiB to 64 KiB
         }
     }
 

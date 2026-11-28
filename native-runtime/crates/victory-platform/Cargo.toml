@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# The counters wrap mimalloc on macOS (`alloc.rs`), as the title's own heap uses it.
+mimalloc.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",

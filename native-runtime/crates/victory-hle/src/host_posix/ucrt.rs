@@ -45,16 +45,11 @@ pub(crate) fn run_exit_handlers() {
     runtime::_cexit();
 }
 
-/// libSystem functions this module calls (the allocator and `libm`).
+/// libSystem functions this module calls (`libm`, seeding, the process end). The allocator is
+/// `heap`'s (mimalloc), not libSystem's, so nothing here may hand the title memory from `malloc`.
 pub(super) mod libc {
     use std::ffi::{c_int, c_void};
     unsafe extern "C" {
-        pub fn malloc(n: usize) -> *mut c_void;
-        pub fn calloc(n: usize, m: usize) -> *mut c_void;
-        pub fn realloc(p: *mut c_void, n: usize) -> *mut c_void;
-        pub fn free(p: *mut c_void);
-        pub fn posix_memalign(out: *mut *mut c_void, align: usize, n: usize) -> c_int;
-        pub fn malloc_size(p: *const c_void) -> usize;
         pub fn arc4random_buf(p: *mut c_void, n: usize);
         pub fn _exit(code: c_int) -> !;
         pub fn erf(x: f64) -> f64;

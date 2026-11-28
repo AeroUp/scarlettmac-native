@@ -178,7 +178,7 @@ pub extern "system" fn _register_onexit_function(table: *mut OnExitTable, f: usi
         let cap = t.end.offset_from(t.first).max(0) as usize;
         if used == cap {
             let new_cap = (cap * 2).max(8);
-            let p = libc::realloc(t.first.cast(), new_cap * 8).cast::<usize>();
+            let p = super::heap::realloc(t.first.cast(), new_cap * 8).cast::<usize>();
             if p.is_null() {
                 return -1;
             }
@@ -207,7 +207,7 @@ pub extern "system" fn _execute_onexit_table(table: *mut OnExitTable) -> i32 {
                 call_win64(f, &[]);
             }
         }
-        libc::free((*table).first.cast());
+        super::heap::free((*table).first.cast());
         *table = OnExitTable {
             first: std::ptr::null_mut(),
             last: std::ptr::null_mut(),
@@ -798,7 +798,7 @@ pub extern "system" fn _dupenv_s(buf: *mut *mut u8, len: *mut usize, name: *cons
             }
             return 0;
         };
-        let p = libc::malloc(v.len() + 1).cast::<u8>();
+        let p = super::heap::malloc(v.len() + 1).cast::<u8>();
         if p.is_null() {
             return super::fail(super::ENOMEM);
         }

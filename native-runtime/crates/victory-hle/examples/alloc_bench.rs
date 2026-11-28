@@ -8,14 +8,18 @@
 use std::hint::black_box;
 use std::time::Instant;
 
+/// The allocator `apps/victory` installs on macOS, so these are the host's own numbers.
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const OPS: usize = 500_000;
 
 /// A game-like size mix: mostly small blocks, a few large ones (16 B to 64 KiB).
 fn size_of(r: u64) -> usize {
     match r % 10 {
-        0..=6 => 16 << (r / 10 % 5),   // 16 B to 256 B
-        7..=8 => 256 << (r / 10 % 4),  // 256 B to 2 KiB
-        _ => 4096 << (r / 10 % 5),     // 4 KiB to 64 KiB
+        0..=6 => 16 << (r / 10 % 5),  // 16 B to 256 B
+        7..=8 => 256 << (r / 10 % 4), // 256 B to 2 KiB
+        _ => 4096 << (r / 10 % 5),    // 4 KiB to 64 KiB
     }
 }
 

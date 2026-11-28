@@ -12,6 +12,15 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+/// What the counters wrap: base macOS allocations go to mimalloc, the C library the title's own
+/// `malloc` is (`victory_hle`'s `host_posix::ucrt::heap`), so a block either side allocated the
+/// host can free, and a frame's many small host allocations are made in mimalloc's per-thread
+/// arenas. Elsewhere the platform's `malloc`, as before.
+#[cfg(target_os = "macos")]
+const INNER: mimalloc::MiMalloc = mimalloc::MiMalloc;
+#[cfg(not(target_os = "macos"))]
+const INNER: System = System;
+
 /// The allocator `apps/victory` installs on macOS (`#[global_allocator]`).
 pub struct CountingAlloc;
 
@@ -72,12 +81,12 @@ fn take(n: usize) {
     }
 }
 
-// SAFETY: every method forwards to `System` (the platform's `malloc`) and only adds the counters
-// around it; the layout rules are the trait's.
+// SAFETY: every method forwards to `INNER` (mimalloc on macOS, else the platform's `malloc`) and
+// only adds the counters around it; the layout rules are the trait's.
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: forwarded, with the caller's layout.
-        let p = unsafe { System.alloc(layout) };
+        let p = unsafe { INNER.alloc(layout) };
         if !p.is_null() {
             add(layout.size());
         }
@@ -86,7 +95,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         // SAFETY: forwarded, with the caller's layout.
-        let p = unsafe { System.alloc_zeroed(layout) };
+        let p = unsafe { INNER.alloc_zeroed(layout) };
         if !p.is_null() {
             add(layout.size());
         }
@@ -96,12 +105,12 @@ unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         take(layout.size());
         // SAFETY: forwarded, with the caller's layout.
-        unsafe { System.dealloc(ptr, layout) }
+        unsafe { INNER.dealloc(ptr, layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         // SAFETY: forwarded, with the caller's layout and the new size.
-        let p = unsafe { System.realloc(ptr, layout, new_size) };
+        let p = unsafe { INNER.realloc(ptr, layout, new_size) };
         if !p.is_null() {
             take(layout.size());
             add(new_size);
