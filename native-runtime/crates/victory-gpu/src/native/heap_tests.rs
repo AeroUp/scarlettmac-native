@@ -289,14 +289,14 @@ fn a_released_texture_leaves_the_heap() {
     t.host.release_resource(green);
     assert_eq!(t.host.cleared(), 1);
     assert!(!t.host.knows(green) && t.host.knows(red));
-    assert!(heap.heap.mirrored.borrow().contains_key(&1), "its old record is not mirrored again");
+    assert!(heap.heap.mirrored.borrow().contains(1), "its old record is not mirrored again");
     assert!(heap.heap.take_entries(green).is_empty() && heap.heap.take_entries(red) == [0]);
     // Released again, or a buffer: nothing to clear.
     t.host.release_resource(green);
     assert_eq!(t.host.cleared(), 1);
     // A texture at the released one's address: the entry is checked again, the other is not.
     t.host.register_texture(green, &t.host.texture(&TextureDesc::d2(Format::Rgba8Unorm, 1, 1)).unwrap());
-    assert!(!heap.heap.mirrored.borrow().contains_key(&1) && heap.heap.mirrored.borrow().contains_key(&0));
+    assert!(!heap.heap.mirrored.borrow().contains(1) && heap.heap.mirrored.borrow().contains(0));
 }
 
 /// A compute program of the title's shape: a raw UAV in the table at user data 4, and the
@@ -727,7 +727,7 @@ fn a_heap_record_the_title_zeroes_with_plain_stores_reads_the_null_view_at_the_n
     assert!(crate::descriptor::view(slot).is_none(), "an empty record");
     // Seen at the dispatch: the stride is 0 and the stores go to the null view.
     assert_eq!(run(&t), [canary; 3], "the zeroed record's old view");
-    assert!(!heap.heap.mirrored.borrow().contains_key(&2), "nothing mirrored there any more");
+    assert!(!heap.heap.mirrored.borrow().contains(2), "nothing mirrored there any more");
     assert_eq!(run(&t), [canary; 3], "a second dispatch");
     // A view written there again with plain stores is mirrored again.
     crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &view, slot);

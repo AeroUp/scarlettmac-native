@@ -332,6 +332,63 @@ fn read_texture_chunk(
     whole
 }
 
+/// Fills `out` from `[at, at + out.len())` for a *scanner* round, leaving alone the 16 KiB pages
+/// nothing has ever written (`mem::content_pages`): a read of such a page faults it in, and a fresh
+/// anonymous page is dirty, so reading a streamed texture's untouched pages whole made the title's
+/// pools resident page by page (the scanner reads every watched texture, round after round). Those
+/// pages read as zeros — exactly what the title has there — and a page it writes later holds
+/// content, so the next round reads it. A page *paged out or in the compressor* also holds
+/// content (`MINCORE_PAGED_OUT`, not `MINCORE_INCORE`) and is read normally: it is only "empty"
+/// when `mincore` reports no bit but `MINCORE_ANONYMOUS`.
+///
+/// `false` where some of the range cannot be read at all (the caller's `partial`); a page that is
+/// resident but unmapped there is still tried, as before.
+pub(super) fn read_scanned(memory: Option<&PoolTable>, at: usize, out: &mut [u8], known_partial: bool) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        const PAGE: usize = 1 << 14;
+        let Some(end) = at.checked_add(out.len()) else {
+            out.fill(0);
+            return false;
+        };
+        let mut whole = true;
+        let mut held = [0u8; 64];
+        let mut pos = at;
+        while pos < end {
+            // The pages of this window, asked of the kernel once (64 pages, a MiB at a time).
+            let first_page = pos & !(PAGE - 1);
+            let batch = end.saturating_sub(first_page).div_ceil(PAGE).clamp(1, held.len());
+            let pages = &mut held[..batch];
+            let window = end.min(first_page + batch * PAGE);
+            if !victory_platform::mem::content_pages(first_page, pages) {
+                // `mincore` does not know the range (a hole, or memory no pool maps): read it the
+                // way a submission does, zeros where it cannot.
+                whole &= read_bytes(memory, pos, &mut out[pos - at..window - at], known_partial);
+                pos = window;
+                continue;
+            }
+            while pos < window {
+                let this = pos & !(PAGE - 1);
+                let stop = window.min(this + PAGE);
+                let part = &mut out[pos - at..stop - at];
+                if pages.get((this - first_page) / PAGE).copied() == Some(1) {
+                    whole &= read_bytes(memory, pos, part, known_partial);
+                } else {
+                    // Nobody has written this page: reading it would make it resident (and dirty)
+                    // for a texture that is zeros there. It reads as zeros without being touched.
+                    part.fill(0);
+                }
+                pos = stop;
+            }
+        }
+        whole
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        read_bytes(memory, at, out, known_partial)
+    }
+}
+
 /// Reads `[at, at + out.len())` of title memory: coalescing mapped spans through [`PoolTable`]
 /// first when a pool backs the range (one fault-checked `safe_read` per contiguous mapped span and
 /// zero syscalls over unmapped fine-mip holes), else through [`read_texture_bytes_known`].
@@ -810,7 +867,7 @@ fn scan_round(watched: &Watched, buf: &mut [u8]) {
         for off in (0..size).step_by(buf.len()) {
             let n = buf.len().min(size - off);
             let started = std::time::Instant::now();
-            unreadable |= !read_bytes(pool.as_deref(), at + off, &mut buf[..n], was_partial);
+            unreadable |= !read_scanned(pool.as_deref(), at + off, &mut buf[..n], was_partial);
             let between = std::time::Instant::now();
             h.update(&buf[..n]);
             read += between - started;
@@ -3386,12 +3443,13 @@ pub(super) const SOON_FRAMES: u64 = 10;
 /// frame.
 pub const MIN_TEXTURE_BUDGET: u64 = 1536 << 20;
 
-/// Bytes of decoded host texture copies to allow when nothing is set: a small pool, since a
-/// texture whose layout Metal can address is sampled straight from title memory
-/// ([`Title::zero_copy_texture`]) and holds none. The target is a total footprint near the
-/// console's (8 GB on a Series S), so the decoded copies are hundreds of MiB, not the title's
-/// memory.
-pub const DEFAULT_TEXTURE_BUDGET: u64 = 512 << 20;
+/// Bytes of decoded host texture copies to allow when nothing is set: 2 GiB. A texture whose
+/// layout Metal can address is sampled straight from title memory ([`Title::zero_copy_texture`])
+/// and holds none, but the copies a world frame names cannot be given up, and on Series S runs
+/// those alone were 1.0-1.9 GiB, so a 512 MiB budget only made the budget churn. 2 GiB keeps a
+/// world frame's copies with room to spare while staying well under the 3 GiB the earlier runs
+/// used, toward a footprint near the console's.
+pub const DEFAULT_TEXTURE_BUDGET: u64 = 2048 << 20;
 
 /// Bytes of decoded host texture copies to allow: `VICTORY_METAL_TEXTURE_BUDGET_MB` MiB, else
 /// [`DEFAULT_TEXTURE_BUDGET`]. `0` (or anything not a number) turns the budget off.

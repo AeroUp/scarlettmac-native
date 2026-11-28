@@ -1090,6 +1090,8 @@ mod tests {
             "VICTORY_WARP",
             "VICTORY_PC_DXC",
             "VICTORY_DXIL",
+            // Reports the `select` count; the translation is the same either way.
+            "VICTORY_STATS",
         ];
         fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             for entry in std::fs::read_dir(dir).unwrap() {

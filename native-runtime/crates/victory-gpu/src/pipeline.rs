@@ -66,8 +66,11 @@ pub(crate) struct Shader {
     /// refusal) and let it go: a run holds one per distinct shader its title
     /// passes, and nothing reads it after. Off Windows nothing translates,
     /// so only tests keep it.
-    #[cfg(any(windows, test, target_os = "macos"))]
+    #[cfg(windows)]
     container: Mutex<Vec<u8>>,
+    /// The container on the native host: a copy, or a mapping of the shader cache's file.
+    #[cfg(target_os = "macos")]
+    container: Mutex<Container>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
     /// Its translation for the native host (container let go once made).
@@ -249,19 +252,112 @@ fn with_first_binds<R>(f: impl FnOnce(&mut crate::prewarm::FirstBinds) -> R) -> 
     }))
 }
 
+/// A shader's container on the native host: the title's bytes as they were, either a copy of the
+/// host's own or a window of a file in the shader cache (`shader_cache::container_file`).
+///
+/// A run keeps one per distinct vertex and pixel shader (a rectangle-list draw translates a vertex
+/// program again, an integer colour target a pixel program), 21,600 of them and 236 MiB in the run
+/// of 28 November 16:47 — all of it dirty anonymous memory for bytes that never change. Mapped,
+/// the pages are clean and file-backed: the kernel drops them under pressure instead of swapping
+/// them, and `containers_mib` counts only what is still owned.
+#[cfg(target_os = "macos")]
+pub(crate) enum Container {
+    Owned(Vec<u8>),
+    Mapped(std::sync::Arc<crate::mmap::Map>, std::ops::Range<usize>),
+}
+
+#[cfg(target_os = "macos")]
+impl Container {
+    /// The container's bytes: written into the cache and mapped when there is a cache folder
+    /// (crate is outside the repo, and one file per content, so a run finds what an earlier one
+    /// wrote), else the host's own copy.
+    fn new(hash: &str, bytes: &[u8]) -> Container {
+        if bytes.is_empty() {
+            return Container::Owned(Vec::new());
+        }
+        match crate::shader_cache::container_file(hash) {
+            Some(path) => Container::at(&path, bytes),
+            None => Container::Owned(bytes.to_vec()),
+        }
+    }
+
+    /// The container kept at `path`: written there if the file is not yet, then mapped. `Owned`
+    /// when the file cannot be written or does not hold these bytes (a cut entry, or one of
+    /// another build: the name is the container's hash, so this is the belt to that brace).
+    fn at(path: &std::path::Path, bytes: &[u8]) -> Container {
+        if !path.is_file() && !write_then_rename(path, bytes) {
+            return Container::Owned(bytes.to_vec());
+        }
+        match crate::mmap::Map::open(path) {
+            Ok(map) if map.bytes() == bytes => Container::Mapped(map, 0..bytes.len()),
+            _ => Container::Owned(bytes.to_vec()),
+        }
+    }
+
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        match self {
+            Container::Owned(bytes) => bytes,
+            Container::Mapped(map, range) => &map.bytes()[range.clone()],
+        }
+    }
+
+    /// Bytes the host's own heap holds for it (a mapping is the page cache's, not the heap's).
+    fn owned_len(&self) -> usize {
+        match self {
+            Container::Owned(bytes) => bytes.len(),
+            Container::Mapped(..) => 0,
+        }
+    }
+
+    /// Lets the bytes go (a translated compute program is not read again).
+    fn clear(&mut self) {
+        *self = Container::Owned(Vec::new());
+    }
+}
+
+/// Writes `bytes` to `path` through a temporary name of its own and a rename, so a concurrent
+/// reader sees the whole file or none: the same rule the decoded-texture cache's stores follow
+/// (two writers sharing a temporary name cut each other's published entry).
+#[cfg(target_os = "macos")]
+fn write_then_rename(path: &std::path::Path, bytes: &[u8]) -> bool {
+    use std::io::Write as _;
+    static STORES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = STORES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp-{}-{n}", std::process::id()));
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            drop(file);
+            std::fs::rename(&tmp, path)
+        });
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    true
+}
+
 impl Shader {
     fn new(stage: &'static str, bytes: &[u8]) -> Shader {
         let hash = blake3::hash(bytes).to_hex()[..16].to_owned();
+        // Before the struct takes the hash: on the native host the container is stored under it.
+        #[cfg(target_os = "macos")]
+        let container = {
+            let container = Container::new(hash.as_str(), bytes);
+            CONTAINER_BYTES.fetch_add(container.owned_len(), std::sync::atomic::Ordering::Relaxed);
+            Mutex::new(container)
+        };
         Shader {
             stage,
             hash,
             size: bytes.len(),
-            #[cfg(any(windows, test, target_os = "macos"))]
-            container: {
-                #[cfg(target_os = "macos")]
-                CONTAINER_BYTES.fetch_add(bytes.len(), std::sync::atomic::Ordering::Relaxed);
-                Mutex::new(bytes.to_vec())
-            },
+            #[cfg(windows)]
+            container: Mutex::new(bytes.to_vec()),
+            #[cfg(target_os = "macos")]
+            container,
             #[cfg(windows)]
             translated: OnceLock::new(),
             #[cfg(target_os = "macos")]
@@ -288,24 +384,23 @@ impl Shader {
             .get_or_init(|| {
                 let mut container = self.container.lock().unwrap_or_else(|e| e.into_inner());
                 // For `victory translate --cache`, once the translator has changed.
-                crate::native::shaders::keep(&container);
-                let made = crate::native::shaders::translate(&container).map(Arc::new);
+                crate::native::shaders::keep(container.as_slice());
+                let made = crate::native::shaders::translate(container.as_slice()).map(Arc::new);
                 if (made.is_err() || std::env::var_os("VICTORY_DUMP_ALL_SHADERS").is_some())
                     && let Some(dir) = std::env::var_os("VICTORY_DUMP_REFUSED")
                 {
-                    let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{}_{}.bin", self.stage, self.hash)), &*container);
+                    let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{}_{}.bin", self.stage, self.hash)), container.as_slice());
                 }
                 // `VICTORY_TRACE_GPU_VERTICES`: what a dispatch of it that is dropped may write.
                 #[cfg(target_os = "macos")]
                 if self.stage == "compute" && crate::native::gpu_vertex_trace::on() {
-                    let _ = self.writes.set(crate::native::gpu_vertex_trace::profile_of(&container).map(Arc::new));
+                    let _ = self.writes.set(crate::native::gpu_vertex_trace::profile_of(container.as_slice()).map(Arc::new));
                 }
                 // A vertex shader keeps its container (a rectangle-list draw translates it again),
                 // and a pixel shader its (integer colour targets do: the title may have freed it).
                 if self.stage != "vertex" && self.stage != "pixel" {
-                    #[cfg(target_os = "macos")]
-                    CONTAINER_BYTES.fetch_sub(container.len(), std::sync::atomic::Ordering::Relaxed);
-                    *container = Vec::new();
+                    CONTAINER_BYTES.fetch_sub(container.owned_len(), std::sync::atomic::Ordering::Relaxed);
+                    container.clear();
                 }
                 made
             })
@@ -324,10 +419,11 @@ impl Shader {
             return p.clone();
         }
         let container = self.container.try_lock().ok()?;
-        if container.is_empty() {
+        let bytes = container.as_slice();
+        if bytes.is_empty() {
             return None;
         }
-        let p = crate::native::gpu_vertex_trace::profile_of(&container).map(Arc::new);
+        let p = crate::native::gpu_vertex_trace::profile_of(bytes).map(Arc::new);
         drop(container);
         let _ = self.writes.set(p.clone());
         p
@@ -395,8 +491,8 @@ impl Shader {
     /// it (a compute shader's is let go once translated).
     fn container_again(&self) -> Result<Vec<u8>, String> {
         let kept = self.container.lock().unwrap_or_else(|e| e.into_inner());
-        if !kept.is_empty() {
-            return Ok(kept.clone());
+        if !kept.as_slice().is_empty() {
+            return Ok(kept.as_slice().to_vec());
         }
         drop(kept);
         let mut container = vec![0; self.size];
@@ -426,13 +522,13 @@ impl Shader {
     /// Whether [`Self::translate_extra`] would find its translation on disk.
     pub(crate) fn extra_cached(&self, rect: bool, extra: u32, copy: [u8; 32]) -> bool {
         let container = self.container.lock().unwrap_or_else(|e| e.into_inner());
-        crate::native::shaders::extra_cached(&container, rect, extra, copy)
+        crate::native::shaders::extra_cached(container.as_slice(), rect, extra, copy)
     }
 
     /// A translation that also writes the `TEXCOORD` parameters in `extra` (not cached).
     pub(crate) fn translate_extra(&self, rect: bool, extra: u32, copy: [u8; 32]) -> Result<Arc<victory_shader::emit::HostShader>, String> {
         let container = self.container.lock().unwrap_or_else(|e| e.into_inner());
-        crate::native::shaders::translate_extra(&container, rect, extra, copy).map(Arc::new)
+        crate::native::shaders::translate_extra(container.as_slice(), rect, extra, copy).map(Arc::new)
     }
 
     /// The translation for rectangle-list draws, made on first use.
@@ -440,7 +536,7 @@ impl Shader {
         self.rect
             .get_or_init(|| {
                 let container = self.container.lock().unwrap_or_else(|e| e.into_inner());
-                crate::native::shaders::translate_rect(&container).map(Arc::new)
+                crate::native::shaders::translate_rect(container.as_slice()).map(Arc::new)
             })
             .as_ref()
             .map_err(String::as_str)
@@ -1604,6 +1700,33 @@ mod tests {
         );
     }
 
+    /// On the native host a container kept for a later translation is a file in the shader cache
+    /// mapped into the host, not a copy of its own: its bytes are the title's, the pages are the
+    /// page cache's (clean, droppable), and `containers_mib` counts only what is still owned.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_kept_container_is_mapped_from_the_shader_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("ab").join("abcdef0123456789");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let bytes: Vec<u8> = (0..5000u32).map(|i| (i * 7 % 251) as u8).collect();
+        // A store, a rename and a mapping, exactly as `Shader::new` does it with a cache folder.
+        let mapped = Container::at(&file, &bytes);
+        assert!(file.is_file(), "the container is written into the cache folder");
+        assert!(matches!(mapped, Container::Mapped(..)), "a kept container is a mapping");
+        assert_eq!(mapped.as_slice(), bytes.as_slice(), "and reads the title's bytes");
+        assert_eq!(mapped.owned_len(), 0, "nothing of it is the host's own heap");
+        // Making the same container again maps the file this run wrote: one file per content.
+        let again = Container::at(&file, &bytes);
+        assert!(matches!(again, Container::Mapped(..)));
+        assert_eq!(again.as_slice(), bytes.as_slice());
+        // A file of another length, or of other bytes, is not served as this container's.
+        std::fs::write(&file, &bytes[..100]).unwrap();
+        let short = Container::at(&file, &bytes);
+        assert_eq!(short.as_slice(), bytes.as_slice(), "a short file is not used");
+        assert!(matches!(short, Container::Owned(..)), "the bytes are copied instead");
+    }
+
     use super::*;
     use crate::object::{S_OK, slot};
 
@@ -1667,7 +1790,7 @@ mod tests {
         pipeline(p)
             .shaders
             .iter()
-            .map(|s| (s.stage, s.container.lock().unwrap().clone()))
+            .map(|s| (s.stage, s.container.lock().unwrap().as_slice().to_vec()))
             .collect()
     }
 
@@ -2012,7 +2135,7 @@ mod pieces_tests {
         let p = test_compute(&held);
         let shader = pipeline(p).shaders[0].clone();
         let plain = shader.native().expect("translates").clone();
-        assert!(shader.container.lock().unwrap().is_empty());
+        assert!(shader.container.lock().unwrap().as_slice().is_empty());
         let (hash, again) = native_threads(p);
         assert_eq!(hash, shader.hash);
         assert_eq!((counts(&plain), counts(&again.expect("translated again"))), (0, 1), "the count in x");

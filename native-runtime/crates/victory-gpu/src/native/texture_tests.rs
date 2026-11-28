@@ -476,6 +476,54 @@ fn memory_read_for_a_texture_a_copy_writes_meanwhile_is_dropped() {
     });
 }
 
+/// The scanner reads the pages of a texture that hold content and leaves the rest alone: a read of
+/// a page nobody wrote faults it in (and a fresh anonymous page is dirty), so reading a texture
+/// whole, round after round, made the title's pools resident page by page. The bytes it reads for
+/// an untouched page are zeros, which is what the title has there.
+///
+/// Its own mapping, not a pool's: a pool may have been touched by whatever allocated it, and the
+/// blocks are 16 KiB ([`victory_platform::mem::HOST_PAGE`]), the page the system tracks residency
+/// in — under Rosetta a 4 KiB write makes its whole block count.
+#[test]
+fn the_scanner_does_not_touch_pages_the_title_never_wrote() {
+    use victory_platform::mem::{HOST_PAGE, Protect, commit, content_pages, release, reserve, resident_bytes};
+    // Five host pages, used from the 16 KiB boundary inside them: `mincore` is asked in host pages,
+    // and a range that starts off one would straddle them (the allocator hands out 4 KiB pages
+    // under Rosetta).
+    let len = 5 * HOST_PAGE;
+    // SAFETY: a private mapping of the test's own, released below.
+    let at = unsafe { reserve(None, len) }.unwrap();
+    // SAFETY: the reservation above.
+    unsafe { commit(at, len, Protect(3)) }.unwrap();
+    let addr = (at as usize + HOST_PAGE - 1) & !(HOST_PAGE - 1);
+    assert!(addr + 3 * HOST_PAGE <= at as usize + len, "three host pages inside the mapping");
+    let len = 3 * HOST_PAGE;
+    let mut mask = [0u8; 3];
+    assert!(content_pages(addr, &mut mask));
+    assert_eq!(mask, [0, 0, 0], "a fresh mapping holds nothing on any of its blocks");
+
+    let mut out = vec![0xffu8; len];
+    assert!(crate::native::textures::read_scanned(None, addr, &mut out, false), "all of it readable");
+    assert_eq!(out, vec![0u8; len], "the untouched pages read as zeros");
+    // The test's evidence: an empty page is neither written nor read into residency. (What the
+    // kernel does to the *neighbours* of a page written afterwards is its own business — under
+    // Rosetta a write faults in blocks around it — so only the written block's content is
+    // asserted below.)
+    assert_eq!(resident_bytes(addr, len), 0, "and reading them did not fault them in");
+
+    // The middle block written: it holds content and the read returns it as written.
+    // SAFETY: our own mapping, the middle 16 KiB block.
+    unsafe { std::ptr::write_bytes((addr + HOST_PAGE) as *mut u8, 0x5a, HOST_PAGE) };
+    assert!(content_pages(addr, &mut mask));
+    assert_eq!(mask[1], 1, "the written block holds content");
+    out.fill(0xff);
+    assert!(crate::native::textures::read_scanned(None, addr, &mut out, false));
+    assert_eq!(out[HOST_PAGE..2 * HOST_PAGE], vec![0x5au8; HOST_PAGE], "the written block, as written");
+    assert_eq!(&out[..HOST_PAGE], vec![0u8; HOST_PAGE].as_slice(), "before it: zeros");
+    // SAFETY: the reservation above.
+    unsafe { release(at, len) }.unwrap();
+}
+
 /// A texture just uploaded is not read whole again until its memory changes: neither its first
 /// probe as a hot texture nor the scanner's next round reports what the submission read.
 #[test]
@@ -2613,11 +2661,11 @@ fn idle_copies_are_chosen_oldest_first() {
 /// (0: off); the figure logged next to it is what Metal's working set leaves after the title's
 /// memory, with a floor.
 #[test]
-fn the_texture_budget_is_a_small_pool_unless_set() {
+fn the_texture_budget_is_2_gib_unless_set() {
     use crate::native::textures::{DEFAULT_TEXTURE_BUDGET, MIN_TEXTURE_BUDGET, suggested_texture_budget, texture_budget};
     const MIB: u64 = 1 << 20;
-    assert_eq!(texture_budget(None), DEFAULT_TEXTURE_BUDGET, "a small decoded pool");
-    assert_eq!(DEFAULT_TEXTURE_BUDGET, 512 * MIB);
+    assert_eq!(texture_budget(None), DEFAULT_TEXTURE_BUDGET, "the default decoded pool");
+    assert_eq!(DEFAULT_TEXTURE_BUDGET, 2048 * MIB);
     assert_eq!(texture_budget(Some("2048")), 2048 * MIB);
     assert_eq!(texture_budget(Some("0")), 0, "0: no budget");
     assert_eq!(texture_budget(Some("lots")), 0, "not a number: no budget");

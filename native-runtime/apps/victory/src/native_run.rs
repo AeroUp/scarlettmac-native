@@ -597,6 +597,12 @@ fn spawn_memory_report() {
         let told = victory_gpu::console::current().title_memory();
         let known = title.used() + copies + dxil;
         let resident = victory_platform::mem::resident() as u64;
+        // How much of the title's pools the system holds right now, and how much of them the title
+        // maps: a host read of a page the title never wrote makes it resident (and dirty).
+        #[cfg(target_os = "macos")]
+        let (title_mapped, title_resident) = victory_gpu::native::title_residency();
+        #[cfg(not(target_os = "macos"))]
+        let (title_mapped, title_resident) = (0u64, 0u64);
         // Metal's own allocations beyond what it wraps of the title's memory and the copies: if
         // this is small, nothing of the 7.6 GB of pools is counted twice.
         let metal_own = metal.saturating_sub(title.used() + copies);
@@ -618,6 +624,8 @@ fn spawn_memory_report() {
             rust_heap_mib = victory_platform::alloc::live_and_peak().0 >> 20,
             rust_heap_peak_mib = victory_platform::alloc::live_and_peak().1 >> 20,
             rust_heap_large_mib = victory_platform::alloc::live_by_size().0 >> 20,
+            title_resident_mib = title_resident >> 20,
+            title_mapped_mib = title_mapped >> 20,
             rust_heap_small_mib = victory_platform::alloc::live_by_size().1 >> 20,
             containers_mib = containers >> 20,
             twins_mib = twins >> 20,

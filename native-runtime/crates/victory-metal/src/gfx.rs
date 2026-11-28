@@ -3335,9 +3335,12 @@ impl Metal {
     }
 
     /// Whether encoder `use` calls are needed for `b`: not when the queue has the pool residency set
-    /// and the buffer is in it.
+    /// and the buffer is in it, and not when the command buffer being encoded carries a set of its
+    /// own that holds it (`VICTORY_METAL_RESIDENCY_SETS=cb`: `encode_submission` attached every
+    /// buffer the submission names, and naming them again per encoder is what 951,963 `useResource`
+    /// calls in run `20261128-171658-avqvCX` were made of).
     fn names(&self, b: &Buffer, set_on_queue: bool) -> bool {
-        let needed = !(self.sets_on() && set_on_queue && b.is_resident());
+        let needed = !(self.sets_on() && (self.pool_cb_sets || (set_on_queue && b.is_resident())));
         if needed {
             self.count(|c| c.use_resource += 1);
         }
@@ -4258,6 +4261,37 @@ mod owed_tests {
         let lower = [(&fence, 4)];
         pay_dropped(&PassSubmission { waits: &[], passes: &[], signals: &lower });
         assert_eq!(m.completed(&fence), 9);
+    }
+
+    /// With the pools in a per-command-buffer set, no encoder names a title buffer again: the set
+    /// the command buffer carries holds all of them (the 951,963 `useResource` calls of run
+    /// `20261128-171658-avqvCX` were this bug). A pinned pool is named by neither path.
+    #[test]
+    fn a_command_buffer_set_replaces_per_encoder_naming() {
+        let m = Metal::new().unwrap();
+        if !m.sets_on() {
+            return;
+        }
+        let region = Region::new(page_size(), None).unwrap();
+        // The queue's pool set: a range in it needs no encoder to name it.
+        let mut pinned = m;
+        pinned.pool_cb_sets = false;
+        pinned.pool_sets = true;
+        let buf = pinned.wrap_title_memory(region.ptr, region.len).unwrap();
+        let q = pinned.create_queue().unwrap();
+        pinned.make_resident(&q, &[&buf]).expect("the pool set takes it");
+        assert!(buf.is_resident());
+        assert!(!pinned.names(&buf, true), "the queue's set holds it");
+
+        // A set per command buffer: the same, one command buffer at a time.
+        let cb = Metal::new().unwrap();
+        let mut cb = cb.with_pool_cb_sets(true);
+        cb.pool_sets = false;
+        let buf = cb.wrap_title_memory(region.ptr, region.len).unwrap();
+        assert!(!buf.is_resident(), "no queue's set holds it");
+        let before = cb.residency_counts().use_resource;
+        assert!(!cb.names(&buf, false), "the command buffer's set will");
+        assert_eq!(cb.residency_counts().use_resource, before, "and nothing is counted");
     }
 
     /// `VICTORY_METAL_RESIDENCY_SETS=cb`: a command buffer gets a residency set of its own holding

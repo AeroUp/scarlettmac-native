@@ -106,6 +106,20 @@ pub fn first_binds_file() -> Option<&'static std::path::Path> {
     FIRST_BINDS.get().map(PathBuf::as_path)
 }
 
+/// Where a shader's container is kept, so the host can hold it as a mapping instead of a copy of
+/// its own (`pipeline::Container`): `<build folder>/containers/<two hex>/<hash>`. `None` without a
+/// cache folder.
+pub fn container_file(hash: &str) -> Option<std::path::PathBuf> {
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    let dir = DIR.get_or_init(|| FIRST_BINDS.get().and_then(|p| Some(p.parent()?.join("containers"))));
+    let dir = dir.as_ref()?;
+    let file = dir.join(&hash[..2]).join(hash);
+    if let Some(parent) = file.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    Some(file)
+}
+
 /// Written into a build folder each time a run opens it: its time orders the folders for [`prune`].
 const LAST_USED: &str = "last-used";
 /// Build folders kept: this build's and the newest others (about 400 MB each).

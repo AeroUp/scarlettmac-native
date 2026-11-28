@@ -12663,9 +12663,24 @@ impl<'a> Lower<'a> {
     /// console wave runs every path some lane takes, so where that edge's block ran, the
     /// register holds its mask for the lanes of edge `n` too: their bit of it, which `x`, what
     /// edge `n` brings, then does not tell.
+    /// [`crate::structure::mask_names_value`] for the value `v` and its paired high dword.
+    fn mask_is_the_value(&self, m: Bool, v: Value) -> bool {
+        crate::structure::mask_names_value(&self.x.st.bools, m, v)
+    }
+
     fn mask_differs_on_edge(&self, b: usize, args: &[Value], n: usize, x: Bool) -> bool {
         let st = self.x.st;
         let preds = &self.x.p.blocks[b].preds;
+        // The mask names the value the edge brings itself (a join or a value no mask tracks, in
+        // its own block): it is that register's lane function on the lanes of edge `n`,
+        // whatever another edge's mask is. Only where the edge has no other value (it would be
+        // refused): a value with a number of its own keeps the path it took.
+        if matches!(self.vals.get(&args[n]), Some(Val::Missing(_)))
+            && self.mask_is_the_value(x, args[n])
+        {
+            return false;
+        }
+
         // Where the whole wave leaves by edge `n`, no other path runs before the join.
         let per_lane = matches!(st.exits[preds[n]], LaneExit::Branch { when, taken, not_taken }
             if taken != not_taken
@@ -16316,10 +16331,12 @@ impl<'a> Lower<'a> {
                     // mask may differ from it in the lanes of this one (`mask_differs_on_edge`).
                     (None, _)
                         if let Some(&m) = self.x.st.other.get(&arg)
-                            && (uniform || !self.mask_differs_on_edge(b, &phi.args, n, m))
-                            && !self.x.st.bools.support(m).iter().any(|a| {
-                                matches!(a, Atom::Opaque(..) | Atom::Quad(_))
-                            }) =>
+                            && (matches!(self.vals.get(&arg), Some(Val::Missing(_)))
+                                && self.mask_is_the_value(m, arg)
+                                || (uniform || !self.mask_differs_on_edge(b, &phi.args, n, m))
+                                    && !self.x.st.bools.support(m).iter().any(|a| {
+                                        matches!(a, Atom::Opaque(..) | Atom::Quad(_))
+                                    })) =>
                     {
                         self.boolean(m, qb).map_err(|w| unsupported(offset, w))?
                     }
