@@ -28,6 +28,11 @@ pub struct PendingTyped {
 }
 
 impl PendingTyped {
+    /// Dwords of the two bitsets it keeps (one a 64-entry word).
+    pub fn words(&self) -> usize {
+        self.typed.len() + self.explicit.len()
+    }
+
     pub fn set(&mut self, index: usize, is_typed: bool, is_explicit: bool) {
         let word = index >> 6;
         if !is_typed && word >= self.typed.len() {
@@ -172,6 +177,18 @@ pub struct Shown {
     live: std::collections::HashMap<usize, u32>,
     /// The entries cleared when a texture was released, by its object's address.
     gone: std::collections::HashMap<usize, Vec<usize>>,
+}
+
+impl Shown {
+    /// Textures some entry showed (`Shown::of`'s size).
+    pub fn textures(&self) -> usize {
+        self.of.len()
+    }
+
+    /// Entries kept per texture ever shown (`Shown::entries`' values, all of them).
+    pub fn entries(&self) -> usize {
+        self.entries.values().map(Vec::len).sum()
+    }
 }
 
 /// One fewer entry shows texture `resource`.
@@ -1061,6 +1078,11 @@ impl<B: GraphicsBackend> NativeList<B> {
     }
 
     /// `SetComputeRoot32BitConstants` (the whole parameter).
+    /// The compute root arguments bound so far (for a dropped dispatch's replay).
+    pub fn compute_root(&self) -> &[Option<Root<B>>] {
+        &self.state.compute_root
+    }
+
     pub fn set_compute_root_constants(&mut self, slot: usize, words: &[u32]) {
         set(
             &mut self.state.compute_root,

@@ -615,6 +615,10 @@ fn spawn_memory_report() {
             resident_mib = resident >> 20,
             not_resident_mib = known.saturating_sub(footprint) >> 20,
             dxil_mib = dxil >> 20,
+            rust_heap_mib = victory_platform::alloc::live_and_peak().0 >> 20,
+            rust_heap_peak_mib = victory_platform::alloc::live_and_peak().1 >> 20,
+            rust_heap_large_mib = victory_platform::alloc::live_by_size().0 >> 20,
+            rust_heap_small_mib = victory_platform::alloc::live_by_size().1 >> 20,
             containers_mib = containers >> 20,
             twins_mib = twins >> 20,
             footprint_mib = footprint >> 20,
@@ -625,6 +629,22 @@ fn spawn_memory_report() {
             told_standard_mib = told.1 >> 20,
             "memory: the title's committed title memory, the host's copies, Metal, the shader cache, and the rest of the footprint"
         );
+        // Where the host's own heap went, largest first (a memory line's `rust_heap_mib` is these
+        // plus the shader containers, the DXIL and Metal's wrappers).
+        let structures = victory_gpu::native::structure_report();
+        if !structures.is_empty() {
+            let total: usize = structures.iter().map(|s| s.2).sum();
+            let top: Vec<String> = structures
+                .iter()
+                .take(10)
+                .map(|&(name, n, bytes)| format!("{name} {n}x={}KiB", bytes >> 10))
+                .collect();
+            tracing::info!(
+                total_mib = total >> 20,
+                top = ?top,
+                "host structures (entries x the size of an entry, the host's own maps)"
+            );
+        }
         tracing::info!(
             targets_mib,
             shapes = top.len(),

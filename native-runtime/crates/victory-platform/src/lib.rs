@@ -18,6 +18,11 @@ pub mod thread;
 #[cfg(target_os = "macos")]
 pub mod watch;
 
+/// A global allocator that counts the bytes Rust code holds (macOS: `apps/victory` installs it,
+/// the memory line reads it).
+#[cfg(target_os = "macos")]
+pub mod alloc;
+
 /// Mach exception handling for pages the host takes away (macOS): see [`faults`].
 #[cfg(target_os = "macos")]
 pub mod faults;

@@ -1547,6 +1547,53 @@ impl<B: GraphicsBackend> NativeHost<B> {
     /// buffer bytes)`.
     /// shortcut: entries a shader reaches by indexing the heap itself are never "named" here, so
     /// `idle` and `never` are upper bounds.
+    /// The bookkeeping the native host keeps per heap entry, per texture and per heap, as
+    /// `(name, entries, bytes)`: `bytes` is the entries times the size of what each holds, so a
+    /// memory line can say where the host's own heap went (the run of 28 November 16:47 left
+    /// 912 MiB of it live after the load, 530 MiB of that unexplained by the shader containers).
+    pub(crate) fn structure_report(&self) -> Vec<(&'static str, usize, usize)> {
+        let per = |name, n: usize, size: usize| (name, n, n * size);
+        let mut out = Vec::new();
+        // The host's own maps, by the size of an entry as std's hash table holds it (key, value,
+        // a control byte, at most 7/8 full).
+        out.push(per("resources", self.resources.borrow().len(), 48));
+        out.push(per("own buffers", self.own.borrow().len(), 64));
+        out.push(per("aliases", self.aliases.borrow().len(), 64));
+        out.push(per("hole wraps", self.hole_wraps.borrow().len(), 72));
+        out.push(per("dropped", self.dropped.borrow().len(), 56));
+        out.push(per("twins", self.twins.borrow().len(), 48));
+        out.push(per("target views", self.target_views.borrow().len(), 56));
+        out.push(per("unordered", self.unordered.borrow().len(), 24));
+        out.push(per("gpu written", self.gpu_written.borrow().len(), 24));
+        out.push(per("cleared entries", self.cleared_entries.borrow().len(), 48));
+        let mut mirrored = 0;
+        let mut pending = 0;
+        let mut title_views = 0;
+        let mut images = 0;
+        let mut image_entries = 0;
+        let mut typed = 0;
+        let mut used = 0;
+        for h in self.heaps.borrow().iter() {
+            let m = h.mirrored.borrow();
+            mirrored += m.len();
+            pending += h.pending_mirror.borrow().len();
+            title_views += h.title_views.borrow().len();
+            let shown = h.images.borrow();
+            images += shown.textures();
+            image_entries += shown.entries();
+            typed += h.typed_pending.borrow().words();
+            used += h.used.borrow().len();
+        }
+        out.push(per("heap mirrored", mirrored, 40));
+        out.push(per("heap pending mirror", pending, 40));
+        out.push(per("heap title views", title_views, 48));
+        out.push(per("heap images", images, 32));
+        out.push(per("heap image entries", image_entries, 8));
+        out.push(per("heap typed pending words", typed, 8));
+        out.push(per("heap used", used, 4));
+        out
+    }
+
     pub fn heap_set_report(&self, idle_frames: u32) -> Option<[(usize, u64, usize, u64); 3]> {
         let now = (crate::frame::current() as u32).saturating_add(1);
         let before = now.saturating_sub(idle_frames).max(1);

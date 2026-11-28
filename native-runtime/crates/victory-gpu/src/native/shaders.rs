@@ -302,6 +302,20 @@ impl<B: PresentBackend> Title<B> {
         graphics: &Graphics,
         name: &str,
     ) -> Pipe<B> {
+        self.render_pipe_recorded(vs, ps, graphics, name, "", None)
+    }
+
+    /// [`Self::render_pipe`], with the stages' container hashes so the pipeline is recorded for
+    /// the warm step (`victory translate --cache --pipelines`); empty hashes record nothing.
+    pub fn render_pipe_recorded(
+        &mut self,
+        vs: &HostShader,
+        ps: Option<&HostShader>,
+        graphics: &Graphics,
+        name: &str,
+        vs_hash: &str,
+        ps_hash: Option<&str>,
+    ) -> Pipe<B> {
         if let Some(why) = refusal(vs, ps, graphics.is_guessed()) {
             self.shaders.refuse(name, why.into());
             return Pipe::Refused;
@@ -318,7 +332,7 @@ impl<B: PresentBackend> Title<B> {
             return p.clone();
         }
         let put_off = self.shaders.put_off;
-        let made = self.make_render(vs, ps, graphics, name);
+        let made = self.make_render(vs, ps, graphics, name, vs_hash, ps_hash);
         if self.shaders.put_off == put_off {
             self.libraries.render.insert(key, made.clone());
         }
@@ -340,6 +354,8 @@ impl<B: PresentBackend> Title<B> {
         ps: Option<&HostShader>,
         g: &Graphics,
         name: &str,
+        vs_hash: &str,
+        ps_hash: Option<&str>,
     ) -> Pipe<B> {
         let Some(reads) = state::vertex_inputs(&vs.dxil) else {
             self.shaders.refuse(name, "no input signature".into());
@@ -423,6 +439,11 @@ impl<B: PresentBackend> Title<B> {
             Ok(Some(p)) => {
                 self.shaders.pipelines += 1;
                 self.host.backend.name_render_pipeline(&p, name);
+                // The pipeline a run made is one the warm compiles ahead of the next run
+                // (`victory translate --cache --pipelines`): its stages and this state are enough
+                // to make the same one, and its compile can be 20-52 s a frame cannot wait for.
+                #[cfg(target_os = "macos")]
+                super::pipelines::record_render(vs_hash, ps_hash, &desc);
                 Pipe::Render(Rc::new(p), Some(Rc::new(Binding {
                     ps: ps_binding.map(Rc::new),
                     ..vs_binding

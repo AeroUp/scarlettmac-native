@@ -10,6 +10,7 @@
 
 use super::memory::{PoolObserver, PoolTable};
 use super::state::Graphics;
+use super::list::{NativeHeap, NativeList, Root};
 use super::title::{Guessed, Pipe, TargetFormats, Title, TitleList, Wait};
 use crate::object::This;
 use std::rc::Rc;
@@ -1157,7 +1158,11 @@ pub(crate) fn present(queue: This, planes: &[This]) {
     let shown = with_title(|t| {
         let _ = t.ensure_queue(queue as usize);
         let keys: Vec<usize> = planes.iter().map(|&p| p as usize).collect();
-        t.present(queue as usize, &keys)
+        let shown = t.present(queue as usize, &keys);
+        // A dispatch dropped for a pipeline that was still compiling runs now, after the frame was
+        // shown and before the next frame's work reads its output.
+        replay_dispatches(t, queue as usize);
+        shown
     });
     match shown {
         Some(Err(e)) => tracing::warn!(error = %e, "a frame was not presented"),
@@ -1599,6 +1604,120 @@ fn strides_signature(record: &[(u32, u32)], strides: &[u32]) -> u64 {
         h = (h ^ (u64::from(slot) << 32 | u64::from(stride))).wrapping_mul(0x100_0000_01b3);
     }
     h
+}
+
+/// A compute dispatch dropped because its pipeline was still compiling when the frame's wait ran
+/// out, kept to be replayed once it lands: a one-shot pass dropped is never re-run, and its output
+/// (a record buffer, the GI probes, a shadow mask) stays zero. Replayed at the present, after the
+/// frame was shown, so it runs before the next frame's work reads it.
+pub struct Replay<B: victory_backend::resources::GraphicsBackend> {
+    pub pipeline: usize,
+    pub root: Vec<Option<Root<B>>>,
+    pub heaps: (Option<Rc<NativeHeap<B>>>, Option<Rc<NativeHeap<B>>>),
+    pub call: ReplayCall,
+    pub attempts: u32,
+}
+
+/// What a dropped dispatch was: `Dispatch(x, y, z)`, or the records of an `ExecuteIndirect` of
+/// dispatches (its argument records, the stride between them, how many, and a count buffer with
+/// this replay's index in it). An indirect pass' groups are read on the GPU when it runs, so the
+/// record addresses are what a replay needs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ReplayCall {
+    Direct([u32; 3]),
+    Indirect { stride: u32, max: u32, records: u64, count: Option<u64> },
+}
+
+static REPLAYED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Time spent replaying dropped dispatches, and the longest one present's replay took: the list
+/// is on the present's path, so it must never grow into a stall (the frame line reports both).
+static REPLAY_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REPLAY_MAX_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many presents a dropped dispatch may be tried at before it is given up on (its pipeline
+/// refused, or its compile lost).
+const REPLAY_TRIES: u32 = 120;
+
+fn record_replay(t: &mut MetalTitle, l: &MetalList, call: ReplayCall) {
+    if t.replays.len() >= 64 {
+        return;
+    }
+    if t.replays.iter().any(|r| r.pipeline == l.pipeline && r.call == call) {
+        return;
+    }
+    let (heaps, root) = (l.list.bound_heaps(), l.list.compute_root().to_vec());
+    t.replays.push(Replay { pipeline: l.pipeline, root, heaps, call, attempts: 0 });
+    tracing::info!(pipeline = l.pipeline, ?call, "a dispatch was dropped for its pipeline; it will be replayed");
+}
+
+/// Replays the dropped dispatches whose pipelines are ready (a short attempt: the frame's dispatch
+/// wait is reset here, so a pipeline still compiling stays queued) on `queue`, after the present,
+/// so they run before the next frame's work reads their output.
+fn replay_dispatches(t: &mut MetalTitle, queue: usize) {
+    if t.replays.is_empty() {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let entries = t.replays.len();
+    let _ = (entries, started);
+    let Ok(q) = t.queue(queue) else { return };
+    let pending = std::mem::take(&mut t.replays);
+    let mut keep = Vec::new();
+    for mut r in pending {
+        if r.attempts >= REPLAY_TRIES {
+            continue;
+        }
+        r.attempts += 1;
+        *DISPATCH_BUDGET.lock().unwrap_or_else(|e| e.into_inner()) = crate::prewarm::FrameBudget::new();
+        match pipe(t, r.pipeline, &TargetFormats::default(), &[], PipeKind::Dispatch) {
+            Pipe::Compute(pso) => {
+                let mut l = NativeList::<Metal>::default();
+                l.set_heaps(r.heaps.0.as_ref(), r.heaps.1.as_ref());
+                for (slot, root) in r.root.iter().enumerate() {
+                    match root {
+                        Some(Root::Constants(words)) => l.set_compute_root_constants(slot, words),
+                        Some(Root::View(address)) => l.set_compute_root_view(slot, *address),
+                        Some(Root::Table(heap, at)) => l.set_compute_root_table(slot, heap, *at),
+                        None => {}
+                    }
+                }
+                l.set_compute_pipeline(&pso);
+                let ran = match r.call {
+                    ReplayCall::Direct([x, y, z]) => l.dispatch(x, y, z).is_ok(),
+                    ReplayCall::Indirect { stride, max, records, count } => (0..max).all(|i| {
+                        let at = records + u64::from(i) * u64::from(stride);
+                        match count {
+                            Some(c) => l.dispatch_indirect_counted(at, c, i).is_ok(),
+                            None => l.dispatch_indirect(at).is_ok(),
+                        }
+                    }),
+                };
+                if ran && t.host.execute(&q, &[&l], &[], &[]).is_ok()
+                {
+                    let n = REPLAYED_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n.is_power_of_two() {
+                        tracing::info!(replayed = n, "dropped dispatches replayed once their pipelines were ready");
+                    }
+                } else {
+                    keep.push(r);
+                }
+            }
+            _ => keep.push(r),
+        }
+    }
+    let pending_now = keep.len();
+    t.replays = keep;
+    let us = started.elapsed().as_micros() as u64;
+    REPLAY_US.fetch_add(us, Ordering::Relaxed);
+    REPLAY_MAX_US.fetch_max(us, Ordering::Relaxed);
+    // A present's replay is on the frame's path: past 50 ms it is logged, so a list that grows
+    // toward the title's 30 s watchdog is seen rather than felt.
+    if us >= 50_000 {
+        static SLOW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SLOW.fetch_add(1, Ordering::Relaxed) < 32 {
+            tracing::warn!(ms = us / 1000, entries, pending = pending_now, "a present's replay of dropped dispatches was slow");
+        }
+    }
 }
 
 /// What a title pipeline is being made for. A draw or mesh dispatch whose pipeline is missing is
@@ -2326,9 +2445,9 @@ pub(crate) fn log_draw_counts(frame: u64) {
     let (mesh, mesh_indirect, _, copies, _) = crate::list::dropped_kinds();
     let copies_recorded = COPIES[0].load(Ordering::Relaxed);
     let indirect = crate::list::indirect_dropped();
-    let (r, heap_cleared, [dropped_unset_root, dropped_unmapped, dropped_failed, typed_views, resource_heaps], metal_bytes) = with_title(|t| {
+    let (r, heap_cleared, [dropped_unset_root, dropped_unmapped, dropped_failed, typed_views, resource_heaps], metal_bytes, replays_pending) = with_title(|t| {
         let h = &t.host;
-        (h.backend.residency_counts(), h.cleared(), [h.unset_roots(), h.unmapped(), h.failed(), h.typed_views(), h.resource_heaps() as u64], victory_backend::backend::ComputeBackend::allocated_bytes(&h.backend))
+        (h.backend.residency_counts(), h.cleared(), [h.unset_roots(), h.unmapped(), h.failed(), h.typed_views(), h.resource_heaps() as u64], victory_backend::backend::ComputeBackend::allocated_bytes(&h.backend), t.replays.len())
     })
     .unwrap_or_default();
     let metal_mb = metal_bytes >> 20;
@@ -2340,7 +2459,7 @@ pub(crate) fn log_draw_counts(frame: u64) {
     log_dropped_shaders(frame);
     let no_pipeline_draws = DROPPED_DRAWS.load(Ordering::Relaxed);
     let no_pipeline_dispatches = DROPPED_DISPATCHES.load(Ordering::Relaxed);
-    tracing::info!(frame, recorded, encoded, no_pipeline, no_pipeline_draws, no_pipeline_dispatches, no_texture, mesh, mesh_indirect, indirect, texture_copies = copies, copies_recorded, use_resource = r.use_resource, heap_resources = r.heap_resources, heap_entries = r.heap_entries, heap_allocations = r.heap_allocations, heap_set_mb = r.heap_set_bytes >> 20, metal_mb, footprint_mb, heap_cleared, dropped_unset_root, dropped_unmapped, dropped_failed, typed_views, resource_heaps, "native draws so far");
+    tracing::info!(frame, recorded, encoded, no_pipeline, no_pipeline_draws, no_pipeline_dispatches, no_texture, mesh, mesh_indirect, indirect, texture_copies = copies, copies_recorded, use_resource = r.use_resource, heap_resources = r.heap_resources, heap_entries = r.heap_entries, heap_allocations = r.heap_allocations, heap_set_mb = r.heap_set_bytes >> 20, metal_mb, footprint_mb, heap_cleared, dropped_unset_root, dropped_unmapped, dropped_failed, typed_views, resource_heaps, replays_pending, replayed = REPLAYED_COUNT.load(Ordering::Relaxed), replay_ms = REPLAY_US.load(Ordering::Relaxed) / 1000, replay_max_ms = REPLAY_MAX_US.load(Ordering::Relaxed) / 1000, "native draws so far");
     // What `metal_mb` is made of, by kind: the line above says how much the device holds, this says
     // what holds it, so a run that fills the Mac can name the kind to cut. `other_mb` is what the
     // counters do not account for (pipeline states, libraries, command buffers, Metal's own).
@@ -2550,7 +2669,14 @@ fn make_host_pipe(
             None => Pipe::Refused,
         },
         Some(g) => match find("vertex") {
-            Some(vs) => t.render_pipe(vs, find("pixel"), &g, &name),
+            Some(vs) => t.render_pipe_recorded(
+                vs,
+                find("pixel"),
+                &g,
+                &name,
+                stages.iter().find(|s| s.0 == "vertex").map_or("", |s| s.1.hash.as_str()),
+                stages.iter().find(|s| s.0 == "pixel").map(|s| s.1.hash.as_str()),
+            ),
             None => {
                 t.refused_translation(&name, "a graphics pipeline without a vertex shader".into());
                 Pipe::Refused
@@ -2594,6 +2720,7 @@ pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
             builder_dropped(t, l, &format!("[{x}, {y}, {z}]"), &why);
             return;
         }
+        let put_off = t.shaders.put_off;
         match pipe(t, l.pipeline, &TargetFormats::default(), &[], PipeKind::Dispatch) {
             Pipe::Compute(pso) => {
                 watch_dispatch(t, l);
@@ -3395,6 +3522,7 @@ pub(crate) fn execute_indirect(
                     builder_dropped(t, l, "indirect", &why);
                     return;
                 }
+                let put_off = t.shaders.put_off;
                 match pipe(t, l.pipeline, &TargetFormats::default(), &[], PipeKind::Dispatch) {
                     Pipe::Compute(pso) => {
                         trace_record_dispatch(t, l, "ran");
@@ -3445,6 +3573,15 @@ pub(crate) fn execute_indirect(
                         record_ambient(t, l, pso.binding.as_ref());
                     }
                     _ => {
+                        // Put off (its translation or its compile still to land): the records are
+                        // replayed once it is ready, like a direct dispatch's groups.
+                        if t.shaders.put_off != put_off {
+                            record_replay(
+                                t,
+                                l,
+                                ReplayCall::Indirect { stride, max, records, count },
+                            );
+                        }
                         dropped_dispatch(t, l, "indirect");
                         record_ambient(t, l, None);
                     }
@@ -4003,6 +4140,29 @@ pub struct MemoryParts {
     pub released: u64,
 }
 
+/// The host's own bookkeeping by structure, as `(name, entries, bytes)`, largest first: what the
+/// memory line's `rust_heap_mib` is made of beyond the shader containers and DXIL
+/// ([`NativeHost::structure_report`]).
+pub fn structure_report() -> Vec<(&'static str, usize, usize)> {
+    with_title(|t| {
+        let mut out = t.host.structure_report();
+        let per = |name, n: usize, size: usize| (name, n, n * size);
+        out.push(per("textures", t.textures.len(), 160));
+        out.push(per("copies of", t.copies_of.len(), 96));
+        out.push(per("at memory", t.at_memory.len(), 64));
+        out.push(per("placed", t.placed.len(), 64));
+        out.push(per("released", t.released.len(), 48));
+        out.push(per("evicted", t.evicted.len(), 48));
+        out.push(per("pending", t.pending.len(), 128));
+        out.push(per("trimmed", t.trimmed.len(), 32));
+        out.push(per("deferred", t.deferred.len(), 32));
+        out.push(per("budget named", t.budget.named_len(), 48));
+        out.sort_unstable_by(|a, b| b.2.cmp(&a.2));
+        out
+    })
+    .unwrap_or_default()
+}
+
 pub fn memory_parts() -> Option<MemoryParts> {
     with_title(|t| MemoryParts {
         copies: t.budget.live,
@@ -4153,4 +4313,91 @@ fn a_dispatch_waits_for_its_pipelines_translation_and_is_not_dropped() {
         waited >= Duration::from_millis(20),
         "the dispatch waited for the translation ({waited:?}); a drop would return at once"
     );
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn a_dispatch_dropped_for_its_pipeline_is_replayed_once_it_is_ready() {
+    use crate::native::tests::addr_tests::{self, Fixture, halves, VA_A};
+    let Some(mut t) = addr_tests::title() else { return };
+    let f = Fixture::new(&t);
+    addr_tests::prepare_computed(&f, 0x2_0000, 0x6_0000);
+    // A shader the prewarm pool holds and has not translated: the dispatch cannot be made yet.
+    let bytes = crate::pipeline::test_compute_container(addr_tests::COMPUTED, &[], 4);
+    let s = crate::pipeline::test_shader("compute", &bytes, true);
+    let p = crate::pipeline::test_pipeline(vec![s.clone()]);
+    let key = &*p as *const crate::pipeline::Pipeline as usize;
+    let [a, b] = halves(VA_A);
+    let [c, d] = halves(VA_A + 0x4_0000);
+    t.replays.push(Replay {
+        pipeline: key,
+        root: vec![Some(Root::Constants(vec![a, b, c, d]))],
+        heaps: (None, None),
+        call: ReplayCall::Direct([1, 1, 1]),
+        attempts: 0,
+    });
+    // Still pending: the replay keeps the dispatch and submits nothing.
+    replay_dispatches(&mut t, 0x51);
+    assert_eq!(t.replays.len(), 1, "a dispatch whose pipeline is pending stays queued");
+    // The translation lands; each present's replay tries again (a compile already started is
+    // picked up with a zero wait, so it takes a few presents, as in a frame).
+    let _ = s.native();
+    for _ in 0..600 {
+        replay_dispatches(&mut t, 0x51);
+        if t.replays.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(t.replays.is_empty(), "the dispatch ran once its pipeline was ready");
+    // Wait for the replay's work on its queue: a signal behind it completes after the dispatch.
+    use victory_backend::backend::ComputeBackend;
+    let fence = t.host.backend.create_fence(0).unwrap();
+    let q = t.queue(0x51).unwrap();
+    let empty = crate::native::list::NativeList::<Metal>::default();
+    t.host.execute(&q, &[&empty], &[], &[(&fence, 1)]).unwrap();
+    assert!(t.host.backend.wait(&fence, 1, 10_000), "the replay's submission reached the GPU");
+    let _ = &f;
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn an_indirect_dispatch_dropped_for_its_pipeline_is_replayed_once_it_is_ready() {
+    use crate::native::tests::addr_tests::{self, Fixture, halves, VA_A};
+    let Some(mut t) = addr_tests::title() else { return };
+    let f = Fixture::new(&t);
+    addr_tests::prepare_computed(&f, 0x2_0000, 0x6_0000);
+    // An ExecuteIndirect dispatch record (x, y, z) at VA_A + 0x1000, and a count buffer after it.
+    f.put(0x1000, &[1u32, 1, 1]);
+    f.put(0x1100, &[1u32]);
+    let bytes = crate::pipeline::test_compute_container(addr_tests::COMPUTED, &[], 4);
+    let s = crate::pipeline::test_shader("compute", &bytes, true);
+    let p = crate::pipeline::test_pipeline(vec![s.clone()]);
+    let key = &*p as *const crate::pipeline::Pipeline as usize;
+    let [a, b] = halves(VA_A);
+    let [c, d] = halves(VA_A + 0x4_0000);
+    t.replays.push(Replay {
+        pipeline: key,
+        root: vec![Some(Root::Constants(vec![a, b, c, d]))],
+        heaps: (None, None),
+        call: ReplayCall::Indirect { stride: 12, max: 1, records: VA_A + 0x1000, count: Some(VA_A + 0x1100) },
+        attempts: 0,
+    });
+    replay_dispatches(&mut t, 0x61);
+    assert_eq!(t.replays.len(), 1, "an indirect dispatch whose pipeline is pending stays queued");
+    let _ = s.native();
+    for _ in 0..600 {
+        replay_dispatches(&mut t, 0x61);
+        if t.replays.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(t.replays.is_empty(), "the indirect records were replayed once the pipeline was ready");
+    use victory_backend::backend::ComputeBackend;
+    let fence = t.host.backend.create_fence(0).unwrap();
+    let q = t.queue(0x61).unwrap();
+    let empty = crate::native::list::NativeList::<Metal>::default();
+    t.host.execute(&q, &[&empty], &[], &[(&fence, 1)]).unwrap();
+    assert!(t.host.backend.wait(&fence, 1, 10_000), "the replayed records reached the GPU");
 }

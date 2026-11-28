@@ -708,7 +708,13 @@ impl Metal {
                 // commit takes them once there are `REMOVE_BATCH` of them (or with the next attach
                 // that has additions). Leaving them resident a little longer costs GPU memory
                 // pressure, not correctness.
-                heap.removed.borrow_mut().push(old.clone());
+                // Once sets are off (a residency fault), nothing commits the set again: an
+                // allocation kept here would stay alive for the rest of the run, as every
+                // texture a replaced entry showed did (+2.5 GB in four minutes, 29 November). It
+                // goes as it would on a Mac without sets.
+                if self.sets_on() {
+                    heap.removed.borrow_mut().push(old.clone());
+                }
             }
             drop(old_tex_view);
             drop(old);
@@ -813,6 +819,8 @@ impl Metal {
             return;
         }
         named.push(heap);
+        // Removals the set held for its next commit when sets went off: that commit never comes.
+        heap.removed.borrow_mut().clear();
         let refs = heap.refs.borrow().len() as u64;
         let allocations = heap.alloc_counts.borrow();
         declared.push(NonNull::from(ProtocolObject::<dyn MTLResource>::from_ref(&*heap.buf)));
@@ -5567,3 +5575,33 @@ kernel void probe(primitive_acceleration_structure scene [[buffer(0)]],
         assert_eq!(primitive, 0.0, "the only triangle's id");
     }
 }
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+    use objc2::rc::Weak;
+
+    /// Once residency sets are off (`residency_faulted`), an allocation an entry stops showing is
+    /// freed with it: kept for a set commit that never comes, every texture a replaced entry
+    /// showed stayed alive for the rest of the run.
+    #[test]
+    fn a_replaced_allocation_is_freed_once_sets_are_off() {
+        let mut m = Metal::new().unwrap().with_heap_sets();
+        let heap = m.create_heap(HeapKind::Resource, 1).unwrap();
+        if heap.set.is_none() {
+            eprintln!("skipped: no residency sets on this system");
+            return;
+        }
+        let desc = TextureDesc::d2(Format::Rgba8Unorm, 64, 64);
+        let (one, two) = (m.create_texture(&desc).unwrap(), m.create_texture(&desc).unwrap());
+        m.write_texture(&heap, 0, &one, 0.0);
+        let gone = Weak::from_retained(&one.tex);
+        drop(one);
+        // What a residency fault does to `sets_on` (the flag itself is process-wide).
+        m.residency_sets = false;
+        m.write_texture(&heap, 0, &two, 0.0);
+        assert!(gone.load().is_none(), "the texture the entry no longer shows is freed");
+        assert!(heap.removed.borrow().is_empty());
+    }
+}
+
