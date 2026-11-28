@@ -312,6 +312,11 @@ pub struct ComputeIo {
     pub rsrc2: u32,
     /// Thread-group size (`numthreads`).
     pub threads: [u32; 3],
+    /// `COMPUTE_PGM_RSRC1`'s `FLOAT_MODE` (bits 19:12), where the program's register image
+    /// gives it (an `FSPX` packet; an `FSSM` record's is not decoded): bits 1:0 round f32,
+    /// 3:2 round f16/f64 (0 nearest even, 3 toward zero), 5:4 and 7:6 their denormals. `None`:
+    /// not given, taken as everything rounded to nearest even.
+    pub float_mode: Option<u8>,
 }
 
 impl ComputeIo {
@@ -587,6 +592,7 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
         io: StageIo::Cs(ComputeIo {
             rsrc2,
             threads: [threads(0)?, threads(1)?, threads(2)?],
+            float_mode: Some((u32_at(packet, PACKET_RSRC1)? >> 12) as u8),
         }),
         code: code.to_vec(),
     })
@@ -837,6 +843,7 @@ fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
                     u32_at(stage_data, CS_THREADS + 4)?,
                     u32_at(stage_data, CS_THREADS + 8)?,
                 ],
+                float_mode: None,
             }),
             HwStage::Ms => ms_io(stage_data, u32_at(record, RECORD_LDS)?)?,
             _ => StageIo::None,
@@ -1294,6 +1301,7 @@ pub(crate) mod tests {
         let cs = ComputeIo {
             rsrc2: 0x1098A,
             threads: [16, 16, 1],
+            float_mode: None,
         };
         assert_eq!(cs.user_sgprs(), 5);
         assert_eq!(cs.system_sgprs(), ([Some(5), Some(6), None], None));
@@ -1302,6 +1310,7 @@ pub(crate) mod tests {
         let cs = ComputeIo {
             rsrc2: 0x138C,
             threads: [8, 8, 1],
+            float_mode: None,
         };
         assert_eq!(cs.system_sgprs(), ([Some(6), Some(7), Some(8)], None));
         assert_eq!((cs.thread_id_vgprs(), cs.lds_bytes()), (3, 0));
@@ -1313,18 +1322,21 @@ pub(crate) mod tests {
         let cs = ComputeIo {
             rsrc2: 0x1098A,
             threads: [16, 16, 1],
+            float_mode: None,
         };
         assert_eq!(cs.initialized_sgprs(), 7);
         // All three group ids after 6 user SGPRs, plus the info SGPR: s0..=s9.
         let cs = ComputeIo {
             rsrc2: 0x78C,
             threads: [8, 8, 1],
+            float_mode: None,
         };
         assert_eq!(cs.initialized_sgprs(), 10);
         // The same with scratch enabled adds the wave offset: s0..=s10.
         let cs = ComputeIo {
             rsrc2: 0x78D,
             threads: [8, 8, 1],
+            float_mode: None,
         };
         assert_eq!(cs.initialized_sgprs(), 11);
     }
@@ -1550,6 +1562,21 @@ pub(crate) mod tests {
         );
     }
 
+    /// `COMPUTE_PGM_RSRC1`'s `FLOAT_MODE` (bits 19:12) is the program's: 0xCC rounds f16
+    /// results toward zero.
+    #[test]
+    fn reads_the_fspx_float_mode() {
+        let code = [0x00, 0x00, 0x81, 0xBF]; // s_endpgm
+        let mut data = fspx(&code, 0x9c, [32, 1, 1], true, &[]);
+        // The packet is entry 0; RSRC1 at +0x14.
+        let at = u32_at(&data, FSPX_HEADER + 4).unwrap() as usize + PACKET_RSRC1;
+        let rsrc1 = u32_at(&data, at).unwrap() | 0xCC << 12;
+        data[at..at + 4].copy_from_slice(&rsrc1.to_le_bytes());
+        let p = &native_programs(&data).unwrap()[0];
+        let StageIo::Cs(cs) = p.io else { panic!("a compute program") };
+        assert_eq!((cs.float_mode, p.vgprs), (Some(0xCC), 16));
+    }
+
     #[test]
     fn reads_fspx_compute_programs() {
         let code = [0x00, 0x00, 0x81, 0xBF]; // s_endpgm
@@ -1568,7 +1595,8 @@ pub(crate) mod tests {
             p.io,
             StageIo::Cs(ComputeIo {
                 rsrc2: 0x9c,
-                threads: [32, 1, 1]
+                threads: [32, 1, 1],
+                float_mode: Some(0),
             })
         );
         let roots: Vec<_> = p

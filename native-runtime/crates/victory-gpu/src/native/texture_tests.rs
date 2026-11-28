@@ -3511,6 +3511,15 @@ fn a_streamed_copy_gives_its_pages_back_as_soon_as_it_is_uploaded() {
     t.sync_textures();
     assert!(!t.is_released(again_key), "a texture the streamer fills twice stays home");
 
+    // The page set holds 4 GiB and a page protected but not in it would fault into the loader's
+    // handler: the cap refuses the release rather than pass it.
+    t.set_release_limit(0);
+    crate::title_memory_write(memory, size);
+    pool.write(at, &vec![0x68u8; size]);
+    t.sync_textures();
+    assert!(!t.is_released(key), "past the cap, nothing more goes back");
+    t.set_release_limit(u64::MAX);
+
     // A texture with a page that cannot be read (fine mips still to stream) is not released yet.
     let (partial_key, partial) = tiled(at + 0x10000, 0x63);
     let emissary = partial.memory as usize;
@@ -3717,7 +3726,7 @@ fn a_decoded_texture_is_kept_under_the_bytes_it_came_from() {
     let dir = DIR.get_or_init(|| {
         let dir = std::env::temp_dir().join(format!("victory-texture-cache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let _ = crate::texture_cache::use_dir(dir.clone());
+        let _ = crate::texture_cache::open_dir(dir.clone());
         dir
     });
     assert!(dir.exists() || dir.with_extension("x").exists() || true);
@@ -3730,9 +3739,9 @@ fn a_decoded_texture_is_kept_under_the_bytes_it_came_from() {
     t.texture_created(key, info.clone());
     assert!(t.realize(key), "a view names it");
     t.sync_textures();
-    let hash = blake3::hash(&pool.read::<u8>(0, size));
+    let hash = crate::content_hash::ContentHash::of(&pool.read::<u8>(0, size));
     assert!(
-        crate::texture_cache::contains(&layout, info.dimension, info.format, &hash),
+        crate::texture_cache::contains(&layout, info.dimension, info.format, &hash, 0),
         "the detile was kept under the bytes it came from"
     );
     // The same bytes again hit that entry (a second run): the level bytes come back as they were.
@@ -3890,6 +3899,42 @@ fn a_copy_a_table_names_is_not_given_up_though_a_heap_shows_it() {
     let _ = t.sync_jobs();
     assert!(t.host.knows(live), "named by the submission: kept");
     t.let_named_go(named);
+    drop(views);
+}
+
+/// Over the budget every submission reads its tables for the copies they name
+/// ([`Title::keep_named`]), but what only an indexed heap shows (`HEAP_ONLY`, a walk of every copy
+/// those heaps show: some 10,000 in a world frame of ~23 submissions, under the host's lock) is
+/// only printed by the budget's trace, once a second: it is worked out at the submission the trace
+/// logs at, not at every one. The names themselves are unchanged.
+#[test]
+fn the_heap_only_figures_are_not_worked_out_at_every_submission() {
+    use crate::native::textures::heap_only_figures_due;
+    assert!(!heap_only_figures_due(false, false), "no trace due: nothing to work out");
+    assert!(heap_only_figures_due(true, false), "the submission the trace logs at");
+    assert!(heap_only_figures_due(false, true), "VICTORY_HEAP_ONLY_EVERY_SUBMISSION: as before");
+    if std::env::var_os("VICTORY_TRACE_TEXTURE_SYNC").is_some()
+        || std::env::var_os("VICTORY_HEAP_ONLY_EVERY_SUBMISSION").is_some()
+    {
+        return;
+    }
+    let Some((mut t, pool)) = budget_title() else { return };
+    let live = budget_texture(&mut t, &pool, 0x4000, 0, 0x22);
+    t.sync_textures();
+    let views = vec![0u32; 8];
+    show(&mut t, &views, live);
+    t.set_texture_budget(1);
+    assert!(t.names_wanted(), "over budget: every submission reads its tables");
+    let (l, _color, _records) = sampling_list(&mut t, &pool, live);
+    let before = t.stats.heap_only_figures;
+    for _ in 0..3 {
+        let named = t.keep_named(std::iter::once(&l));
+        assert!(named.contains(&live), "the table still names its copy");
+        let _ = t.sync_jobs();
+        assert!(t.host.knows(live), "named by the submission: kept");
+        t.let_named_go(named);
+    }
+    assert_eq!(t.stats.heap_only_figures, before, "the trace-only walk ran at a submission no trace logs at");
     drop(views);
 }
 

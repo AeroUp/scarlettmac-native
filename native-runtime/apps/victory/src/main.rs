@@ -261,12 +261,11 @@ fn main() -> Result<()> {
             // kept, and its Metal libraries and pipelines are made in the run.
             #[cfg(target_os = "macos")]
             {
-                anyhow::ensure!(!pipelines, "--pipelines needs a Windows host for now");
                 anyhow::ensure!(
                     paths.is_empty(),
                     "on a Mac the warm-up translates the containers earlier runs kept, not files: give no paths"
                 );
-                warm::native(jobs)
+                warm::native(jobs, pipelines)
             }
             #[cfg(not(any(windows, target_os = "macos")))]
             {

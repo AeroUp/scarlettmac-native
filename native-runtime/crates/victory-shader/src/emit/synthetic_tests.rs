@@ -99,6 +99,7 @@ fn build_wave(words: &[u32], wave64: bool) -> Result<HostShader, crate::ShaderEr
         io: StageIo::Cs(ComputeIo {
             rsrc2: 1 << 1,
             threads: [if wave64 { 64 } else { 32 }, 1, 1],
+            float_mode: None,
         }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };

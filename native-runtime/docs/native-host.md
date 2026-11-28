@@ -667,7 +667,7 @@ Off by default, environment variables of the host process. The native host's swi
 - `VICTORY_DEBUG_PS=id`: every float export of every translated pixel program writes one colour, the low three bytes (red, green, blue) of the 32-bit FNV-1a hash of its console code (a container's `ACCC` code piece, as the `disasm` example takes it; alpha 1), so a target dump (`VICTORY_TRACE_PASSES`, `VICTORY_DUMP_TARGETS`) says which pixel program drew each pixel, and through the pass trace which draw and vertex program. Read a UNORM target (an sRGB one stores the encoded value). A translation switch (`VICTORY_DEBUG_PS` is in the cache key). Made for the world's G-buffer shards ("World geometry drawn as shards (open)"): the 40 pixel programs of the traced G-buffer draws have 40 different colours.
 - `VICTORY_TRACE_ROOT_SPAN[=<bytes>]`: root SRVs and UAVs whose title range stops being linear in its pool within `<bytes>` (default 1 MiB) of the root address (#15). A shader that does not read title memory reaches a root view through a view pair (`addr::root_view`): the pool from the mapping holding the address on, linearly, so past that mapping's end it reads and writes whatever the pool has next, not the title's next mapping. At each draw and dispatch a translated shader's root views are measured (`addr::linear_run`: following mappings that start where the last ended, in the same pool, at the next pool offset), and each one whose run is shorter is logged once per pipeline, root parameter and mapping (`a root view's range leaves its pool's linear run`, at most 2000): the pipeline's shader hashes, SRV or UAV, the dispatch's groups, the run, the first mapping, the mapping the title has where the run ends (`title_next`) and the title address of the pool bytes a pair view reaches there (`pool_next_is`). Root views of programs that read title memory (`through = "table"`) look each access up in the page table; they are logged too. Heap buffer views need no check: a range that is not linear in one pool wraps the title's own mapping instead (see "Heap buffer views not linear in one pool"). Off, the cost is one read of the switch per draw and dispatch. Run of 2026-11-26 (M5 Pro, Series S, crash at frame 2682): the 117 lines are all vertex shaders' root SRVs (root parameter 3, vertex fetch), and 30 of them do have a next title page elsewhere in pool 10 (pages mapped in descending pool order); no dispatch and no root UAV has a run under 1 MiB, so root views do not write the empty BVH nodes over other resources. Those vertex shaders read the wrong vertices past the first page, though: vertex and pixel programs now read root SRVs and UAVs through the page table (`root_memory` in `emit::lower`, with `zero_copy_memory`), one lookup per access, so they log as `through = "table"`; compute programs keep the views (no short run seen there). Tested by `a_vertex_root_view_follows_the_title_across_pages_apart_in_the_pool` (`addr_tests.rs`): a triangle whose first vertex ends one 64 KiB page and whose others start the next one, mapped elsewhere in the pool, was not drawn. Limit: the table has 64 KiB pages, so a page not wholly inside one mapping (mappings of 16 KiB) reads as zeros through it, where a view read it.
 - `VICTORY_DUMP_VERTICES=<dir>,<draws>[,<seconds>]`: one text file a draw for the next `<draws>` draws, from `<seconds>` after the first draw: the pipeline's input layout, the stride each stream steps by (the rule the Metal vertex descriptor is built with), each bound view's address, size and capacity (`view size / stride`), each element's values for the first vertices and the range each channel covers over the first 4,096 (with the count that is not finite, or past 1e6), and the index buffer's values with how many of them name a vertex past slot 0's capacity. Title memory is read by title address, as the title has it now. Off unless set. A mesh drawn as long thin strings or scattered shards is told apart from a mesh whose *data* is wrong by this: an element whose range spans huge or non-finite values is bad data, every index past the capacity is the wrong width or offset, and sane values with a broken picture put the fault in the program or its constants.
-- `VICTORY_TRACE_GPU_VERTICES=1` (#8): what feeds GPU-driven draws, whose vertex shader fetches its own vertices. A dispatch dropped for want of a host compute pipeline notes the title ranges it could have written (its tables' buffer UAVs; each root view, to the end of the buffer resource holding it), per frame, cleared at each present. A draw whose vertex streams, index buffer or vertex-shader buffer views (root views, table entries) read one is warned about once per pipeline (`a draw reads what a dropped dispatch would have written`: binding, compute hash, overlap bytes); `what dropped dispatches would have written` counts them per frame. For the first draws whose vertex shader reads no attribute (`VICTORY_TRACE_GPU_VERTICES_DRAWS=<draws>[,<seconds>]`, default 512), each view it reads is summarised once per pipeline (mapped bytes, share of zero dwords, float32 range, not finite, over 1e6, over its first 1 MiB; numbers only), and one the host makes the null view (a gap, unmapped) is warned about. Off, one read of the switch per draw and dropped dispatch.
+- `VICTORY_TRACE_GPU_VERTICES=1` (#8): what feeds GPU-driven draws (vertex shaders that fetch their own vertices). A dispatch dropped for want of a host compute pipeline notes, per frame, what it could have written, by `through`: `table uav` (precise), `root uav` (estimated: the root views its program's metadata names as UAVs, to the end of the buffer or title mapping holding the address), `root view` (every root view, metadata unknown), `heap uav (any)` (coarse: every buffer UAV of the bound heap, for a program that indexes the heap and stores through descriptors) and `title memory (computed)` (global/flat/scalar stores at computed addresses; named, no range). A draw reading one is warned about once per pipeline and kind (`through`, `precision`, `why`: refused, not translated yet, no host pipeline yet). The first `VICTORY_TRACE_GPU_VERTICES_DRAWS=<draws>[,<seconds>]` (512) such draws summarise each view their vertex shader reads at submission (share of zero dwords, float32 range; numbers only), and warn about null views. `VICTORY_TRACE_GPU_VERTICES_LATE=<views>[,<presents>]` (32,60) reads the same views again once Metal has completed every command buffer committed before the next present, and `<presents>` later (`a vertex shader's buffer view, read again`); `VICTORY_TRACE_GPU_VERTICES_VERDICT=<presents>` (300) logs `verdict for a vertex pipeline`: zero shares early/late/later, draws hit by kind, the writers named. Off, one read of the switch per draw and dropped dispatch.
 - `VICTORY_TRACE_INDEX=<draws>[,<seconds>]`: for the first `<draws>` direct indexed draws from `<seconds>` after the first one (so a world trace skips the boot's and the menu's draws, which would spend the count), reads back the indices the draw will fetch from title memory, at the width the host bound and at the other one (the largest of each over the first 65,536 indices), and each bound vertex stream's capacity (`view size / stride`). A 32-bit index buffer the host reads as 16 bits (or the reverse) draws a mesh as a lattice of long thin triangles: every index becomes two 16-bit ones, and each pair joins vertices far apart in the mesh, while a small mesh with 16-bit indices stays whole. One line a draw. Off, the cost is one read of the switch per indexed draw.
 - `VICTORY_TRACE_STRIDES=1`: each described pipeline draw whose bound vertex-buffer stride differs from where its input layout's elements end (a stage-in stream steps by the view's stride, so such a stream is read at the stride the title's view gives it; see "A stage-in stream steps by the view's stride"). Off, the cost is one read of the switch per drawn pipeline's layout.
 - `VICTORY_TRACE_PAGES=1`: at each page-table build, what the title's mappings make of every 64 KiB title page: `pages` touched, `readable` (a pair view shows them), `joined` (readable only because the mappings covering them were joined into one run: the title reports an allocation one piece at a time), `split` (the title maps every byte, but no one view shows them: they are in more than one pool) and `gap` (the title really left a hole in the page: reading there is zeros to it too). The first 200 builds are logged. Off, the cost is one read of the switch per build. Test: `native::addr::tests::pages_mapped_one_piece_at_a_time_are_one_run`.
@@ -1188,6 +1188,11 @@ Why the wired memory flips (#79, 48 GB M5 Pro, `VICTORY_METAL_REQUEST_RESIDENCY=
 * Measured on warm runs with `VICTORY_HOLD_BYTE` on the init watchdog's flag: world frames presented from 30 to 150 s after the world starts (its first indirect rectangle-list draw). 0.38 a second before (46 frames), 1.17 with the reads off the lock (140), 1.73 with the whole-check rule and the scanner's baseline as well (208; that build also has main's G-buffer and upscale fixes). A second of world in the last one's trace: 45 submissions read 1,670 textures and 840 MiB (290 for the first time, 680 unchanged, 780 with memory that could not be read at once) in 0.41 s without the lock (the reading threads: 0.5 s reading, 0.44 s hashing, 0.24 s detiling); under the lock, 28 ms probing the hot textures (18,900 of them at most), 81 ms probing the blank ones, 94 ms uploading. Whole checks: 790 and 410 MiB a second, 1,630 and 330 MiB before the rule (17 and 9 MiB a submission, 44 and 9 MiB before). `WHOLE_BUDGET` bounds both: the rule halved their number, not their bytes, and what is still read at every probe are textures whose last write their samples did not show.
 * `victory_formats::texture::Layout::walk` precomputes column block offsets and low-bit contiguous micro-runs (`1` to `32` bytes) for XOR swizzle modes (`_X`, `_T`) and hoists the per-slice and per-row address/XOR terms out of the inner column loop, cutting a `2048x2048` `SW_64KB_S_X` detile to ~1.3 ms at 4 B/element and ~5.6 ms at 16 B/element (`texture::xor_tests::walk_matches_per_element_xor_address_across_modes`, `texture::xor_tests::partial_xor_runs_with_pipe_bank_xor_round_trip_every_element_size`).
 * The suspect that two descriptions placed at one address release each other in turn ("Placed textures are released" below): the trace counts the placements that replace another at their address, and those of them that had been at that address before. In 260 s of world, 32,291 were replaced and 5,715 of them (18%) were returns, against 62,656 first uploads. It happens, but it is under a tenth of the first uploads and not what makes the world slow.
+* **The hash is XXH3-128 (29 November).** Telling texture memory apart (sync, scanner, probes,
+  the cache's key: `content_hash`) used blake3, 2.2 GB/s a thread under Rosetta, against about 30
+  for XXH3 (SSE2). A collision would only leave one texture stale until its next write.
+  `VICTORY_TEXTURE_HASH=blake3` brings blake3 back for an A/B run. Tests:
+  `texture_memory_hashes_with_xxh3_unless_blake3_is_asked_for`, `a_hash_in_pieces_is_the_hash_of_the_whole`.
 * Still open: whole checks of textures whose writes the samples miss fill `WHOLE_BUDGET` at every submission and mostly find nothing (the scanner reads the same textures on its own thread); nearly half the textures read have memory that cannot be read at once and are read page by page; the submitting thread waits for its reads; the probes are budgets a submission (2 ms for the hot textures, 2 ms for the blank ones, at least 32 of each), which at 30 submissions a frame is over 100 ms a frame; hot textures cool one probe at a time, so thousands stay hot for minutes; `mach_vm_read_overwrite` on 6 threads reads about twice as fast as on one, not six times.
 
 #### Text drawn as boxes: blend from the 0x1c8 register image (resolved)
@@ -1430,6 +1435,39 @@ and Metal then failed ordinary command buffers with `kIOGPUCommandBufferCallback
   `a_fault_on_a_released_page_is_restored`, `a_write_fault_opens_the_page_without_the_helper`,
   `a_host_write_to_a_released_copy_drops_it_and_reads_the_new_bytes`,
   `a_released_copy_opens_its_pages_when_it_is_released`, `over_budget_nothing_is_released`.
+* **A streamed texture's console bytes go back at the upload (on;
+  `VICTORY_TEXTURE_RELEASE_STREAMED=0` turns it off).** The duplicate copy of a streamed texture
+  is its console-format bytes in title memory beside the decoded Metal texture: a DirectStorage
+  read puts them there for the GPU, nothing in the title reads them with the CPU, and together
+  with the copies they are what pushes an 18 GB Mac into swap (28 November: title 7.43 GB of
+  7.59, copies 2.87 GB of 3.00, footprint 12.08 GB, swap 6 GB, in-world frame 1.0 fps). The idle
+  release above cannot help: a world's submission names its textures every frame, and a copy
+  named within `VICTORY_TEXTURE_NAMED_KEEP` submissions is never released, so only 574 MB was out
+  at the end of that run. A copy whose content a *host* writer put in title memory is therefore
+  released as soon as its upload has landed, through the same `release_pages` path:
+  `title_memory_write` records the pages it wrote (`native::textures::host_wrote`, a page map with
+  a write serial), and a texture read that finds one of those writes after its last read marks the
+  copy `Tracked::streamed`. Guards: a texture whose fine mips are not all readable yet
+  (`unreadable`: still streaming) waits; one the streamer fills again after its release
+  (`Tracked::restreamed`, set when a host write opens one of its released pages) keeps its pages
+  from then on, since each release would only fault into another whole re-read; one the title read
+  back (`restore_pages` clears the mark) too; a copy the GPU is about to write has its pages put
+  back from the texture first (`gpu_written`); and nothing is released while the copies are over
+  their budget, where the budget's eviction would put the pages back only to take the copy
+  (as the idle sweep does since the same change). Released copies are off the scanner and the
+  probes while their pages are out. **Most bytes out at once:** `VICTORY_TEXTURE_RELEASE_MB`
+  (3 GiB by default) across the copies, counted from what is out. The fault path's page set holds
+  4 GiB of pages, and a page made `PROT_NONE` but not in the set would fault into the loader's
+  handler rather than ours — a crash instead of a restore — so `release_pages` refuses the release
+  that would cross the cap. The memory line counts `streamed_mib` (decoded bytes the streamer
+  filled), split into `streamed_detiled_mib` (only the console's swizzle kept them from being
+  sampled in place) and `streamed_bcpack_mib` (unpacked from BCPack/BCn), `streamed_total_mib`
+  (bytes host writers wrote since the start), `streamed_released_mib` (given back at the upload),
+  `streamed_released_undone` and `streamed_released_undone_mib` (a release a host write took
+  back), and the bounds of the duplicate: `under_copies_mib` (bytes of title memory under the
+  copies) and `duplicate_copies_mib` (copies over memory another live copy already covers). Tests:
+  `the_report_counts_the_streamers_textures_apart`,
+  `a_streamed_copy_gives_its_pages_back_as_soon_as_it_is_uploaded` (which also holds the cap).
 * **Decoded textures kept on disk (27 November).** The detile is a pure function of the console's
   bytes and the layout, so its result is kept: `texture_cache` stores each decode (the levels,
   their row and slice pitches, and the `to_host` conversion) keyed by the blake3 of the tiled
@@ -1454,6 +1492,38 @@ and Metal then failed ordinary command buffers with `kIOGPUCommandBufferCallback
   `the_same_bytes_are_one_entry_that_takes_more_levels`,
   `the_folder_is_pruned_least_recently_used_first`, `the_cap_is_ten_gib_unless_set`,
   `a_decoded_texture_is_kept_under_the_bytes_it_came_from`.
+  **A store writes a temporary name of its own** (`create_new`, the process and a counter in it)
+  and renames it over the entry: two stores of one key used to share one temporary name, and one
+  opening it for writing cut the entry the other had just renamed into place — a reader that had
+  mapped it took a `SIGBUS` past its end (windowed run 20261128-150922, `AGX: mipmapLevel OOB`,
+  exit 138). **An entry is keyed by `skip`** as well: a texture made without its leading levels
+  renumbers them (title level `m` is host level `m - skip`), so the same console bytes decoded for
+  another shape are different host levels, and a reader refuses an entry holding a level past the
+  host texture's own (a miss, and the texture is detiled) — `ResourceBackend::upload_texture`
+  refuses a level past the texture too, which is the Metal assertion
+  `mipmapLevel < getBaseNumMipmapLevels()` seen in that run. **A hit is mapped, not read:** the
+  entry is `mmap`ed read-only (`crate::mmap`), and a level the entry stores as it is
+  (block-compressed: the bulk of a world's) is uploaded straight out of the file's clean,
+  file-backed pages — no copy of it in anonymous memory, and nothing for the OS to swap under
+  pressure; only a deflated level is inflated. An entry is replaced by a rename, so a mapping never
+  sees a change under it. Tests:
+  `a_cache_hit_uploads_a_block_compressed_level_from_the_mapping`,
+  `a_cached_level_past_the_host_textures_own_is_not_used`,
+  `a_store_never_cuts_the_file_a_reader_has_mapped`,
+  `concurrent_stores_publish_whole_entries`,
+  `a_mapped_file_reads_back_and_knows_its_offsets`.
+
+  **Off unless `VICTORY_TEXTURE_CACHE=1`** (`VICTORY_NO_TEXTURE_CACHE` still turns it off),
+  measured again with the mapped hit: 2048x2048 with 12 mips, x86-64 under Rosetta, the shape a
+  world streams. RGBA8 21.3 MiB detiles in 4.6 ms; a mapped hit takes 184 ms (115 ms of it
+  inflating the deflated entry, 21.3 MiB from 7.3 MiB) and a store 270 ms. BC1 2.7 MiB: a detile
+  of 0.3 to 1.2 ms against a 0.7 ms hit (open 0.05, seal 0.6, decode 0.1); BC7 5.3 MiB: 0.7 to
+  1.9 ms against 1.9 ms. The mapping removed the heap copy and the read the old hit paid — BC hits
+  are within the noise of a detile now, where the read-and-decode hit cost 2.1 and 3.2 ms — but no
+  class is cheaper, because the seal alone faults the entry's pages in at 2 to 4 GB/s. The
+  mapping stays: it is what serves a hit's levels without a copy when the cache is on, and the
+  option for serving decoded levels from a file's clean pages. `VICTORY_BENCH_TEXTURE_CACHE=1`
+  re-runs the measurement (`texture_cache::tests::bench_hit_against_detile`, `--ignored`).
 * **What may go.** A copy is never given up while a submission's tables named it within the last
   `VICTORY_TEXTURE_NAMED_KEEP` submissions (default 8; `0` is the old rule, kept for measuring):
   the budget was taking copies a later draw of the same or the next frame needed, which were then
@@ -1833,20 +1903,70 @@ from branch `native/w-shadows2`. Program names below come from the game's shader
   - The histogram programs (`ClearHistogramCS`, `ComputeSceneHistogramCS`,
     `ComputeAverageLuminanceFromHistogramCS`) never first-bind; the 4096x1 histogram is non-zero
     anyway in the traced frame (written by another program's view of it).
-  In that traced frame the Init **ran** and its inputs are non-zero (the 1280x720 HDR targets read
-  `nonzero=1.0000`), yet all three 15x9 targets, the 5x1 and both 1x1s read `nonzero=0.0000`,
-  `values=[0.0, 0.0, ...]`. Its read table also names three entries that decode to *null*: slot 0
-  entries 2 (`null:f42:dim1`, an R32_UINT buffer) and 12/14 (`null:f42:dim4`), and its write table
-  names two `0x0:buf` entries. A shader that reads a null descriptor gets zeros, so the first
-  candidate is that one of those entries is a buffer the console would bind (and the host wrote a
-  null descriptor for), not that the min/max maths is wrong. That needs the program's code beside
-  the trace; the container is `4e013cd1b466923e` (11,472 bytes) in the shader cache.
-  The 1x1 targets at world time: their dumped maximum/mean went 10932/3653 at 257 s, 35/15 at
-  318 s, 44/18 at 380 s, 0.00067/-7.0 at 459 s and 0.4/-0.7 at 580 s, beside frames that alternate
-  between fully black and a white bloom haze; a negative channel and seven orders of magnitude
-  inside one scene is what a broken chain upstream of the multiplier does. `PASSTEX` prints
-  `values=` for a 1x1 DXGI 2 target, so the exact four channels are one `VICTORY_TRACE_PASSES`
-  window away.
+  In that traced frame the Init **ran**, but its real inputs (the 240x135 DXGI 26 and 54 targets)
+  read `nonzero=0.0000`: it binned a black luminance image and wrote black histograms. The null
+  descriptors its table lists are *not* what it reads: disassembling its container
+  (`4e013cd1b466923e`, 3,200 bytes of code) shows it loads images from **slot 1 entries 1 and 4**
+  and a constant buffer from **slot 1 entry 10**, and a scalar from **slot 0 entry 4**; slot 0
+  entries 2, 12 and 14 (the nulls, and two `0x0:buf` writes) are outside its named reads.
+  Following the luminance pyramid up from the Init's input: 240x135 (DXGI 26/54) <- 480x270 <-
+  960x540 <- the HDR scene colour. **The HDR colour is where it breaks: the DXGI 10 1280x720 target
+  the HDR pass (`compute 5f8b2e3b`, 160x90 groups) writes reads `nonzero=1.0000` yet
+  `notfinite=2764800 infnan16=3686400`, i.e. every channel of every texel is +Inf or NaN**
+  (`max=-3.4e38 min=3.4e38 mean=0`), and one of the pass's input buffers holds `0xffc00000`
+  (a quiet NaN) among its first dwords. A 16-bit float store of NaN/Inf clamps to 0, which is why
+  every target downstream of the HDR (the 1280->960->480->240 pyramid, the 15x9 histograms, the
+  5x1, both 1x1s) reads zero, and why the frames alternate between 0 and 1: the bloom spreads the
+  Inf into a white haze, the tonemap of a clamped-to-zero HDR is black, and the exposure value
+  that reaches the present pass swings 10932 -> 0.00067 (with negative channels) as its history
+  feeds back. So the exposure chain is a *symptom*: the next thing to find is what makes the HDR
+  pass write Inf/NaN (its texture-free table means its inputs are buffers: the tiled light lists,
+  the G-buffer copy and the reflection/ambient buffers, and a division by an empty light list is
+  one arithmetic way to get Inf everywhere). `PASSTEX` already reports `notfinite`/`infnan16` for
+  DXGI 2/10/24/26, so a pass trace of one world frame with the HDR pass in it names the first
+  non-finite target and its inputs' first dwords.
+  Its table layout is *not* the fault: a first reading of the trace took a neighbouring draw's
+  entry list for the dispatch's (lines contain other commands' dword dumps, so a key can match by
+  accident). Read properly, the dispatch's entry 22 is a **buffer**, as the shader expects:
+  `placed:buf:0x186c7f00+2044`, a 2044-byte LUT whose words at `0x1f8` are `0x34003b33`
+  (1.2e-7, so the reciprocal `1/(0x3f010101 - s20)` is ~2, finite). `none=0` for the dispatch and
+  no `PASSSUB` line, so every entry resolved and none changed between recording and submission.
+  The all-Inf frame is not the steady state: a later dump of the same run's DXGI 10 1280x720
+  target reads `max=843 mean=0.096 lit=0.95` (finite, and a 640x360 mip of it finite too), so the
+  Inf arrives at particular frames -- the first frames after a scene or history reset are the
+  candidates, when the eye-adaptation 1x1s are still zero and something divides by them, and a
+  poisoned history then feeds itself.
+  The console's float rules are *not* the difference either. Neither the HDR pass nor the
+  exposure chain uses a `_legacy` op (no `v_mul_legacy_f32`, `v_mac/mad_legacy_f32`,
+  `v_fma_legacy_f32` or `v_dot*_legacy` in any of `5f8b2e3b`'s, the histogram Init/Final's, the
+  bloom's or the depth-weighted histogram programs' disassembly); what they do use is
+  `v_max_f32`/`v_min_f32`/`v_max3_f32`/`v_min3_f32`/`v_med3_f32`, `v_rcp_f32`/`v_rsq_f32`,
+  `v_exp_f32`/`v_log_f32` and the clamp bit, and every one of those is lowered to the semantics
+  the `semantics_tests` probes pin against RDNA2 (`min_max_and_clamp_match_the_hardware`,
+  `med3_orders_signed_zeros`, the legacy-multiply and float-to-integer probes). Metal's own rules
+  for the same expressions, measured on this host (M3 Pro, `victory-metal`
+  `float_rule_tests::metal_float_rules_match_the_consoles_dx10_clamp`): `saturate(NaN)` = +0,
+  `clamp(NaN,0,1)` = +0, `fmin(fmax(NaN,0),1)` = +0, `max`/`fast::max`/`precise::max` of a NaN and
+  0 = 0, `fmax(NaN,1)` = 1, `saturate(±Inf)` = 1/0, and `NaN * 0` = NaN -- the DX10-clamp answers
+  the console gives. So a NaN that reaches a clamp or a min/max is cleared on both sides, and one
+  that does not is a NaN on both: the difference has to be in what the shader *reads*, not in how
+  the operation is computed.
+  The frame the world first renders is also the frame whose compute work is most dropped: in the
+  run of 28 November 16:12 (`4e3fbc16`, one 1,200 s run, frame 2112, the world's first frame) the
+  log's per-shader drop line says **16,506 dispatches dropped from 878 shaders** (of 17,458
+  records that frame; several programs lost 180 dispatches each), and most of them are the
+  "not translated yet, or put off" kind -- the frame's first-bind budget spends before the
+  prewarm pool has them. A producer that does not run leaves its buffer as the title allocated
+  it, and for the geometric-record buffers that is the NaN sentinel. So the non-finite HDR of the
+  first frames is the dropped-dispatch problem showing through the lighting, not a float-rule
+  difference; it clears once the producers run (the finite `max=843` frame).
+  The first non-finite *input* the dispatch reads is entry **0.20**:
+  `placed:buf:0xa7aa83300+950272`, 8192 records of 116 bytes, whose **first dword is
+  `0xffc01000`, a quiet NaN** (the same shape as the "empty half-float bounding box" reads the
+  roadmap knows: `0xfc00`/`0x7c00` patterns). One NaN record that the console skips by a count,
+  and this host processes, poisons every output texel through the accumulate -- the next thing to
+  check is the count/record buffer that decides which of the 8192 records are live, and whether
+  the pass reads a `0` there (an empty list) where the console reads a live count.
 
 #### Typed and structured buffer views lazily carry a Metal `texture_buffer`
 
@@ -2304,7 +2424,7 @@ A count buffer runs too. D3D12 runs `min(count, max)` records, the count read on
 
 The most groups a record may ask for. Metal runs whatever counts an indirect buffer holds. In a world run (Series S, 2026-11-27) the record of one plain dispatch (type 2, compute `0af6bb55602abf70`, 8 x 4 lanes a group) held `[510, 1182027346, 1314076063]` when the GPU read it: the first word written on the GPU earlier in the submission, the other two left over (float bits; the record is in memory the title reuses). That command buffer never ended, Metal never reported on it, and every command buffer behind it on its queue failed: this was the stop that ended world runs after two to four minutes (see "What a GPU time-out is" below). A later run (2026-11-27, 18:25) hung the whole Mac the same way, and its trace shows an indirect draw's record read as `[3190467240, 1051372204, 2139095039, 2139095039, 2139095039]`: 3.19 billion vertices by 1.05 billion instances. Indirect draws were not gated unless counted, so Metal ran it.
 
-Every indirect dispatch, mesh dispatch and draw now goes through the gate, counted or not, and the gate clamps what it copies: a dispatch's or mesh dispatch's three group counts to 2^18 (262,144) groups in all and 65,535 a dimension, and a draw's vertex (or index) count and instance count to 4,194,304 vertices (or indices) in all and 65,536 instances. A rectangle-list record is clamped the same way (four vertices a rectangle). The host clamps direct dispatches, draws and mesh dispatches to the same caps before recording them (`victory_backend::backend::clamp_dispatch_groups`, `clamp_draw_counts`), with a `native host clamps a draw or dispatch past its cap` line naming the first four of each kind and what they asked for; an indirect record logs `metal: an indirect record past the cap is clamped before it runs` when the record is already garbage at encode time. The caps are guards of ours, not console rules: the title's own records are far below them (9,192 groups at most in these runs; other ports report 67,440 to 115,200 x 1 x 1 on 2560x1440 targets, eight groups a tile, not measured here), and D3D12 neither drops nor clamps an oversized dispatch. Clamping rather than running nothing keeps a record that a writer left partly finished closer to what the title meant, while a record read from garbage stays bounded (a clamped 262,144 groups cannot be the billions that never end). Guess: on the console the record never holds such counts when the dispatch runs. Here it does because its writer is refused: compute `eee76bf6265f33bb` (16 x 16 lanes a group, 64-lane waves) begins by storing `[0, 1, 1]` (`buffer_store_dwordx3`) in 25 dispatch records 32 bytes apart, the ones the ray-traced passes run from (`0af6bb55602abf70`, `52f01bcb9deb1536`, `67662685792cf604`, `caa50df725bcb2cb`, 8 x 4 lanes a group), and is dropped ("a cross-lane operation between host waves in divergent code"). So those records keep what their memory held: zeros most frames (`[n, 0, 0]`: the pass does not run at all), leftovers when the title reuses the memory. `VICTORY_TRACE_RECORD_WRITERS=<those four hashes>` lists 88 compute programs that hold the records' buffer for unordered access, 13 of them dropped (nine for that reason). Tests: `victory-backend` `a_dispatch_past_the_caps_is_clamped` and `a_draw_past_the_cap_is_clamped`; `victory-metal` `an_indirect_dispatch_past_the_most_groups_is_clamped` and `gfx::gate_tests::the_gate_compiles_with_the_hosts_caps`; `victory-gpu` `native::list::tests::a_draw_past_the_cap_is_recorded_clamped` and `native::tests::mesh_tests::an_indirect_mesh_dispatch_past_the_most_groups_is_clamped`.
+Every indirect dispatch, mesh dispatch and draw now goes through the gate, counted or not, and the gate clamps what it copies: a dispatch's or mesh dispatch's three group counts to 2^18 (262,144) groups in all and 65,535 a dimension, and a draw's vertex (or index) count and instance count to 4,194,304 vertices (or indices) in all and 65,536 instances. A rectangle-list record is clamped the same way (four vertices a rectangle). The host clamps direct dispatches, draws and mesh dispatches to the same caps before recording them (`victory_backend::backend::clamp_dispatch_groups`, `clamp_draw_counts`), with a `native host clamps a draw or dispatch past its cap` line naming the first four of each kind and what they asked for; an indirect record logs `metal: an indirect record past the cap is garbage and runs nothing` when the record is already garbage at encode time. The caps are guards of ours, not console rules: the title's own records are far below them (9,192 groups at most in these runs; other ports report 67,440 to 115,200 x 1 x 1 on 2560x1440 targets, eight groups a tile, not measured here), and D3D12 neither drops nor clamps an oversized dispatch. Since 28 November a dispatch or mesh record with a count past 65,535 runs nothing instead (a clamped garbage record held command buffers for 25 s; see "The two costs"); a product past the cap within that limit runs clamped. Guess: on the console the record never holds such counts when the dispatch runs. Here it does because its writer is refused: compute `eee76bf6265f33bb` (16 x 16 lanes a group, 64-lane waves) begins by storing `[0, 1, 1]` (`buffer_store_dwordx3`) in 25 dispatch records 32 bytes apart, the ones the ray-traced passes run from (`0af6bb55602abf70`, `52f01bcb9deb1536`, `67662685792cf604`, `caa50df725bcb2cb`, 8 x 4 lanes a group), and is dropped ("a cross-lane operation between host waves in divergent code"). So those records keep what their memory held: zeros most frames (`[n, 0, 0]`: the pass does not run at all), leftovers when the title reuses the memory. `VICTORY_TRACE_RECORD_WRITERS=<those four hashes>` lists 88 compute programs that hold the records' buffer for unordered access, 13 of them dropped (nine for that reason). Tests: `victory-backend` `a_dispatch_past_the_caps_is_clamped` and `a_draw_past_the_cap_is_clamped`; `victory-metal` `an_indirect_dispatch_past_the_most_groups_is_clamped` and `gfx::gate_tests::the_gate_compiles_with_the_hosts_caps`; `victory-gpu` `native::list::tests::a_draw_past_the_cap_is_recorded_clamped` and `native::tests::mesh_tests::an_indirect_mesh_dispatch_past_the_most_groups_is_clamped`.
 
 The type-105 records are not the ones that held leftovers: the first three of each pipeline held `[0, 0, 0]`, then `[0, 1, 1]` in title memory (`VICTORY_TRACE_DISPATCH_FLAGS=1`), three words as the guess below takes them.
 
@@ -3098,7 +3218,7 @@ passes by GPU time` line with the ten encoders that held the GPU longest:
   unchanged), MiB, and the probe, prepare, upload, read, hash and detile times — the same figures
   `VICTORY_TRACE_TEXTURE_SYNC` prints once a second, summed per frame here. `tex_deferred` counts
   submissions whose textures were left for the next frame because the frame's 3 s of texture work
-  was spent (`textures::FRAME_TEXTURE_WORK`; below).
+  was spent (`textures::FRAME_TEXTURE_WORK`; below). `scan_mb`, `scan_read_ms`, `scan_hash_ms` are the scanner thread's rounds in the window.
 - `put_off` pipelines were put off for a later frame, `pipes` were asked of the backend (of which
   `pipes_made` Metal compiled now) taking `pipes_ms` on the title's threads.
 
