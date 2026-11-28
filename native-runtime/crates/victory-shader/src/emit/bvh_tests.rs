@@ -568,6 +568,7 @@ fn build(wide: bool, memory: bool) -> HostShader {
         io: StageIo::Cs(ComputeIo {
             rsrc2: 3 << 1,
             threads: [256, 1, 1],
+            float_mode: None,
         }),
         code: program(wide).iter().flat_map(|w| w.to_le_bytes()).collect(),
     };

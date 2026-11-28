@@ -2,11 +2,19 @@
 //! bytes it was detiled from and the layout it was detiled for, so a later run (or the same
 //! texture streamed in again) skips the detile and its `to_host` conversion entirely.
 //!
+//! **Off unless `VICTORY_TEXTURE_CACHE=1`.** Under Rosetta a lookup that hits costs more than the
+//! detile it saves (a 2048x2048 RGBA8 texture with its mips, 21 MiB: detiled in 2.4 to 5.8 ms, read
+//! back from an entry in about 67 ms, stored in about 90 ms, mostly inflating, deflating and the
+//! entry's blake3; BC1 and BC7: 0.3 and 0.6 ms against 2 and 3 ms for a hit), and it needs every
+//! texture's bytes hashed whole for its key. Both of the entry's hashes — its key's and the seal
+//! over its body — are `content_hash`'s, so a hit costs one XXH3 pass over the body rather than a
+//! blake3 one (21 MiB: 0.7 ms against 9.5 ms under Rosetta).
+//!
 //! This is the texture side of the shader cache's design (`shader_cache`): content-addressed, one
 //! file per entry, written to a temporary name and renamed so a reader sees all of it or none, and
-//! each entry starts with the blake3 sum of the rest: an entry that is damaged or cut short is a
-//! miss and is detiled again. The key holds the format, the layout (`Desc` and pipe configuration)
-//! and the blake3 of the tiled bytes read from title memory — not the levels a decode happened to
+//! each entry starts with the [`ContentHash`] sum of the rest: an entry that is damaged or cut
+//! short is a miss and is detiled again. The key holds the format, the layout (`Desc` and pipe configuration)
+//! and the hash (`content_hash`) of the tiled bytes read from title memory — not the levels a decode happened to
 //! make — so identical bytes in the same layout are one entry wherever they came from (a file, a
 //! pool, another run, another texture) and a texture streamed in mip by mip adds to that entry
 //! instead of writing another copy. Entries carry the levels they hold, and a lookup takes the
@@ -22,6 +30,11 @@
 //! compressed and is stored as it is; any other level is deflated when that makes it smaller.
 //! Each level says which, so a reader takes both.
 //!
+//! **One entry per (content, layout, top levels skipped).** A texture made without its leading
+//! levels stores host level `m - skip` for title level `m`, so the same console bytes decoded with
+//! a different `skip` are different host levels: the key holds it, and a reader refuses an entry
+//! whose levels do not fit the texture it is for.
+//!
 //! **Mapping.** A reader maps the entry (`mmap`) instead of reading it: a level stored as it is
 //! is uploaded straight out of the file's clean, file-backed pages (no copy in the heap, and
 //! nothing for the OS to swap), and only a deflated one is inflated into memory.
@@ -36,13 +49,14 @@ use std::time::SystemTime;
 
 use victory_formats::texture::{Dimension, Layout};
 
+use crate::content_hash::ContentHash;
 use crate::mmap::Map;
 use crate::native::textures::{Level, Texels};
 
 /// The entry format, and what a decode depends on: raise it when `Layout::detile` or `to_host`
 /// changes the bytes a decode makes, or when the entry's layout changes (a bump invalidates every
 /// entry).
-const DECODE_VERSION: u32 = 2;
+const DECODE_VERSION: u32 = 3;
 /// Names the file format: the start of every entry.
 const MAGIC: &[u8; 4] = b"VTX2";
 /// Bytes of the cache folder when `VICTORY_TEXTURE_CACHE_MB` is not set: 10 GiB.
@@ -67,14 +81,27 @@ pub struct Cache {
     pruning: AtomicBool,
 }
 
-/// Keeps decoded textures in `dir` from now on (creating it). `None` with
-/// `VICTORY_NO_TEXTURE_CACHE` set or when the folder cannot be made. Returns the folder.
+/// Whether the cache is wanted: `VICTORY_TEXTURE_CACHE` (`on`) set to anything but empty or `0`,
+/// and `VICTORY_NO_TEXTURE_CACHE` (`off`) not (it still turns the cache off).
+pub fn wanted(on: Option<&str>, off: Option<&str>) -> bool {
+    let set = |v: Option<&str>| v.is_some_and(|v| !v.trim().is_empty() && v.trim() != "0");
+    set(on) && !set(off)
+}
+
+/// Keeps decoded textures in `dir` from now on (creating it) when [`wanted`]. `None` when it is
+/// not, or when the folder cannot be made. Returns the folder.
 pub fn use_dir(dir: PathBuf) -> Option<PathBuf> {
-    if std::env::var_os("VICTORY_NO_TEXTURE_CACHE").is_some_and(|v| !v.is_empty() && v != "0") {
-        tracing::info!("decoded texture cache off (VICTORY_NO_TEXTURE_CACHE)");
+    let var = |name| std::env::var(name).ok();
+    if !wanted(var("VICTORY_TEXTURE_CACHE").as_deref(), var("VICTORY_NO_TEXTURE_CACHE").as_deref()) {
+        tracing::info!("decoded texture cache off (VICTORY_TEXTURE_CACHE=1 turns it on)");
         let _ = CACHE.set(None);
         return None;
     }
+    open_dir(dir)
+}
+
+/// [`use_dir`] whatever the environment says.
+pub fn open_dir(dir: PathBuf) -> Option<PathBuf> {
     let limit = limit_mib(std::env::var("VICTORY_TEXTURE_CACHE_MB").ok().as_deref()) << 20;
     match Cache::open(dir, limit) {
         Ok(cache) => {
@@ -139,18 +166,33 @@ impl Cache {
     /// The decoded levels of a texture with `tiled`'s bytes in `layout`: the ones the caller still
     /// needs (`uploaded_mips` says which title mips the host texture already has, `skip` the top
     /// levels it was made without), or `None` when the entry is missing, damaged, or does not hold
-    /// every needed level. `hash` is blake3 of the whole tiled buffer.
+    /// every needed level. `hash` is the [`ContentHash`] of the whole tiled buffer.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn levels(
         &self,
         layout: &Layout,
         dimension: Dimension,
         format: u32,
-        hash: &blake3::Hash,
+        hash: &ContentHash,
         uploaded_mips: u32,
         skip: usize,
+        host_mips: usize,
     ) -> Option<Vec<Level>> {
-        let path = self.path_for(&key(layout, dimension, format, hash));
+        let path = self.path_for(&key(layout, dimension, format, hash, skip));
         let found = Map::open(&path).ok().and_then(|map| unseal_decode(&map)).and_then(|stored| {
+            // A level the host texture has no room for is never uploaded: an entry written for a
+            // texture with another shape (or a cut one) is a miss, and the texture is detiled.
+            if stored.values().any(|l| l.mip >= host_mips) {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::warn!(
+                        host_mips,
+                        stored = stored.len(),
+                        "a decoded texture entry holds a level past the host texture: detiling again"
+                    )
+                });
+                return None;
+            }
             let needed: Vec<usize> = needed_levels(layout, uploaded_mips, skip);
             let have: Vec<&Level> = stored
                 .values()
@@ -176,13 +218,14 @@ impl Cache {
         layout: &Layout,
         dimension: Dimension,
         format: u32,
-        hash: &blake3::Hash,
+        hash: &ContentHash,
+        skip: usize,
         levels: &[Level],
     ) {
         if levels.is_empty() {
             return;
         }
-        let path = self.path_for(&key(layout, dimension, format, hash));
+        let path = self.path_for(&key(layout, dimension, format, hash, skip));
         let dir = path.parent().expect("keyed paths have a parent");
         if let Err(e) = std::fs::create_dir_all(dir) {
             tracing::debug!(error = %e, "decoded texture not kept");
@@ -197,11 +240,10 @@ impl Cache {
         }
         let block_compressed = is_block_compressed(format);
         let body = encode(&stored, block_compressed);
-        let bytes = [MAGIC.as_slice(), blake3::hash(&body).as_bytes(), body.as_slice()].concat();
-        let tmp = dir.join(format!(".tmp-{}-{}", std::process::id(), &key(layout, dimension, format, hash)[..16]));
-        let written = std::fs::write(&tmp, &bytes).and_then(|()| std::fs::rename(&tmp, &path));
+        let bytes = [MAGIC.as_slice(), ContentHash::of(&body).as_bytes(), body.as_slice()].concat();
+        let entry_key = key(layout, dimension, format, hash, skip);
+        let written = write_then_rename(dir, &entry_key[2..], &entry_key[..16], &bytes);
         if written.is_err() {
-            let _ = std::fs::remove_file(&tmp);
             return;
         }
         if stored.len() != before {
@@ -328,13 +370,49 @@ fn is_block_compressed(format: u32) -> bool {
     crate::resource::element(format).is_some_and(|(_, block)| block == 4)
 }
 
-/// The entry's key: what a decode depends on. `hash` is the tiled bytes' blake3 (the whole
-/// buffer, as the sync takes it), so any change to the source is another entry; the levels made
-/// are not part of it (an entry takes more of them as they are made).
-fn key(layout: &Layout, dimension: Dimension, format: u32, hash: &blake3::Hash) -> String {
+/// Writes `bytes` to a temporary name of its own and renames it over the entry.
+///
+/// The temporary name is unique per store (`STORES`): two stores of the same key used to share
+/// one, and one opening it for writing truncated the file the other had just renamed into place —
+/// a reader mapping that entry then took a `SIGBUS` reading past its end (28 November, a windowed
+/// run's `AGX: mipmapLevel OOB` and exit 138). Entries are never written or truncated in place:
+/// `rename` replaces the directory entry, so a mapping already open keeps the inode it mapped.
+fn write_then_rename(dir: &Path, name: &str, temp_tag: &str, bytes: &[u8]) -> std::io::Result<()> {
+    static STORES: AtomicU64 = AtomicU64::new(0);
+    let mut last = std::io::Error::other("no temporary name");
+    for _ in 0..8 {
+        let n = STORES.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".tmp-{}-{}-{n}", std::process::id(), temp_tag));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(mut file) => {
+                use std::io::Write as _;
+                let result = file.write_all(bytes).and_then(|()| {
+                    drop(file);
+                    std::fs::rename(&tmp, dir.join(name))
+                });
+                if result.is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+                return result;
+            }
+            // A name left by a killed run: another.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = e,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last)
+}
+
+/// The entry's key: what a decode depends on. `hash` is the tiled bytes' [`ContentHash`] (the
+/// whole buffer, as the sync takes it), so any change to the source is another entry; `skip` is in it
+/// because it renumbers the host levels (title level `m` becomes host level `m - skip`), so the
+/// same bytes decoded for a texture made without its top level are different levels. The levels
+/// made are not part of it (an entry takes more of them as they are made).
+fn key(layout: &Layout, dimension: Dimension, format: u32, hash: &ContentHash, skip: usize) -> String {
     let mut h = blake3::Hasher::new();
     h.update(&DECODE_VERSION.to_le_bytes());
     h.update(&format.to_le_bytes());
+    h.update(&(skip as u64).to_le_bytes());
     h.update(format!("{dimension:?}").as_bytes());
     // The layout as `Layout` builds it: its description and the pipe configuration decide every
     // block offset, `first_tail_mip` and `slice_size` follow from it.
@@ -375,7 +453,7 @@ fn unseal_decode(map: &Arc<Map>) -> Option<BTreeMap<(usize, usize), Level>> {
     let bytes = map.bytes();
     let rest = bytes.strip_prefix(MAGIC.as_slice())?;
     let (sum, body) = rest.split_at_checked(32)?;
-    (blake3::hash(body).as_bytes() == sum).then(|| decode(map, body)).flatten()
+    (ContentHash::of(body).as_bytes() == sum).then(|| decode(map, body)).flatten()
 }
 
 fn decode(map: &Arc<Map>, mut body: &[u8]) -> Option<BTreeMap<(usize, usize), Level>> {
@@ -419,11 +497,12 @@ pub(crate) fn levels(
     layout: &Layout,
     dimension: Dimension,
     format: u32,
-    hash: &blake3::Hash,
+    hash: &ContentHash,
     uploaded_mips: u32,
     skip: usize,
+    host_mips: usize,
 ) -> Option<Vec<Level>> {
-    open()?.levels(layout, dimension, format, hash, uploaded_mips, skip)
+    open()?.levels(layout, dimension, format, hash, uploaded_mips, skip, host_mips)
 }
 
 /// [`Cache::store`] for this process's cache, nothing without one.
@@ -431,19 +510,20 @@ pub(crate) fn store(
     layout: &Layout,
     dimension: Dimension,
     format: u32,
-    hash: &blake3::Hash,
+    hash: &ContentHash,
+    skip: usize,
     levels: &[Level],
 ) {
     if let Some(cache) = open() {
-        cache.store(layout, dimension, format, hash, levels);
+        cache.store(layout, dimension, format, hash, skip, levels);
     }
 }
 
 /// Whether an entry for exactly what the sync would key exists (tests: that the detile was kept).
 #[cfg(test)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn contains(layout: &Layout, dimension: Dimension, format: u32, hash: &blake3::Hash) -> bool {
-    open().is_some_and(|c| c.path_for(&key(layout, dimension, format, hash)).is_file())
+pub(crate) fn contains(layout: &Layout, dimension: Dimension, format: u32, hash: &ContentHash, skip: usize) -> bool {
+    open().is_some_and(|c| c.path_for(&key(layout, dimension, format, hash, skip)).is_file())
 }
 
 /// Whether `path` is outside the repository (the cache is never kept in it).
@@ -487,27 +567,27 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::open(dir.path(), 0).unwrap();
         let (l, made) = (layout(), levels());
-        let hash = blake3::hash(b"tiled bytes");
-        assert!(cache.levels(&l, Dimension::Tex2d, 71, &hash, 0, 0).is_none());
-        cache.store(&l, Dimension::Tex2d, 71, &hash, &made);
-        let back = cache.levels(&l, Dimension::Tex2d, 71, &hash, 0, 0).expect("stored");
+        let hash = ContentHash::of(b"tiled bytes");
+        assert!(cache.levels(&l, Dimension::Tex2d, 71, &hash, 0, 0, 2).is_none());
+        cache.store(&l, Dimension::Tex2d, 71, &hash, 0, &made);
+        let back = cache.levels(&l, Dimension::Tex2d, 71, &hash, 0, 0, 2).expect("stored");
         assert_eq!(back.len(), 2);
         for (a, b) in back.iter().zip(&made) {
             assert_eq!((a.mip, a.slice, a.row, a.slice_pitch), (b.mip, b.slice, b.row, b.slice_pitch));
             assert_eq!(a.texels.as_slice(), b.texels.as_slice());
         }
         // A level already uploaded is not needed, and not asked of the entry.
-        assert_eq!(cache.levels(&l, Dimension::Tex2d, 71, &hash, 1, 0).unwrap().len(), 1);
+        assert_eq!(cache.levels(&l, Dimension::Tex2d, 71, &hash, 1, 0, 2).unwrap().len(), 1);
         // Another format, another layout, other bytes: other entries.
-        assert!(cache.levels(&l, Dimension::Tex2d, 28, &hash, 0, 0).is_none());
-        assert!(cache.levels(&l, Dimension::Tex2d, 71, &blake3::hash(b"other"), 0, 0).is_none());
+        assert!(cache.levels(&l, Dimension::Tex2d, 28, &hash, 0, 0, 2).is_none());
+        assert!(cache.levels(&l, Dimension::Tex2d, 71, &ContentHash::of(b"other"), 0, 0, 2).is_none());
         // Damaged (a byte changed): a miss.
         let path = walk(dir.path()).into_iter().map(|(p, ..)| p).next().expect("an entry");
         let mut bytes = std::fs::read(&path).unwrap();
         let last = bytes.len() - 1;
         bytes[last] ^= 1;
         std::fs::write(&path, bytes).unwrap();
-        assert!(cache.levels(&l, Dimension::Tex2d, 71, &hash, 0, 0).is_none());
+        assert!(cache.levels(&l, Dimension::Tex2d, 71, &hash, 0, 0, 2).is_none());
     }
 
     /// The same bytes in the same layout are one entry, and a texture streamed one mip at a time
@@ -517,11 +597,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::open(dir.path(), 0).unwrap();
         let (l, made) = (layout(), levels());
-        let hash = blake3::hash(b"tiled bytes");
-        cache.store(&l, Dimension::Tex2d, 71, &hash, &made[..1]);
-        cache.store(&l, Dimension::Tex2d, 71, &hash, &made[1..]);
+        let hash = ContentHash::of(b"tiled bytes");
+        cache.store(&l, Dimension::Tex2d, 71, &hash, 0, &made[..1]);
+        cache.store(&l, Dimension::Tex2d, 71, &hash, 0, &made[1..]);
         assert_eq!(walk(dir.path()).len(), 1, "one file for one content and layout");
-        assert_eq!(cache.levels(&l, Dimension::Tex2d, 71, &hash, 0, 0).unwrap().len(), 2);
+        assert_eq!(cache.levels(&l, Dimension::Tex2d, 71, &hash, 0, 0, 2).unwrap().len(), 2);
     }
 
     /// A cache hit reads the entry's file rather than the heap where it can: a block-compressed
@@ -533,7 +613,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::open(dir.path(), 0).unwrap();
         let l = layout();
-        let hash = blake3::hash(b"tiled bytes");
+        let hash = ContentHash::of(b"tiled bytes");
         // Both levels of the layout, so a hit finds every level it needs.
         let big = |mip: usize, byte: u8| Level {
             mip,
@@ -544,13 +624,13 @@ mod tests {
         };
         let levels = |byte: u8| vec![big(0, byte + 1), big(1, byte)];
         // 71 is BC1: block-compressed, kept as stored.
-        cache.store(&l, Dimension::Tex2d, 71, &hash, &levels(0x5a));
-        let back = cache.levels(&l, Dimension::Tex2d, 71, &hash, 0, 0).expect("stored");
+        cache.store(&l, Dimension::Tex2d, 71, &hash, 0, &levels(0x5a));
+        let back = cache.levels(&l, Dimension::Tex2d, 71, &hash, 0, 0, 2).expect("stored");
         assert!(back.iter().all(|level| level.texels.is_mapped()), "a BC level comes from the mapping");
         assert_eq!(back[0].texels.as_slice(), vec![0x5b; 4096].as_slice());
         // 28 is RGBA8: deflated, so a hit inflates it into the heap instead.
-        cache.store(&l, Dimension::Tex2d, 28, &hash, &levels(0x33));
-        let back = cache.levels(&l, Dimension::Tex2d, 28, &hash, 0, 0).expect("stored");
+        cache.store(&l, Dimension::Tex2d, 28, &hash, 0, &levels(0x33));
+        let back = cache.levels(&l, Dimension::Tex2d, 28, &hash, 0, 0, 2).expect("stored");
         assert!(back.iter().all(|level| !level.texels.is_mapped()), "a deflated level is inflated");
         assert_eq!(back[1].texels.as_slice(), vec![0x33; 4096].as_slice());
     }
@@ -564,9 +644,9 @@ mod tests {
         // Three entries of about the same size, the first used longest ago.
         let mut sizes = Vec::new();
         for n in 0..3u8 {
-            let hash = blake3::hash(&[n]);
+            let hash = ContentHash::of(&[n]);
             let cache = Cache::open(dir.path(), 0).unwrap();
-            cache.store(&l, Dimension::Tex2d, 71, &hash, &made);
+            cache.store(&l, Dimension::Tex2d, 71, &hash, 0, &made);
             let files = walk(dir.path());
             let (path, size, _) = files.iter().max_by_key(|(_, size, _)| *size).unwrap();
             sizes.push((path.clone(), *size));
@@ -580,6 +660,231 @@ mod tests {
         assert_eq!(walk(dir.path()).len(), 2, "one entry deleted");
         assert!(!sizes[0].0.exists(), "the oldest is the one given up");
         assert!(sizes[1].0.exists() && sizes[2].0.exists());
+    }
+
+    /// Two levels of the test layout, both block-compressed (served from a mapping).
+    fn two_levels(byte: u8) -> Vec<Level> {
+        vec![
+            Level { mip: 0, slice: 0, texels: vec![byte; 256].into(), row: 16, slice_pitch: 256 },
+            Level { mip: 1, slice: 0, texels: vec![byte; 64].into(), row: 8, slice_pitch: 64 },
+        ]
+    }
+
+    /// An entry is keyed by the top levels the texture was made without (they renumber the host
+    /// levels), so the same bytes decoded for one shape and for another are two entries, each
+    /// holding the levels its own texture can take; a cached level past the host texture's own is
+    /// never uploaded — that entry is a miss and the texture is detiled again.
+    #[test]
+    fn a_cached_level_past_the_host_textures_own_is_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path(), 0).unwrap();
+        let l = layout();
+        let hash = ContentHash::of(b"tiled bytes");
+        // Written for a texture with all its levels (skip 0): host levels 0 and 1.
+        cache.store(&l, Dimension::Tex2d, 71, &hash, 0, &two_levels(0x11));
+        // The same bytes for a texture made without its top level (skip 1) are another entry: that
+        // texture's one host level (0) is title level 1, not this one.
+        assert!(cache.levels(&l, Dimension::Tex2d, 71, &hash, 0, 1, 1).is_none(), "other skip, other entry");
+        // What a skip-1 decode makes: title level 1 is host level 0.
+        let only = [Level { mip: 0, slice: 0, texels: vec![0x22; 64].into(), row: 8, slice_pitch: 64 }];
+        cache.store(&l, Dimension::Tex2d, 71, &hash, 1, &only);
+        let back = cache.levels(&l, Dimension::Tex2d, 71, &hash, 0, 1, 1).expect("its own entry");
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].mip, 0, "host level 0 is title level 1");
+        assert_eq!(back[0].texels.as_slice(), [0x22u8; 64].as_slice(), "the level skip 1 decodes");
+        // A host texture with one level cannot take this entry (it holds level 1): a miss, and the
+        // sync detiles the texture afresh.
+        assert!(cache.levels(&l, Dimension::Tex2d, 71, &hash, 0, 0, 1).is_none(), "level 1 is past a one-level texture");
+    }
+
+    /// A store never truncates the file a reader has mapped: it writes a temporary name of its own
+    /// and renames it over the entry, so a mapping opened before the store reads the bytes it
+    /// mapped. (Two stores of one key used to share one temporary name, and one truncating it cut
+    /// the entry the other had just renamed into place: a reader then took a SIGBUS.)
+    #[test]
+    fn a_store_never_cuts_the_file_a_reader_has_mapped() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path(), 0).unwrap();
+        let l = layout();
+        let hash = ContentHash::of(b"tiled bytes");
+        cache.store(&l, Dimension::Tex2d, 71, &hash, 0, &two_levels(0x33));
+        // The reader's mapping (block-compressed levels are served from it), held across the store.
+        let mapped = cache.levels(&l, Dimension::Tex2d, 71, &hash, 0, 0, 2).expect("stored");
+        assert!(mapped[0].texels.is_mapped());
+        cache.store(&l, Dimension::Tex2d, 71, &hash, 0, &two_levels(0x44));
+        // The old mapping still reads the bytes it mapped: the entry is another file now.
+        assert_eq!(mapped[0].texels.as_slice(), [0x33u8; 256].as_slice());
+        assert_eq!(mapped[1].texels.as_slice(), [0x33u8; 64].as_slice());
+        // And a fresh read sees the new ones, out of a whole entry.
+        let after = cache.levels(&l, Dimension::Tex2d, 71, &hash, 0, 0, 2).expect("stored again");
+        assert_eq!(after[0].texels.as_slice(), [0x44u8; 256].as_slice());
+        assert_eq!(walk(dir.path()).len(), 1, "one entry, and no temporary file left behind");
+    }
+
+    /// The same with the stores and the reads on different threads: concurrent stores of one key
+    /// publish whole entries that a reader can map and read, every time.
+    #[test]
+    fn concurrent_stores_publish_whole_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = std::sync::Arc::new(Cache::open(dir.path(), 0).unwrap());
+        let l = layout();
+        let hash = ContentHash::of(b"tiled bytes");
+        std::thread::scope(|s| {
+            for i in 0..3u8 {
+                let cache = cache.clone();
+                let l = &l;
+                s.spawn(move || {
+                    for n in 0..12u8 {
+                        let byte = 0x10 + i * 16 + n;
+                        cache.store(l, Dimension::Tex2d, 71, &hash, 0, &two_levels(byte));
+                    }
+                });
+            }
+            let cache = cache.clone();
+            let l = &l;
+            s.spawn(move || {
+                for _ in 0..300 {
+                    if let Some(levels) = cache.levels(l, Dimension::Tex2d, 71, &hash, 0, 0, 2) {
+                        for level in &levels {
+                            // Touching every byte is what a truncated mapping kills the process on.
+                            assert!(level.texels.as_slice().iter().all(|&b| b >= 0x10));
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    /// `VICTORY_BENCH_TEXTURE_CACHE=1`: what a hit and a miss cost against detiling the same
+    /// texture, for the shapes a world streams (2048x2048, 12 mips, RGBA8 and the two block
+    /// formats), under the target the runtime runs as (x86-64 under Rosetta on Apple silicon).
+    /// Ignored by default; run with
+    /// `cargo test --release --target x86_64-apple-darwin -p victory-gpu --lib -- --ignored --exact texture_cache::tests::bench_hit_against_detile --nocapture`.
+    #[test]
+    #[ignore = "benchmark: run by name, with VICTORY_BENCH_TEXTURE_CACHE=1"]
+    fn bench_hit_against_detile() {
+        if std::env::var_os("VICTORY_BENCH_TEXTURE_CACHE").is_none() {
+            return;
+        }
+        use crate::native::textures::detile_for_bench;
+        use std::time::Instant;
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path(), 0).unwrap();
+        // What a world streams: one 2048 square with its 12 levels, in a console swizzle.
+        for (name, format, element_bytes, block) in [("RGBA8", 28u32, 4u32, 1u32), ("BC1", 71, 8, 4), ("BC7", 98, 16, 4)] {
+            let l = Layout::new(&Desc {
+                dimension: Dimension::Tex2d,
+                width: 2048,
+                height: 2048,
+                depth: 1,
+                mips: 12,
+                element_bytes,
+                block,
+                samples: 1,
+                swizzle: Swizzle::SW_4KB_S,
+            })
+            .unwrap();
+            // Pseudo-random, as compressed blocks are: deflate has nothing to fold here.
+            let tiled: Vec<u8> = (0..l.size as usize).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+            let hash = ContentHash::of(&tiled);
+            let median = |mut times: Vec<std::time::Duration>| {
+                times.sort_unstable();
+                times[times.len() / 2]
+            };
+            let runs = 9;
+            // The key both paths pay: the whole buffer hashed to see whether it changed.
+            let mut hash_times = Vec::new();
+            for _ in 0..runs * 3 {
+                let started = Instant::now();
+                std::hint::black_box(ContentHash::of(std::hint::black_box(&tiled)));
+                hash_times.push(started.elapsed());
+            }
+            // A miss's decode: every level detiled.
+            let mut detile_times = Vec::new();
+            for _ in 0..runs {
+                let started = Instant::now();
+                let (levels, _, result) = detile_for_bench(&l, format, Dimension::Tex2d, &tiled);
+                std::hint::black_box(&levels);
+                assert!(result.is_ok());
+                detile_times.push(started.elapsed());
+            }
+            // Storing it.
+            let (levels, _, _) = detile_for_bench(&l, format, Dimension::Tex2d, &tiled);
+            let mut store_times = Vec::new();
+            for _ in 0..runs / 3 + 1 {
+                let started = Instant::now();
+                cache.store(&l, Dimension::Tex2d, format, &hash, 0, &levels);
+                store_times.push(started.elapsed());
+            }
+            // A hit: the entry mapped, sealed and decoded, the levels handed to the upload.
+            assert!(cache.levels(&l, Dimension::Tex2d, format, &hash, 0, 0, 12).is_some(), "{name} stored");
+            let mut hit_times = Vec::new();
+            let mut mapped = 0usize;
+            for _ in 0..runs {
+                let started = Instant::now();
+                let levels = cache.levels(&l, Dimension::Tex2d, format, &hash, 0, 0, 12).unwrap();
+                mapped += levels.iter().filter(|level| level.texels.is_mapped()).count();
+                std::hint::black_box(&levels);
+                hit_times.push(started.elapsed());
+            }
+            // Inside a hit: opening and sealing the entry, then decoding it into levels.
+            let path = cache.path_for(&key(&l, Dimension::Tex2d, format, &hash, 0));
+            let (mut open_times, mut seal_times, mut decode_times) = (Vec::new(), Vec::new(), Vec::new());
+            for _ in 0..runs {
+                let started = Instant::now();
+                let map = Map::open(&path).unwrap();
+                open_times.push(started.elapsed());
+                let started = Instant::now();
+                let bytes = map.bytes();
+                let rest = bytes.strip_prefix(MAGIC.as_slice()).unwrap();
+                let (sum, body) = rest.split_at_checked(32).unwrap();
+                assert_eq!(ContentHash::of(body).as_bytes(), sum);
+                seal_times.push(started.elapsed());
+                let started = Instant::now();
+                std::hint::black_box(unseal_decode(&map));
+                decode_times.push(started.elapsed());
+            }
+            // The store's own split: deflating a level against keeping it as it is.
+            let (stored, _, _) = detile_for_bench(&l, format, Dimension::Tex2d, &tiled);
+            let map: BTreeMap<(usize, usize), Level> = stored.into_iter().map(|level| ((level.mip, level.slice), level)).collect();
+            let stored_bytes = map.values().map(|level| level.texels.as_slice().len()).sum::<usize>();
+            let started = Instant::now();
+            let raw = encode(&map, true);
+            let raw_time = started.elapsed();
+            let started = Instant::now();
+            let deflated = encode(&map, false);
+            let deflated_time = started.elapsed();
+            println!(
+                "{name} {:.1} MiB, 12 mips: key hash {:.2} ms, detile {:.2} ms, hit {:.2} ms ({}/{} mapped; open {:.2}, seal {:.2}, decode {:.2}), store {:.2} ms; entry raw {:.1} MiB in {:.2} ms, deflated {:.1} MiB in {:.2} ms",
+                l.size as f64 / (1u64 << 20) as f64,
+                median(hash_times).as_secs_f64() * 1e3,
+                median(detile_times).as_secs_f64() * 1e3,
+                median(hit_times).as_secs_f64() * 1e3,
+                mapped,
+                runs * 12,
+                median(open_times).as_secs_f64() * 1e3,
+                median(seal_times).as_secs_f64() * 1e3,
+                median(decode_times).as_secs_f64() * 1e3,
+                median(store_times).as_secs_f64() * 1e3,
+                raw.len() as f64 / (1u64 << 20) as f64,
+                raw_time.as_secs_f64() * 1e3,
+                deflated.len() as f64 / (1u64 << 20) as f64,
+                deflated_time.as_secs_f64() * 1e3,
+            );
+            std::hint::black_box(stored_bytes);
+        }
+    }
+
+    /// Off unless asked for: a hit costs more than the detile it saves (the module's notes).
+    #[test]
+    fn the_cache_is_off_unless_asked_for() {
+        assert!(!wanted(None, None));
+        assert!(!wanted(Some(""), None));
+        assert!(!wanted(Some("0"), None));
+        assert!(wanted(Some("1"), None));
+        assert!(wanted(Some("1"), Some("0")));
+        assert!(!wanted(Some("1"), Some("1")));
+        assert!(!wanted(None, Some("1")));
     }
 
     /// The cap's own setting: 10 GiB by default, `VICTORY_TEXTURE_CACHE_MB` in MiB, 0 off.

@@ -175,6 +175,7 @@ fn program() -> HostShader {
         io: StageIo::Cs(ComputeIo {
             rsrc2: 8 << 1,
             threads: [1, 1, 1],
+            float_mode: None,
         }),
         code: w.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
@@ -416,6 +417,7 @@ fn root_views_read_their_copy_and_zeros_past_it() {
         io: StageIo::Cs(ComputeIo {
             rsrc2: 8 << 1,
             threads: [32, 1, 1],
+            float_mode: None,
         }),
         code: w.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
@@ -568,6 +570,7 @@ fn writes_through_views_mark_their_pages() {
         io: StageIo::Cs(ComputeIo {
             rsrc2: 5 << 1,
             threads: [1, 1, 1],
+            float_mode: None,
         }),
         code: w.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
@@ -694,6 +697,7 @@ fn heap_direct_texture_reads_mark_their_heap_index() {
             io: StageIo::Cs(ComputeIo {
                 rsrc2: 5 << 1,
                 threads: [1, 1, 1],
+                float_mode: None,
             }),
             code: w.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };

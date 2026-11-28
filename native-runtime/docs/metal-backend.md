@@ -169,6 +169,21 @@ is tested; MSC takes it as it is. Prototype results:
   `b916af43ceba0a29` and `dec5136b141ac4b2` segfault `metal-shaderconverter` from main's DXIL;
   `4e2be81db49aece1` and `c22779675a2f025d` convert, but from a phi with no value on an edge.
   Test: `store_tests::a_join_whose_incoming_values_were_not_all_made_is_refused`.
+- The f16 round mode a compute program starts in is its own: `COMPUTE_PGM_RSRC1`'s `FLOAT_MODE`
+  (bits 19:12; bits 3:2 round f16 and f64, 0 nearest even, 3 toward zero), which an `FSPX`
+  packet carries (`ComputeIo::float_mode`). The translator used to start every program at nearest
+  even and follow only the program's own MODE writes (`s_round_mode`, `s_setreg`). Of the kept
+  store's 2,700 `FSPX` programs, 83 start in 0xCC (f16 toward zero, the rest 0xC0); all use
+  `v_fma_mixlo_f16`/`v_fma_mixhi_f16`, which now round toward zero there (70000.0 gives 65504,
+  not infinity; the last bit too). `v_cvt_pkrtz_f16_f32` was already right. Against main
+  `66f1ad0` the outputs of exactly the 81 of them that translate change (the other 2 are refused
+  before and after, for a lane-mask join), and all 81 convert with `metal-shaderconverter`. No program has f32
+  rounding other than nearest even (bits 1:0 are 0 in every one). `FSSM` records and the guessed
+  graphics programs (`FSPG`) give no decoded `RSRC1`: they still start at nearest even (the word
+  at an `FSSM` record's +0x44 reads 0xC0 in all 77 of the store and may be it; not decoded).
+  Tests: `lower::tests::the_initial_float_mode_rounds_f16_results`,
+  `native::tests::reads_the_fspx_float_mode`, and on Metal
+  `f16_round_tests::f16_results_round_as_the_initial_float_mode_says`.
 
 ### Obtaining MSC
 
@@ -465,6 +480,22 @@ when command buffers stall (#79), `metal_mb` (the device's `currentAllocatedSize
 `footprint_mb` (the process's physical footprint). Not done: an entry that names a
 texture the title has released keeps it, alive and in the set, until the title overwrites the entry,
 as naming per encoder did; `useHeap` for `MTLHeap`-placed textures.
+
+### What Metal's memory holds, by kind
+
+`metal_mb` on "native draws so far" is `MTLDevice.currentAllocatedSize()`: how much the device
+holds, never what, so a full Mac cannot say which kind to cut. `victory_metal::alloc` counts live
+bytes and allocations for four kinds (process-wide), and one `native memory by kind` line
+follows the frame line with them:
+`texture` (host copies of title textures and the host's own targets), `pool` (no-copy buffers over
+title memory: the title's own pages, wrapped by address, not the host's extra), `buffer` (host
+uploads, staging, indirect records) and `heap` (descriptor heaps' own buffers).
+
+A `Counted { kind, bytes }` guard is a field of `Texture`, `Buffer` and `Heap` (its
+`MTLResource::allocatedSize` at creation) and its `Drop` takes the bytes back, so the count follows
+the resource to its last reference, not the call site; a texture view and a buffer-backed texture
+over a pool count nothing. `other_mb` is `metal_mb` less those four: pipelines, libraries, command
+buffers, Metal's own.
 
 ### Textures and samplers
 
@@ -817,3 +848,172 @@ Verified: unit tests with synthetic programs (`emit/wave32_tests.rs`); the lower
 `metal-shaderconverter` (no IRError 6). Not measured: the 528 corpus shaders (the cache holds translated DXIL,
 not console shaders; re-translate with the option to count). Not run on the GPU: the compute backend has no
 descriptor heaps or root signatures for translator output yet.
+
+## Where the host's lock goes (`VICTORY_TRACE_LOCK=1`, 29 November)
+
+Every title call that touches the native host's `Rc`s and Metal objects runs under one lock
+(`glue::with_title`). The frame line (`VICTORY_TRACE_FRAME=1`, `docs/native-host.md`, "Where a world
+frame's time goes") gives one figure for it, `lock_hold_ms`. A windowed Series S run of 29 November
+(texture hashing on xxh3, 36 GB Mac, the 512 MiB default texture budget) averaged these over its 291
+world frames (`gap_ms` > 200):
+
+| field | ms a world frame |
+|---|---|
+| `gap_ms` | 814 |
+| `lock_hold_ms` (38,900 `lock_calls`) | 703 |
+| `lock_wait_ms` (summed over the title's threads) | 3,226 |
+| `submit_ms` = `prepare_ms` (off the lock) + `apply_ms` + `encode_ms` | 563 = 51 + 278 + 234 |
+| of `apply_ms`: waiting / uploads (`tex_upload_ms`) / probes | 22 / 52 / 4.5 |
+| of `encode_ms`: waiting / Metal encoding (`cb_encode_ms`) | 2 / 47 |
+
+The existing fields therefore put about 200 ms of `apply_ms` in taking the lists, reading their tables for
+the texture budget (`keep_named`) and the budget's bookkeeping before the reads (`sync_jobs`); about 185 ms of
+`encode_ms` in preparing commands rather than encoding them; and about 215 ms outside `ExecuteCommandLists`
+altogether (38,000 recording calls, the 1 ms timer, queue and fence calls, descriptor writes). They cannot
+split it further, so `VICTORY_TRACE_LOCK=1` (with `VICTORY_TRACE_FRAME=1`) logs a `lock time frame=N ...` line
+after each frame line (`native/locktime.rs`):
+
+- `hold_<site>_ms` and `<site>_calls`, where the lock was taken: `record` (a list's recording calls), `take`,
+  `textures`, `upload` and `encode` (the submission's phases), `timer`, `queue` (queue and fence calls),
+  `resource` (heaps, descriptor writes, resources), `present`, `other`. These add up to `lock_hold_ms`.
+- `<part>_ms` and `<part>_n`, what ran under it, wherever it was taken: `pump`, `execute` (one piece
+  prepared and encoded) and its `follow`, `prep` (per command; contains `remirror`, `typed` and `args`),
+  `mirror` (one record decoded and written, from any caller), `page_table` (a page table built again),
+  `resident`, `twins` and `metal` (`submit_passes`); on the texture side `names` (`keep_named`), `heap_shown`
+  (its trace-only figures, below), `jobs` (`sync_jobs`, which contains `budget`); and the timer's `stuck`
+  check. Parts nest, so they do not add up.
+- `records_checked`, `records_changed` (table remirrors) and `typed_views` (Metal texture-buffer views made;
+  the run above made about 3,600 a world frame by the `typed_views` total of `native draws so far`).
+
+Off, each timer is one read of a cached switch.
+
+**What changed with it.** Over the texture budget every submission reads its tables (`Title::keep_named`).
+Each one also walked every copy the heaps that a heap-indexing shader binds show (9,300 to 10,200 in the run
+above, `texture budget: ... copies only heap entries a shader indexes show`) to work out figures only the
+budget's trace prints, once a second (`HEAP_ONLY`). They are now worked out only at the submission that trace
+logs at. `VICTORY_HEAP_ONLY_EVERY_SUBMISSION=1` restores the walk at every submission, to compare runs
+(`heap_shown_ms` in the lock line). Test: `texture_tests::the_heap_only_figures_are_not_worked_out_at_every_submission`.
+
+**Next, by what the run suggests (each to be confirmed by the lock line).**
+
+- The texture budget churns. At 512 MiB against about 1 GiB of copies a world uses, 150 to 1,079 copies a
+  second are given up and made again (`made again` in `host texture copies`), which is most of `tex_first`
+  (383 a world frame) and of the `textures` site. The Mac's suggested budget was 13,789 MiB. A run with
+  `VICTORY_METAL_TEXTURE_BUDGET_MB=3072` measures it without a code change: `hold_textures_ms`, `names_ms`,
+  `jobs_ms`, `budget_ms`, `tex_first`.
+- Typed buffer views. `materialize_typed_buffers` makes a new `MTLTexture` over a buffer for each record a
+  typed-buffer shader binds that changed, about 3,600 a world frame, though the title probably copies
+  the same views into its heaps each frame (not measured). A view kept per (buffer, offset, width, format, usage) in the backend, with
+  a bound, would make each once (`typed_ms`, `typed_views`). The bound matters: a view keeps its buffer, and
+  a title-page wrap kept alive by it is what raised Metal's count by gigabytes before (`forget_released`).
+- Encoding on several threads (#461) comes after the preparation: the Metal encoding is about 47 ms of the
+  232 ms held for `encode`, and the preparation reads and writes the host's `Rc`/`RefCell` state, so it
+  cannot leave the lock as it is.
+- Recording calls that set plain list state (topology, viewports, scissors, blend factor, stencil
+  reference, vertex and index buffer views, the pipeline) appear to clone or drop no `Rc` (not audited),
+  and could then take only the list's own lock. That shortens the title threads' waits more than the hold (`hold_record_ms`,
+  `record_calls`).
+
+## Ray tracing: findings and plan (29 November)
+
+Goal item [AeroUp/scarlettmac-native#11](https://github.com/AeroUp/scarlettmac-native/issues/11). What the
+title does today, what the host already runs, and where Metal's own ray tracing could replace a cost.
+
+### Findings
+
+**The title's ray tracing is its own; no D3D12 or Metal acceleration structure exists in it.** No
+`BuildRaytracingAccelerationStructure`, `CreateStateObject` or DXR-style raygen/hit/miss program reaches
+the host: grep `Raytracing|AccelerationStructure` over `crates/` finds only a Metal error-name string.
+`XboxBvhBuilder.dll`'s 52 compute programs build **BVH4 nodes into the title's own GPU memory** (the static
+part comes from the packs under `G:\pack\*_bvh4`), dispatched with `DispatchX` thread counts (flag 0x20:
+counts are threads, not groups). The ray-tracing passes are ordinary compute programs that walk those
+nodes with `image_bvh_intersect_ray` / `image_bvh64_intersect_ray`; the host runs the builder
+(`native/builder.rs` prewarms it, `native/rt.rs` counts builds, ray dispatches, dropped ray work and the
+indirect records' group counts under `VICTORY_TRACE_RT`). Nothing is stubbed and nothing is dropped for
+being an acceleration-structure call: there is no such call to drop.
+
+**Which shaders use the instruction.** Eleven of the kept containers, 64 instruction sites in all, found
+by disassembling every container that contains it (`victory-shader`'s `disasm` example over
+`cache/native-shaders/containers`; the corpus is a run's own dump, kept outside the repo):
+
+| container | sites | form |
+|---|---|---|
+| `67662685792cf604` | 10 | 32-bit pointer |
+| `0af6bb55602abf70` | 8 | 32-bit pointer |
+| `4a0ab5a36d09c0e1` | 8 | 64-bit pointer |
+| `9fd60ccbf38a23f2` | 8 | 64-bit pointer |
+| `867fcbb1884c521b` | 7 | 64-bit pointer |
+| `caa50df725bcb2cb` | 6 | 32-bit pointer |
+| `7da4ad2843656c6b` | 5 | 64-bit pointer |
+| `52f01bcb9deb1536` | 4 | 32-bit pointer |
+| `0afd56cb7938173d` | 4 | 64-bit pointer |
+| `34e89762256a6138` | 2 | 64-bit pointer |
+| `8de3ecc61130ed44` | 2 | 32-bit pointer |
+
+None uses the `a16` packed-f16 form (the disassembly's `a16` hits are addresses), and none is a mesh or
+hit-group program. All eleven translate today; `867fcbb1884c521b` (the ray-traced lighting) produces
+333,608 bytes of DXIL.
+
+**How the instruction is lowered.** `victory-shader`'s `emit::lower::bvh` implements the RDNA2 instruction
+as a software test of **one node**, in the hardware's return encoding, so the title's own traversal loop runs
+unchanged: a box node's four boxes are intersected and sorted by distance, a triangle node is tested
+watertight (Woop/Benthin/Wald as RADV) and returns `(t, denominator, barycentrics)` with the triangle id's
+bits picking the vertices. No `MTLAccelerationStructure` and no Metal intersector is involved. Tests:
+`emit::bvh_tests` (the node reference against mantissa-exact expectations, and the lowered instruction run
+on a GPU comparison host over random nodes, 32- and 64-bit pointers, page-table nodes).
+
+**What the emulation does not do** (`emit::lower::bvh`'s notes): the `a16` packed-f16 ray form is refused;
+instance (type 6) and procedural (type 7) nodes return four `0xffffffff`; the descriptor's box-growth,
+node-count-bound and non-barycentric triangle modes are refused unless the program uses the plain form.
+None of the title's eleven programs hits any of these today.
+
+### Design
+
+Three layers, cheapest first.
+
+**Stage 0 — keep the software node test (done).** It is exact (the ISA's encodings), it needs no geometry
+extraction, and the title's per-frame rebuilds (25,000 to 64,000 node threads a frame) cost the GPU what
+they cost on the console. The instruction's cost shows where it hurts: the screen probes' trace took 41 ms
+a frame at a 4,096-loop limit on an RTX 4070 Ti in the D3D12 port (`docs/native-host.md`,
+`VICTORY_SHADER_TRACE_LOOP_LIMIT`), i.e. this layer is the profile's hot spot in the ray-traced passes.
+
+**Stage 1 — close the instruction's gaps, each with a probe** in `bvh_tests`' style: `a16` (widen the two
+packed f16 directions to f32, everything else unchanged); instance nodes (an instance node names a child
+structure's root; the ISA's descriptor has the instance's index and mask); the descriptor's box growth
+(inflate each box by `growth` ULPs before the slab test) and node-count bound. Value: more programs
+translate and the emulation is complete, not faster.
+
+**Stage 2 — Metal's intersector for a whole structure, not for a node.** Metal 3's ray tracing is
+available on this host: `victory-metal`'s `ray_tracing_tests::a_one_triangle_acceleration_structure_is_intersected`
+builds a one-triangle `MTLAccelerationStructure` (`MTLAccelerationStructureTriangleGeometryDescriptor` →
+`MTLPrimitiveAccelerationStructureDescriptor` → `accelerationStructureSizesWithDescriptor` →
+`buildAccelerationStructure:descriptor:scratchBuffer:scratchBufferOffset:`) and intersects a ray in MSL
+(`primitive_acceleration_structure`, `metal::raytracing::{ray, intersector, intersection_type}`), asserting
+the hit's distance and primitive id. The API sequence works from Rust with `objc2-metal` 0.3's default
+features.
+
+A node-level replacement is impossible: `image_bvh_intersect_ray` tests **one node** and the program drives
+the walk, while Metal's `intersector.intersect(ray, structure)` searches a whole structure and returns the
+closest hit. Using it therefore means replacing the **traversal loop**, not the instruction:
+
+- *Geometry.* The title's BVH4 stores triangles **inline in triangle nodes** (three vertices plus the
+  neighbours' vertices at bytes 0..59), not as a vertex/index buffer. Building an `MTLAccelerationStructure`
+  needs a triangle list: either extract triangles from the nodes (a GPU pass over the node buffer, which
+  already exists in the builder's outputs) or hook the title's geometry at draw/build time. The builder
+  rebuilds dynamic structures every frame, so the structure needs a per-frame build or a refit; Metal's
+  refit (`refitAccelerationStructure:...`) is the cheap path when only vertex positions move.
+- *Identity.* The result must be mapped back to the title's own ids: the node's triangle id (bits 8t.. of
+  the node's id field pick the vertices and barycentrics), the instance index, and the same ties the
+  instruction resolves (equal distances in the sorting network's order, misses last). A different hit than
+  the console's is a light leak or an acne, so the mapping is the risky part.
+- *Recognition.* The pattern to replace is the title's per-program traversal: load node, box test, pick
+  child, triangle test, compare `t`. Recognising it per program (a shape in the IR, like the wave64 and
+  mask recognisers) and emitting one intersector call is the work; a program that does anything else keeps
+  the software path.
+
+**Stage 3 — measure.** The staged comparison: the probes' ray pass with Stage 0's emulation against one
+with the intersector substitution, frame time and light difference, on this host. Only then does a decision
+about the extra build cost per frame make sense.
+
+**Not planned:** building acceleration structures for the *presentation* path, or a DXR compatibility
+layer. The title has no D3D12 AS objects, so there is nothing to translate one-to-one.

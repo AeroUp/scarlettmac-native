@@ -165,6 +165,7 @@ pub(super) fn try_translate_wave(
         io: StageIo::Cs(ComputeIo {
             rsrc2: sgprs << 1 | rsrc2,
             threads: [threads, 1, 1],
+            float_mode: None,
         }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
@@ -212,6 +213,7 @@ fn translate_root_view(words: &[u32], kind: ResourceType) -> HostShader {
         io: StageIo::Cs(ComputeIo {
             rsrc2: 6 << 1,
             threads: [64, 1, 1],
+            float_mode: None,
         }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
@@ -1363,7 +1365,7 @@ fn run_with_lds(t: &mut Title<Metal>, words: &[u32], wave64: bool, threads: u32)
             slot: 0,
         }],
         used: vec![],
-        io: StageIo::Cs(ComputeIo { rsrc2: 1 << 15 | 2 << 1, threads: [threads, 1, 1] }),
+        io: StageIo::Cs(ComputeIo { rsrc2: 1 << 15 | 2 << 1, threads: [threads, 1, 1], float_mode: None }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
@@ -1514,7 +1516,9 @@ fn a_descriptor_with_its_stride_cleared_reads_the_view_raw_on_the_gpu() {
     let records = vec![0u32; 8 * 2];
     let start = records.as_ptr() as u64;
     let heap = t.host.heap(HeapKind::Resource, start, 2).unwrap();
-    let (rs, rd) = (0x57D_0001usize, 0x57D_0002usize);
+    // Real resource objects: the host reads each view's resource as one.
+    let rs = crate::resource::test_buffer_at(VA_A + 0x1000, 4096) as usize;
+    let rd = crate::resource::test_buffer_at(VA_A + 0x2000, 4096) as usize;
     t.host.register_buffer(rs, VA_A + 0x1000, 4096);
     t.host.register_buffer(rd, VA_A + 0x2000, 4096);
     let mut srv = [0u32; 10];
@@ -1547,7 +1551,7 @@ fn a_descriptor_with_its_stride_cleared_reads_the_view_raw_on_the_gpu() {
             slot: 0,
         }],
         used: vec![used(ResourceType::Srv, 0, 16), used(ResourceType::Uav, 8, 0)],
-        io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [32, 1, 1] }),
+        io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [32, 1, 1], float_mode: None }),
         code: STRIDE_CLEARED.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");

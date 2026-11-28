@@ -731,6 +731,7 @@ fn fmad_probe() -> Result<HostShader, crate::ShaderError> {
         io: StageIo::Cs(ComputeIo {
             rsrc2: 5 << 1,
             threads: [1, 1, 1],
+            float_mode: None,
         }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };

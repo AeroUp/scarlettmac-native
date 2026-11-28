@@ -23,6 +23,7 @@ use super::host::NativeHost;
 use super::memory::PoolTable;
 use super::list::NativeList;
 use super::title::Title;
+use crate::content_hash::ContentHash;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -425,6 +426,18 @@ impl From<Vec<u8>> for Texels {
     }
 }
 
+/// [`detile_changed`] for a whole texture, for the decoded-cache benchmark
+/// (`texture_cache::tests::bench_hit_against_detile`): every level, nothing skipped.
+#[cfg(test)]
+pub(crate) fn detile_for_bench(
+    layout: &Layout,
+    format: u32,
+    dimension: Dimension,
+    tiled: &[u8],
+) -> (Vec<Level>, u32, Result<(), String>) {
+    detile_changed(layout, dimension, format, tiled, 0, 0)
+}
+
 fn is_all_zero(bytes: &[u8]) -> bool {
     let (chunks, tail) = bytes.as_chunks::<64>();
     chunks.iter().all(|&c| c == [0u8; 64]) && tail.iter().all(|&b| b == 0)
@@ -726,7 +739,7 @@ struct Watch {
     /// What a submission read, the host texture holds: the scanner does not report it again (it
     /// used to report every new texture and every write a probe had caught already, and each
     /// report is the whole texture read once more).
-    seen: HashMap<usize, blake3::Hash>,
+    seen: HashMap<usize, ContentHash>,
     /// Textures whose last whole read met an unmapped or protected range (fine mips not mapped yet).
     partial: std::collections::HashSet<usize>,
     /// Bumped whenever a submission begins or applies a whole read of a watched texture, so an
@@ -790,14 +803,24 @@ fn scan_round(watched: &Watched, buf: &mut [u8]) {
         }) else {
             continue;
         };
-        let mut h = blake3::Hasher::new();
+        let mut h = crate::content_hash::Hasher::new();
         let mut unreadable = false;
+        // `VICTORY_TRACE_FRAME`: the round's read and hash time (two clock reads a MiB).
+        let (mut read, mut hashed) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
         for off in (0..size).step_by(buf.len()) {
             let n = buf.len().min(size - off);
+            let started = std::time::Instant::now();
             unreadable |= !read_bytes(pool.as_deref(), at + off, &mut buf[..n], was_partial);
+            let between = std::time::Instant::now();
             h.update(&buf[..n]);
+            read += between - started;
+            hashed += between.elapsed();
         }
         let h = h.finalize();
+        #[cfg(target_os = "macos")]
+        super::hosttime::scanned(size as u64, read, hashed);
+        #[cfg(not(target_os = "macos"))]
+        let _ = (read, hashed);
         watch_in(watched, |w| {
             // Released, or begun/applied by a submission while it was hashed here: this reading is
             // the older one, and the next round compares with the submission's.
@@ -837,7 +860,7 @@ pub struct Tracked<B: ResourceBackend> {
     /// Which texture this is: its key (an object's address, a placement) names another one later.
     serial: u64,
     /// The hash of the memory last uploaded; `None` for targets and before the first upload.
-    last: Option<blake3::Hash>,
+    last: Option<ContentHash>,
     /// Uploads of its memory so far.
     pub uploads: u64,
     /// Bitmask of mip levels (`mip < 32`) uploaded with non-zero texels (or `u32::MAX` for targets
@@ -848,7 +871,7 @@ pub struct Tracked<B: ResourceBackend> {
     /// rather than left to the scanner (0: cold), and the hash of its samples when it was last
     /// read whole (a probe that reads others reports a write).
     hot_until: u64,
-    probe: Option<blake3::Hash>,
+    probe: Option<ContentHash>,
     /// Whether its last write showed in the sampled probe (a movie's planes, a streamed texture:
     /// written whole): then it is read whole only every `WHOLE_EVERY` probes (backing off across
     /// consecutive unchanged whole checks), and probes skipped since. Set at each upload
@@ -1026,8 +1049,8 @@ fn probe_hash(
     whole: bool,
     known_partial: bool,
     scratch: &mut Vec<u8>,
-) -> blake3::Hash {
-    let mut hasher = blake3::Hasher::new();
+) -> ContentHash {
+    let mut hasher = crate::content_hash::Hasher::new();
     probe_read(memory, at, size, layout, whole, known_partial, scratch, |b| {
         hasher.update(b);
     });
@@ -1396,7 +1419,7 @@ impl<B: PresentBackend> Title<B> {
         let _ = read_into(Some(&pools), info.memory as usize, &mut tiled, t.partial);
         // The title wrote the memory since the host texture was filled from it: its bytes stay,
         // and the next submission uploads them.
-        if t.last != Some(blake3::hash(&tiled)) {
+        if t.last != Some(ContentHash::of(&tiled)) {
             return;
         }
         if let Err(error) = download(&self.host.backend, &t.texture, info, &mut tiled) {
@@ -1405,7 +1428,7 @@ impl<B: PresentBackend> Title<B> {
             }
             return;
         }
-        let hash = blake3::hash(&tiled);
+        let hash = ContentHash::of(&tiled);
         if t.last == Some(hash) {
             return;
         }
@@ -1599,6 +1622,13 @@ impl<B: PresentBackend> Title<B> {
     #[cfg(all(test, target_os = "macos"))]
     pub(super) fn set_release_streamed(&mut self, on: bool) {
         self.release_streamed = on;
+    }
+
+    /// Caps the bytes of decoded copies whose pages may be out at once (tests: the default is no
+    /// cap there, [`Title::release_limit`]).
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn set_release_limit(&mut self, bytes: u64) {
+        self.release_limit = bytes;
     }
 
     /// Makes `key` look unused since `at` (tests: the release threshold is wall time).
@@ -2592,6 +2622,7 @@ impl<B: PresentBackend> Title<B> {
         budget: Option<std::time::Duration>,
         scan_budget: u64,
     ) -> Vec<Job> {
+        let _timed = super::locktime::time(super::locktime::Part::Jobs);
         self.sync_serial = self.sync_serial.wrapping_add(1);
         // A host writer may have opened a released copy's pages since the last sync (DirectStorage
         // staging, a file read, XG tiling): those bytes are new, so the copy goes before the
@@ -2761,6 +2792,7 @@ impl<B: PresentBackend> Title<B> {
                 partial: t.partial,
                 skip: t.dropped,
                 write_serial: t.write_serial,
+                host_mips: t.info.host_desc_with(t.dropped).map_or(1, |d| d.mips),
             })
         };
         let out: Vec<Job> = keys.into_iter().filter_map(job).collect();
@@ -2963,7 +2995,10 @@ impl<B: PresentBackend> Title<B> {
         });
         // Outside the loop above (it borrows the textures): a streamed copy's console bytes go back
         // to the OS now that the decoded copy holds them.
-        if self.release_streamed {
+        // Not while the copies are over their budget: the budget puts those pages back to give the
+        // copy up, so the release would be wasted work on exactly the copies it takes.
+        let over_budget = self.budget.limit > 0 && self.budget.live > self.budget.limit;
+        if self.release_streamed && !over_budget {
             for key in streamed {
                 self.release_pages(key);
             }
@@ -2988,7 +3023,7 @@ pub(super) struct Job {
     dimension: Dimension,
     layout: Layout,
     /// The hash of what the host texture holds: memory that still hashes to it is not detiled.
-    last: Option<blake3::Hash>,
+    last: Option<ContentHash>,
     uploaded_mips: u32,
     /// Whether an earlier whole read met an unmapped or protected range.
     partial: bool,
@@ -2996,6 +3031,9 @@ pub(super) struct Job {
     skip: usize,
     /// [`write_serial`] when its memory was last read whole ([`Tracked::write_serial`]).
     write_serial: u64,
+    /// Mip levels the host texture holds (`layout.mips.len()` less `skip`): a cached level must
+    /// be below it, or the upload would name a level the texture has not got.
+    host_mips: usize,
 }
 
 /// What a [`Job`]'s memory held when [`prepare`] read it.
@@ -3003,9 +3041,9 @@ struct Ready {
     key: usize,
     serial: u64,
     bytes: usize,
-    hash: blake3::Hash,
+    hash: ContentHash,
     /// What a sampled probe of that memory hashes to ([`probe_hash`]).
-    probe: blake3::Hash,
+    probe: ContentHash,
     /// Some of it could not be read (and counts as zeros).
     unreadable: bool,
     /// All zeros.
@@ -3073,7 +3111,7 @@ impl Job {
         let tiled = &mut tiled[..self.size];
         let unreadable = read_into(Some(&self.pools), self.memory, tiled, self.partial);
         let read = started.elapsed();
-        let hash = blake3::hash(tiled);
+        let hash = ContentHash::of(tiled);
         let hashed = started.elapsed();
         let changed = self.last != Some(hash);
         let addressable = self.layout.addressable();
@@ -3091,6 +3129,7 @@ impl Job {
                 &hash,
                 self.uploaded_mips,
                 self.skip,
+                self.host_mips,
             ) {
                 // The same bytes in the same layout were detiled before (an earlier run, or this
                 // texture streamed in again): no read of them was needed beyond the hash.
@@ -3099,7 +3138,7 @@ impl Job {
             } else {
                 let made = detile_changed(&self.layout, self.dimension, self.format, tiled, self.uploaded_mips, self.skip);
                 if made.2.is_ok() {
-                    crate::texture_cache::store(&self.layout, self.dimension, self.format, &hash, &made.0);
+                    crate::texture_cache::store(&self.layout, self.dimension, self.format, &hash, self.skip, &made.0);
                 }
                 made
             }
@@ -3481,6 +3520,21 @@ pub fn release_streamed_on() -> bool {
     *ON.get_or_init(|| !std::env::var("VICTORY_TEXTURE_RELEASE_STREAMED").is_ok_and(|v| v == "0"))
 }
 
+/// Most bytes of decoded copies whose title pages may be out at once:
+/// `VICTORY_TEXTURE_RELEASE_MB`, else 3 GiB (the fault path's page set holds 4 GiB of pages, and a
+/// page made `PROT_NONE` but not in the set would fault into the loader's handler instead of ours).
+pub fn release_limit_on() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_RELEASE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&mb| mb > 0)
+            .unwrap_or(3 * 1024)
+            << 20
+    })
+}
+
 /// The process's resident bytes and `phys_footprint`, as the memory line samples them (0 off
 /// macOS): `VICTORY_TRACE_RELEASE_RSS` logs both across a release batch.
 fn resident_and_footprint() -> (u64, u64) {
@@ -3725,6 +3779,11 @@ impl<B: PresentBackend> Title<B> {
             return false;
         }
         let info = t.info.clone();
+        // Not past the page set's worth: a page protected but not registered would fault into the
+        // loader's handler instead of ours.
+        if self.released_bytes().saturating_add(info.size as u64) > self.release_limit {
+            return false;
+        }
         // Only the title's own mapping is released and protected. Its range must start on a page
         // and cover whole ones, so no neighbour allocation (a fence value, a smaller texture)
         // shares a page with it. The pool's alias of the same bytes is left writable: it may be
@@ -3788,7 +3847,7 @@ impl<B: PresentBackend> Title<B> {
         }
         // SAFETY: `resolve` gave `size` mapped, writable bytes of the pool; the buffer is kept.
         unsafe { std::ptr::copy_nonoverlapping(tiled.as_ptr(), at.cast_mut(), tiled.len()) };
-        let hash = blake3::hash(&tiled);
+        let hash = ContentHash::of(&tiled);
         if let Some(t) = self.textures.get_mut(&key) {
             t.last = Some(hash);
             // The title read or wrote those pages: they are its own now, and are not given back
@@ -4004,6 +4063,18 @@ pub enum Decoded {
 /// must stay) and those that only a heap entry a shader indexes shows (possible reads, not names:
 /// the budget may give them up).
 static HEAP_ONLY: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// Whether a submission's [`Title::keep_named`] works out the [`HEAP_ONLY`] figures: when the
+/// budget's trace logs at it (`trace_due`), or at every submission with
+/// `VICTORY_HEAP_ONLY_EVERY_SUBMISSION=1` (what it did before, kept to compare runs).
+pub(super) fn heap_only_figures_due(trace_due: bool, every_submission: bool) -> bool {
+    trace_due || every_submission
+}
+
+/// `VICTORY_HEAP_ONLY_EVERY_SUBMISSION=1`: [`HEAP_ONLY`] at every submission, as before.
+fn heap_only_every_submission() -> bool {
+    env_set!("VICTORY_HEAP_ONLY_EVERY_SUBMISSION")
+}
+
 /// For the trace: copies given up though a heap entry still showed them (a possible read, not a
 /// name: the budget prefers the memory), and their bytes.
 static SHOWN_TRACE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -4241,6 +4312,7 @@ impl<B: PresentBackend> Title<B> {
         if !self.names_wanted() {
             return HashSet::new();
         }
+        let _timed = super::locktime::time(super::locktime::Part::Names);
         // shortcut: a record changed after this read (before held work is encoded) still gets the
         // cleared entry and `take_wanted`; reading again at encoding needs the title's state there.
         let held: Vec<Rc<NativeList<B>>> = self.held.segments().cloned().collect();
@@ -4255,24 +4327,31 @@ impl<B: PresentBackend> Title<B> {
         // clear its entries, which a shader that indexes one of them samples as transparent black,
         // and a record a table names later makes it again as for any given-up copy.
         let named = self.host.resources_named(all.iter().copied());
-        // For the trace: what only a heap a shader indexes shows, which the budget may take.
-        let shown = self.host.shown_by_indexed_heaps(all.iter().copied());
-        let only_heap = shown.iter().filter(|k| !named.contains(k));
-        let bytes: u64 = only_heap
-            .clone()
-            .filter_map(|k| self.textures.get(&self.owner_of(*k)))
-            .map(|t| t.info.size as u64)
-            .sum();
-        let count = only_heap.count() as u64;
-        let named_bytes: u64 = named
-            .iter()
-            .filter_map(|k| self.textures.get(&self.owner_of(*k)))
-            .map(|t| t.info.size as u64)
-            .sum();
-        HEAP_ONLY[0].store(bytes, std::sync::atomic::Ordering::Relaxed);
-        HEAP_ONLY[1].store(count, std::sync::atomic::Ordering::Relaxed);
-        HEAP_ONLY[2].store(named_bytes, std::sync::atomic::Ordering::Relaxed);
-        HEAP_ONLY[3].store(named.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        // For the trace: what only a heap a shader indexes shows, which the budget may take. Only
+        // its line prints these, once a second, so they are worked out at the submission it logs
+        // at: at every submission they walked every copy the indexed heaps show (some 10,000 in
+        // a world frame of ~23 submissions) under the host's lock, for figures nothing read.
+        if heap_only_figures_due(self.budget.trace_due(), heap_only_every_submission()) {
+            let _timed = super::locktime::time(super::locktime::Part::HeapShown);
+            self.stats.heap_only_figures += 1;
+            let shown = self.host.shown_by_indexed_heaps(all.iter().copied());
+            let only_heap = shown.iter().filter(|k| !named.contains(k));
+            let bytes: u64 = only_heap
+                .clone()
+                .filter_map(|k| self.textures.get(&self.owner_of(*k)))
+                .map(|t| t.info.size as u64)
+                .sum();
+            let count = only_heap.count() as u64;
+            let named_bytes: u64 = named
+                .iter()
+                .filter_map(|k| self.textures.get(&self.owner_of(*k)))
+                .map(|t| t.info.size as u64)
+                .sum();
+            HEAP_ONLY[0].store(bytes, std::sync::atomic::Ordering::Relaxed);
+            HEAP_ONLY[1].store(count, std::sync::atomic::Ordering::Relaxed);
+            HEAP_ONLY[2].store(named_bytes, std::sync::atomic::Ordering::Relaxed);
+            HEAP_ONLY[3].store(named.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         // The submission about to be encoded is the next GPU epoch: a copy it names stays until
         // the work queued so far has finished, which is when the GPU has read the entries this
         // submission and the ones before it could name.
@@ -4343,6 +4422,7 @@ impl<B: PresentBackend> Title<B> {
         if !check && !trace && !idle_due {
             return;
         }
+        let _timed = super::locktime::time(super::locktime::Part::Budget);
         // Copied from a heap entry is only safe once the work that could have read it has finished.
         self.retire_gpu_epochs();
         if check {
@@ -4728,7 +4808,7 @@ mod tests {
         watch_in(watched, |w| std::mem::take(&mut w.dirty))
     }
 
-    fn seen(watched: &Watched) -> HashMap<usize, blake3::Hash> {
+    fn seen(watched: &Watched) -> HashMap<usize, ContentHash> {
         watch_in(watched, |w| w.seen.clone())
     }
 
@@ -4743,7 +4823,7 @@ mod tests {
 
         watch_in(&w, |w| w.entries.remove(&1));
         assert!(dirty_this_round(&w).is_empty());
-        assert_eq!(seen(&w), HashMap::from([(2, blake3::hash(&bytes))]));
+        assert_eq!(seen(&w), HashMap::from([(2, ContentHash::of(&bytes))]));
 
         watch_in(&w, |w| w.entries.insert(1, entry));
         assert_eq!(dirty_this_round(&w), [1].into());
@@ -4754,11 +4834,11 @@ mod tests {
         let mut bytes = [3u8];
         let w = watched([(1, (bytes.as_ptr() as usize, bytes.len(), true, 0))]);
         assert!(dirty_this_round(&w).is_empty());
-        assert_eq!(seen(&w)[&1], blake3::hash(&bytes));
+        assert_eq!(seen(&w)[&1], ContentHash::of(&bytes));
 
         bytes[0] = 4;
         assert_eq!(dirty_this_round(&w), [1].into());
-        assert_eq!(seen(&w)[&1], blake3::hash(&bytes));
+        assert_eq!(seen(&w)[&1], ContentHash::of(&bytes));
     }
 
     /// What a submission read whole is what the scanner compares with: it reports the write after
@@ -4770,7 +4850,7 @@ mod tests {
         assert_eq!(dirty_this_round(&w), [1].into());
         bytes[0] = 4;
         // A submission read it meanwhile (`sync_apply`).
-        watch_in(&w, |w| w.seen.insert(1, blake3::hash(&bytes)));
+        watch_in(&w, |w| w.seen.insert(1, ContentHash::of(&bytes)));
         assert!(dirty_this_round(&w).is_empty());
         bytes[0] = 5;
         assert_eq!(dirty_this_round(&w), [1].into());
@@ -4786,7 +4866,7 @@ mod tests {
         let (old, new) = (entry(0), entry(1));
         let w = watched([(1, old)]);
         assert!(dirty_this_round(&w).is_empty());
-        assert_eq!(seen(&w)[&1], blake3::hash(&bytes));
+        assert_eq!(seen(&w)[&1], ContentHash::of(&bytes));
 
         // Released and made again between two rounds, its memory holding something else by then.
         watch_in(&w, |w| {
@@ -4795,7 +4875,7 @@ mod tests {
         });
         bytes[0] = 6;
         assert!(dirty_this_round(&w).is_empty(), "the new texture's first sight is not a change");
-        assert_eq!(seen(&w)[&1], blake3::hash(&bytes));
+        assert_eq!(seen(&w)[&1], ContentHash::of(&bytes));
         bytes[0] = 7;
         assert_eq!(dirty_this_round(&w), [1].into(), "a write into it after that is");
     }
@@ -4962,7 +5042,7 @@ mod tests {
         let mut scratch = vec![0xff; expected.len()];
         assert_eq!(
             probe_hash(None, start as usize, expected.len(), None, true, false, &mut scratch),
-            blake3::hash(&expected)
+            ContentHash::of(&expected)
         );
     }
 
@@ -5231,7 +5311,7 @@ mod tests {
             restreamed: false,
             last_used_at: std::time::Instant::now(),
             serial: 1,
-            last: Some(blake3::hash(&mem)),
+            last: Some(ContentHash::of(&mem)),
             uploads: 2,
             uploaded_mips: u32::MAX,
             hot_until,

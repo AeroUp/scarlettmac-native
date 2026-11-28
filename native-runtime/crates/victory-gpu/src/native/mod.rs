@@ -38,6 +38,7 @@ pub mod descriptors;
 pub mod freed;
 #[cfg(target_os = "macos")]
 pub(crate) mod geometry_trace;
+pub mod pipelines;
 pub(crate) mod glue;
 #[cfg(target_os = "macos")]
 pub(crate) mod gpu_vertex_trace;
@@ -46,6 +47,8 @@ pub(crate) mod gpu_vertex_trace;
 pub(crate) mod hosttime;
 pub mod host;
 pub mod list;
+/// `VICTORY_TRACE_LOCK`: what the host's lock is held for, by call site and by part.
+pub(crate) mod locktime;
 pub mod memory;
 #[cfg(target_os = "macos")]
 pub(crate) mod rt;

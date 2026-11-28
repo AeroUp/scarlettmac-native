@@ -106,6 +106,7 @@ fn lower(stage: HwStage, before: &[u32], image: [u32; 2]) -> Result<Lowered, Sha
             StageIo::Cs(ComputeIo {
                 rsrc2: 7 << 1,
                 threads: [32, 1, 1],
+                float_mode: None,
             })
         },
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),

@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use victory_gpu::native::shaders;
 
-pub fn native(jobs: Option<usize>) -> anyhow::Result<()> {
+pub fn native(jobs: Option<usize>, pipelines: bool) -> anyhow::Result<()> {
     let dir = victory_core::Config::load()?.cache_subdir("native-shaders")?;
     let Some(cache) = victory_gpu::shader_cache::use_native_cache(dir.clone()) else {
         anyhow::bail!("no native shader cache in {}", dir.display());
@@ -47,6 +47,39 @@ pub fn native(jobs: Option<usize>) -> anyhow::Result<()> {
     reasons.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
     for (reason, n) in &reasons {
         println!("  {n:>7}  {reason}");
+    }
+    if pipelines {
+        warm_pipelines(&dir)?;
+    }
+    Ok(())
+}
+
+/// `--pipelines`: compiles the compute pipelines earlier runs made into Metal's pipeline archive,
+/// before a run, where a compile takes 20 to 52 s and a pipeline can stay put off for a whole run.
+/// The archive's key is the pipeline's content and its file is per GPU, beside the per-build
+/// translation folders, so an unchanged pipeline is a hit on the next run.
+fn warm_pipelines(dir: &std::path::Path) -> anyhow::Result<()> {
+    let Some(file) = victory_gpu::native::pipelines::record_file() else {
+        anyhow::bail!("no pipeline record: is the shader cache on?");
+    };
+    let hashes = victory_gpu::native::pipelines::records(&file);
+    anyhow::ensure!(
+        !hashes.is_empty(),
+        "no pipelines recorded in {} yet: run the title once",
+        file.display()
+    );
+    let containers = dir.join("containers");
+    let started = Instant::now();
+    let (made, lost, reasons) =
+        victory_gpu::native::pipelines::warm_compute_pipelines(&containers, hashes.clone())
+            .map_err(anyhow::Error::msg)?;
+    println!(
+        "pipelines    {} in {:.1} s: {made} compiled, {lost} not",
+        hashes.len(),
+        started.elapsed().as_secs_f64()
+    );
+    for r in reasons.iter().take(16) {
+        println!("  {r}");
     }
     Ok(())
 }

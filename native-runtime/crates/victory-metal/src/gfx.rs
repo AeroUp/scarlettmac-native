@@ -112,6 +112,10 @@ fn frame_commit(tracing: bool, encode_start: &std::time::Instant, label: &str) -
 }
 
 pub struct Heap {
+    /// The bytes this heap's buffer takes of `metal_mb` (not what its entries name: those are
+    /// allocations of their own, counted where they were made).
+    #[allow(dead_code)] // held for its Drop: it counts the bytes while the heap lives.
+    counted: crate::alloc::Counted,
     buf: Retained<ProtocolObject<dyn MTLBuffer>>,
     kind: HeapKind,
     count: usize,
@@ -155,6 +159,10 @@ pub struct Texture {
     tex: Retained<ProtocolObject<dyn MTLTexture>>,
     /// What the pixels are as Metal reads them: sizes the CPU transfers' bounds check.
     format: Format,
+    /// The bytes this texture takes of `metal_mb`, taken back when the last reference goes. A view
+    /// counts nothing: the allocation it views is counted once, by whoever made it.
+    #[allow(dead_code)] // held for its Drop: it counts the bytes while the resource lives.
+    counted: crate::alloc::Counted,
 }
 
 /// What a CPU transfer of a `w` x `h` x `d` mip needs of `format`: `(row bytes, total bytes)`, or the
@@ -1031,6 +1039,10 @@ impl ResourceBackend for Metal {
             None
         };
         Ok(Heap {
+            counted: crate::alloc::Counted::new(
+                crate::alloc::Kind::Heap,
+                MTLResource::allocatedSize(&*buf) as usize,
+            ),
             buf,
             kind,
             count,
@@ -1241,7 +1253,15 @@ impl ResourceBackend for Metal {
             .dev
             .newTextureWithDescriptor(&td)
             .ok_or("newTextureWithDescriptor failed")?;
-        Ok(Texture { tex, format: d.format })
+        let counted = crate::alloc::Counted::new(
+            crate::alloc::Kind::Texture,
+            MTLResource::allocatedSize(&*tex) as usize,
+        );
+        Ok(Texture {
+            tex,
+            format: d.format,
+            counted,
+        })
     }
 
     fn create_texture_view(&self, t: &Texture, v: &ViewDesc) -> Result<Texture, String> {
@@ -1286,7 +1306,11 @@ impl ResourceBackend for Metal {
                 .newTextureViewWithPixelFormat_textureType_levels_slices(format, ty, levels, layers)
         }
         .ok_or("newTextureView refused (format not view-compatible)")?;
-        Ok(Texture { tex, format: title_format })
+        Ok(Texture {
+            tex,
+            format: title_format,
+            counted: crate::alloc::Counted::none(),
+        })
     }
 
     fn create_texture_over_memory(
@@ -1321,7 +1345,11 @@ impl ResourceBackend for Metal {
             .buf
             .newTextureWithDescriptor_offset_bytesPerRow(&td, offset, row_pitch)
             .ok_or("buffer-backed texture refused (offset, pitch or format)")?;
-        Ok(Texture { tex, format: d.format })
+        Ok(Texture {
+            tex,
+            format: d.format,
+            counted: crate::alloc::Counted::none(),
+        })
     }
 
     fn linear_alignment(&self, f: Format) -> usize {
@@ -1338,6 +1366,16 @@ impl ResourceBackend for Metal {
         row_pitch: usize,
         slice_pitch: usize,
     ) {
+        // A level past the texture's own is not an upload at all: Metal asserts
+        // ("mipmapLevel < getBaseNumMipmapLevels()") and the region below would be derived from a
+        // shift into nothing. Refused here so no caller can reach that assertion.
+        if mip >= t.tex.mipmapLevelCount() {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(mip, levels = t.tex.mipmapLevelCount(), "upload_texture: a mip level past the texture's")
+            });
+            return;
+        }
         let (w, h, d) = (
             (t.tex.width() >> mip).max(1),
             (t.tex.height() >> mip).max(1),
@@ -1373,6 +1411,9 @@ impl ResourceBackend for Metal {
         row_pitch: usize,
         slice_pitch: usize,
     ) {
+        if mip >= t.tex.mipmapLevelCount() {
+            return;
+        }
         let (w, h, d) = (
             (t.tex.width() >> mip).max(1),
             (t.tex.height() >> mip).max(1),
@@ -2228,6 +2269,18 @@ static ENDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0
 /// [`ENDED`]: how many submissions the GPU ended before they finished, over this process's life.
 pub fn ended_submissions() -> u64 {
     ENDED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Command buffers given a serial so far: a watermark for [`landed_before`]. Taken while no
+/// submission is being encoded, every command buffer committed before it is below it.
+pub fn committed_serial() -> u64 {
+    SERIAL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether Metal has reported on every committed command buffer below serial `watermark`
+/// ([`committed_serial`]): what they wrote is in memory.
+pub fn landed_before(watermark: u64) -> bool {
+    flights().iter().all(|f| f.serial >= watermark)
 }
 
 fn flights() -> std::sync::MutexGuard<'static, std::collections::VecDeque<Flight>> {
@@ -3441,8 +3494,16 @@ impl Metal {
             td.setWidth(max_width);
             td.setHeight(max_height);
         }
+        let tex = self
+            .dev
+            .newTextureWithDescriptor(&td)
+            .ok_or("no rectangular clear texture")?;
         let scratch = Texture {
-            tex: self.dev.newTextureWithDescriptor(&td).ok_or("no rectangular clear texture")?,
+            counted: crate::alloc::Counted::new(
+                crate::alloc::Kind::Texture,
+                MTLResource::allocatedSize(&*tex) as usize,
+            ),
+            tex,
             format: target.format,
         };
         self.encode_render(
@@ -5307,5 +5368,202 @@ mod gate_tests {
         assert_eq!(out[2], 9, "the first index is not a count");
         let out = gate(&m, 2, 3, [4, 1, 1, 0, 0], true, 1, 1);
         assert_eq!(&out[..3], &[0, 0, 0], "record 1 is not below a count of 1");
+    }
+}
+
+#[cfg(test)]
+mod float_rule_tests {
+    use super::*;
+    use objc2_foundation::NSString;
+
+    /// The console's float mode is RDNA2's: IEEE off, DX10 clamp on. The
+    /// translation leans on the host for two of its rules that the console
+    /// shaders use to keep a NaN out of a light sum (the empty geometric
+    /// records carry a quiet-NaN sentinel): the clamp bit, which is DX10's
+    /// saturate (a NaN becomes +0), and min/max, which keep the non-NaN
+    /// operand. Apple's Metal happens to give the same answers, measured
+    /// here on an M3 Pro; a driver that gave a NaN through `saturate` or
+    /// `max` would turn the title's sentinel into a NaN everywhere, so the
+    /// lowering's reliance on these is pinned.
+    #[test]
+    fn metal_float_rules_match_the_consoles_dx10_clamp() {
+        const SRC: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+kernel void probe(device uint *out [[buffer(0)]]) {
+    float nan = as_type<float>(0x7fc00000u);
+    float inf = as_type<float>(0x7f800000u);
+    float neinf = as_type<float>(0xff800000u);
+    out[0] = as_type<uint>(saturate(nan));
+    out[1] = as_type<uint>(clamp(nan, 0.0f, 1.0f));
+    out[2] = as_type<uint>(fmin(fmax(nan, 0.0f), 1.0f));
+    out[3] = as_type<uint>(max(nan, 0.0f));
+    out[4] = as_type<uint>(fast::max(nan, 0.0f));
+    out[5] = as_type<uint>(precise::max(nan, 0.0f));
+    out[6] = as_type<uint>(fmax(nan, 1.0f));
+    out[7] = as_type<uint>(saturate(inf));
+    out[8] = as_type<uint>(saturate(neinf));
+    out[9] = as_type<uint>(nan * 0.0f);
+}
+"#;
+        let m = Metal::new().expect("Metal device");
+        let lib = m
+            .dev
+            .newLibraryWithSource_options_error(&NSString::from_str(SRC), None)
+            .map_err(|e| e.localizedDescription().to_string())
+            .expect("the probe compiles");
+        let f = lib.newFunctionWithName(&NSString::from_str("probe")).expect("probe");
+        let pso = m.dev.newComputePipelineStateWithFunction_error(&f).expect("the probe pipeline");
+        let out = m
+            .dev
+            .newBufferWithLength_options(40, MTLResourceOptions::StorageModeShared)
+            .unwrap();
+        let q = m.dev.newCommandQueue().unwrap();
+        let cb = q.commandBuffer().unwrap();
+        let e = cb.computeCommandEncoder().unwrap();
+        e.setComputePipelineState(&pso);
+        // SAFETY: the kernel's one buffer argument, one thread.
+        unsafe { e.setBuffer_offset_atIndex(Some(&out), 0, 0) };
+        e.dispatchThreads_threadsPerThreadgroup(
+            MTLSize { width: 1, height: 1, depth: 1 },
+            MTLSize { width: 1, height: 1, depth: 1 },
+        );
+        e.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        let p = out.contents().as_ptr().cast::<u32>();
+        // SAFETY: the GPU wrote the ten outputs the kernel stores.
+        let v: Vec<u32> = (0..10).map(|i| unsafe { *p.add(i) }).collect();
+        let nan = 0x7fc0_0000;
+        let one = 0x3f80_0000;
+        assert_eq!(v[0], 0, "saturate(NaN)");
+        assert_eq!(v[1], 0, "clamp(NaN, 0, 1)");
+        assert_eq!(v[2], 0, "fmin(fmax(NaN, 0), 1)");
+        assert_eq!(v[3], 0, "max(NaN, 0) keeps the other operand");
+        assert_eq!(v[4], 0, "fast::max(NaN, 0)");
+        assert_eq!(v[5], 0, "precise::max(NaN, 0)");
+        assert_eq!(v[6], one, "fmax(NaN, 1) keeps the other operand");
+        assert_eq!(v[7], one, "saturate(+inf)");
+        assert_eq!(v[8], 0, "saturate(-inf)");
+        assert_eq!(v[9], nan, "NaN * 0 stays NaN (the clamp is what clears it)");
+    }
+}
+
+#[cfg(test)]
+mod ray_tracing_tests {
+    use super::*;
+    use objc2_foundation::{NSArray, NSString};
+
+    /// A ray-tracing design on this host needs Metal's acceleration structures and
+    /// intersector to work from Rust: one triangle, one ray, one hit. This is the
+    /// smallest form of the piece a future lowering of the title's own traversal
+    /// onto Metal's intersector would build (see `docs/metal-backend.md`, "Ray
+    /// tracing: findings and plan"): the title's node buffers would take the place
+    /// of the triangle list, and the same call replaces the whole walk.
+    #[test]
+    fn a_one_triangle_acceleration_structure_is_intersected() {
+        const MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+using namespace metal::raytracing;
+kernel void probe(primitive_acceleration_structure scene [[buffer(0)]],
+                  device float *out [[buffer(1)]]) {
+    ray r;
+    r.origin = float3(0.25f, 0.25f, -1.0f);
+    r.direction = float3(0.0f, 0.0f, 1.0f);
+    r.min_distance = 0.0f;
+    r.max_distance = 100.0f;
+    intersector<triangle_data> probe_intersector;
+    auto hit = probe_intersector.intersect(r, scene);
+    bool triangle = hit.type == intersection_type::triangle;
+    out[0] = triangle ? hit.distance : -1.0f;
+    out[1] = triangle ? float(hit.primitive_id) : -1.0f;
+}
+"#;
+        let m = Metal::new().expect("Metal device");
+        if !m.dev.supportsRaytracing() {
+            eprintln!("this device has no Metal ray tracing; skipped");
+            return;
+        }
+        // One triangle in the z = 0 plane, wound clockwise seen from -z.
+        let vertices: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        // SAFETY: the bytes are this test's, copied by Metal before the call returns.
+        let vb = unsafe {
+            m.dev.newBufferWithBytes_length_options(
+                std::ptr::NonNull::new(vertices.as_ptr() as *mut _).unwrap(),
+                std::mem::size_of_val(&vertices),
+                MTLResourceOptions::StorageModeShared,
+            )
+        }
+        .expect("a vertex buffer");
+        let geometry = MTLAccelerationStructureTriangleGeometryDescriptor::new();
+        // SAFETY: the descriptor is ours and the buffer lives to the end of the test.
+        unsafe {
+            geometry.setVertexBuffer(Some(&vb));
+            geometry.setVertexBufferOffset(0);
+            geometry.setVertexStride(12);
+            geometry.setTriangleCount(1);
+        }
+        let descriptor = MTLPrimitiveAccelerationStructureDescriptor::new();
+        let as_geometry: &MTLAccelerationStructureGeometryDescriptor = &geometry;
+        let list = NSArray::from_slice(&[as_geometry]);
+        descriptor.setGeometryDescriptors(Some(&list));
+        let sizes = m.dev.accelerationStructureSizesWithDescriptor(&descriptor);
+        let accel = m
+            .dev
+            .newAccelerationStructureWithSize(sizes.accelerationStructureSize)
+            .expect("an acceleration structure");
+        let scratch = m
+            .dev
+            .newBufferWithLength_options(sizes.buildScratchBufferSize, MTLResourceOptions::StorageModePrivate)
+            .expect("a scratch buffer");
+        let queue = m.dev.newCommandQueue().expect("a queue");
+        let build = queue.commandBuffer().expect("a command buffer");
+        let encoder = build.accelerationStructureCommandEncoder().expect("an encoder");
+        encoder.buildAccelerationStructure_descriptor_scratchBuffer_scratchBufferOffset(
+            &accel,
+            &descriptor,
+            &scratch,
+            0,
+        );
+        encoder.endEncoding();
+        build.commit();
+        build.waitUntilCompleted();
+        assert_ne!(build.status(), MTLCommandBufferStatus::Error, "the build failed");
+
+        let library = m
+            .dev
+            .newLibraryWithSource_options_error(&NSString::from_str(MSL), None)
+            .map_err(|e| e.localizedDescription().to_string())
+            .expect("the intersector kernel compiles");
+        let function = library.newFunctionWithName(&NSString::from_str("probe")).expect("probe");
+        let pipeline = m
+            .dev
+            .newComputePipelineStateWithFunction_error(&function)
+            .expect("the intersector pipeline");
+        let out = m
+            .dev
+            .newBufferWithLength_options(8, MTLResourceOptions::StorageModeShared)
+            .expect("an output buffer");
+        let cb = queue.commandBuffer().expect("a command buffer");
+        let e = cb.computeCommandEncoder().expect("a compute encoder");
+        e.setComputePipelineState(&pipeline);
+        // SAFETY: the kernel's two arguments: the structure at buffer 0 and the output at 1.
+        unsafe {
+            e.setAccelerationStructure_atBufferIndex(Some(accel.as_ref()), 0);
+            e.setBuffer_offset_atIndex(Some(&out), 0, 1);
+        }
+        e.dispatchThreads_threadsPerThreadgroup(
+            MTLSize { width: 1, height: 1, depth: 1 },
+            MTLSize { width: 1, height: 1, depth: 1 },
+        );
+        e.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        let p = out.contents().as_ptr().cast::<f32>();
+        // SAFETY: the kernel wrote its two outputs there.
+        let (distance, primitive) = unsafe { (*p, *p.add(1)) };
+        assert!((distance - 1.0).abs() < 1e-4, "the ray hits the triangle one unit away: {distance}");
+        assert_eq!(primitive, 0.0, "the only triangle's id");
     }
 }

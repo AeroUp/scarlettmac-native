@@ -79,6 +79,8 @@ pub(crate) fn signal_event(event: usize) {
 struct Hold {
     guard: std::sync::MutexGuard<'static, Option<Shared>>,
     since: std::time::Instant,
+    /// Where it was taken (`VICTORY_TRACE_LOCK`).
+    site: super::locktime::Site,
 }
 
 impl std::ops::Deref for Hold {
@@ -96,7 +98,9 @@ impl std::ops::DerefMut for Hold {
 
 impl Drop for Hold {
     fn drop(&mut self) {
-        super::hosttime::lock_held(self.since.elapsed());
+        let held = self.since.elapsed();
+        super::hosttime::lock_held(held);
+        super::locktime::held(self.site, held);
     }
 }
 
@@ -104,7 +108,7 @@ fn lock() -> Hold {
     let started = std::time::Instant::now();
     let guard = TITLE.lock().unwrap_or_else(|e| e.into_inner());
     super::hosttime::lock_waited(started.elapsed());
-    Hold { guard, since: std::time::Instant::now() }
+    Hold { guard, since: std::time::Instant::now(), site: super::locktime::site() }
 }
 
 /// Set once the host is on its way out: it takes no more GPU work, from the title's threads or
@@ -191,6 +195,7 @@ fn start_timer() {
     let _ = std::thread::Builder::new()
         .name("victory native host".into())
         .spawn(|| {
+            let _site = super::locktime::at(super::locktime::Site::Timer);
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(1));
                 let mut guard = lock();
@@ -218,7 +223,10 @@ fn refresh(t: &mut MetalTitle) {
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         if last.is_none_or(|l| l.elapsed().as_secs() >= 5) {
-            let stuck = t.stuck(std::time::Duration::from_secs(2));
+            let stuck = {
+                let _timed = super::locktime::time(super::locktime::Part::Stuck);
+                t.stuck(std::time::Duration::from_secs(2))
+            };
             if !stuck.is_empty() {
                 *last = Some(std::time::Instant::now());
                 tracing::warn!("work held for a wait that does not hold: {stuck:?}");
@@ -259,6 +267,7 @@ pub(crate) fn with_list<R>(
     if this.is_null() {
         return None;
     }
+    let _site = super::locktime::at(super::locktime::Site::Record);
     with_title(|t| {
         let list = crate::list::native(this);
         let mut list = list.lock().unwrap_or_else(|e| e.into_inner());
@@ -303,6 +312,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     // frame's `malloc` time on the render thread, under this lock.
     let mut segments = Vec::new();
     {
+        let _site = super::locktime::at(super::locktime::Site::Take);
         let (taken, took, waited) = timed_body(|t| {
             let mut out = Vec::new();
             for &l in lists.iter().filter(|l| !l.is_null()) {
@@ -318,6 +328,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     }
     let mut jobs = Vec::new();
     if unlocked {
+        let _site = super::locktime::at(super::locktime::Site::Textures);
         // What the frame has left for textures ([`textures::FRAME_TEXTURE_WORK`]): once spent,
         // this submission's textures are left for the next frame rather than holding this one
         // past the title's watchdog.
@@ -358,7 +369,10 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
                 with_title(|t| t.spent_texture_work(read.elapsed()));
                 super::hosttime::enter(super::hosttime::Phase::Apply);
                 let started = std::time::Instant::now();
-                with_title(|t| t.sync_apply(prepared));
+                {
+                    let _site = super::locktime::at(super::locktime::Site::Upload);
+                    with_title(|t| t.sync_apply(prepared));
+                }
                 apply += started.elapsed();
                 apply_wait += super::hosttime::last_wait();
                 with_title(|t| t.spent_texture_work(started.elapsed()));
@@ -371,6 +385,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     }
     super::hosttime::enter(super::hosttime::Phase::Encode);
     let encoding = std::time::Instant::now();
+    let site = super::locktime::at(super::locktime::Site::Encode);
     with_title(|t| {
         // What the GPU drew, cleared or wrote through views is no longer filled from title
         // memory, which the title changes under its render targets (noise uploaded over them).
@@ -394,6 +409,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             victory_platform::watch::watch(&t.host.heap_ranges());
         }
     });
+    drop(site);
     super::hosttime::submitted(super::hosttime::Submit {
         order_wait,
         prepare,
@@ -407,6 +423,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
 }
 
 pub(crate) fn queue_signal(queue: This, fence: This, value: u64) {
+    let _site = super::locktime::at(super::locktime::Site::Queue);
     let initial = crate::fence::initial(fence);
     with_title(|t| {
         let _ = t.ensure_queue(queue as usize);
@@ -415,6 +432,7 @@ pub(crate) fn queue_signal(queue: This, fence: This, value: u64) {
 }
 
 pub(crate) fn queue_wait(queue: This, fence: This, value: u64) {
+    let _site = super::locktime::at(super::locktime::Site::Queue);
     let initial = crate::fence::initial(fence);
     with_title(|t| {
         let _ = t.ensure_queue(queue as usize);
@@ -423,17 +441,20 @@ pub(crate) fn queue_wait(queue: This, fence: This, value: u64) {
 }
 
 pub(crate) fn queue_released(queue: This) {
+    let _site = super::locktime::at(super::locktime::Site::Queue);
     with_title(|t| t.forget_queue(queue as usize));
 }
 
 /// `ID3D12Fence::Signal`.
 pub(crate) fn fence_signal(fence: This, value: u64) {
+    let _site = super::locktime::at(super::locktime::Site::Queue);
     let initial = crate::fence::initial(fence);
     with_title(|t| t.signal_cpu(fence as usize, initial, value));
 }
 
 /// The value fence `fence` has completed, queues pumped first.
 pub(crate) fn fence_poll(fence: This) -> u64 {
+    let _site = super::locktime::at(super::locktime::Site::Queue);
     let initial = crate::fence::initial(fence);
     with_title(|t| {
         t.pump();
@@ -444,12 +465,14 @@ pub(crate) fn fence_poll(fence: This) -> u64 {
 
 /// `GetCompletedValue` of a fence that has no GPU behind it yet: nothing to ask.
 pub(crate) fn fence_released(fence: This) {
+    let _site = super::locktime::at(super::locktime::Site::Queue);
     with_title(|t| t.forget_fence(fence as usize));
 }
 
 /// Blocks until fence `fence` reaches `value` (the title's `SetEventOnCompletion` with no event):
 /// held work keeps moving while it waits. False after `timeout`.
 pub(crate) fn fence_wait(fence: This, value: u64, timeout: std::time::Duration) -> bool {
+    let _site = super::locktime::at(super::locktime::Site::Queue);
     let initial = crate::fence::initial(fence);
     let start = std::time::Instant::now();
     loop {
@@ -1051,11 +1074,19 @@ fn frame_line() {
         tex_read_ms = ms(h.sync_read_us),
         tex_hash_ms = ms(h.sync_hash_us),
         tex_detile_ms = ms(h.sync_detile_us),
+        scan_mb = h.scan_bytes >> 20,
+        scan_read_ms = ms(h.scan_read_us),
+        scan_hash_ms = ms(h.scan_hash_us),
         footprint_mib,
         resident_mib,
         queues = %queues,
         "frame time"
     );
+    // `VICTORY_TRACE_LOCK=1`: `lock_hold_ms` by where the lock was taken and by what ran under it.
+    let lock = super::locktime::take_line();
+    if !lock.is_empty() {
+        tracing::info!("lock time frame={frame} {lock}");
+    }
     if !w.passes.is_empty() {
         tracing::info!(frame, "frame passes by GPU time: {}", victory_metal::frametime::top_passes(&w, 10));
     }
@@ -1082,6 +1113,7 @@ fn frame_line() {
 /// `PresentX` on title queue `queue`: title textures `planes` over the layer, the first under the
 /// others (`Title::present`). The traces name the first.
 pub(crate) fn present(queue: This, planes: &[This]) {
+    let _site = super::locktime::at(super::locktime::Site::Present);
     let Some(&resource) = planes.first() else { return };
     let present_started = std::time::Instant::now();
     if present_every().is_some() {
@@ -1111,7 +1143,10 @@ pub(crate) fn present(queue: This, planes: &[This]) {
     }
     #[cfg(target_os = "macos")]
     if super::gpu_vertex_trace::on() {
-        super::gpu_vertex_trace::present();
+        // Under the title's lock: no submission is being encoded, so every draw submitted so far
+        // is in a command buffer below the watermark.
+        let watermark = with_title(|_| victory_metal::gfx::committed_serial()).unwrap_or(u64::MAX);
+        super::gpu_vertex_trace::present(watermark, victory_metal::gfx::landed_before);
     }
     super::rt::present();
     dump_depth_targets();
@@ -1202,6 +1237,7 @@ pub fn last_frame() -> Option<(usize, usize, Vec<u8>)> {
 /// A buffer resource object `res` of `len` bytes at title address `addr`.
 /// `own`: its memory is the host's (committed, or in a heap), not title memory a pool holds.
 pub(crate) fn buffer_created(res: This, addr: u64, len: u64, own: bool) {
+    let _site = super::locktime::at(super::locktime::Site::Resource);
     with_title(|t| match own {
         true => t.host.register_own_buffer(res as usize, addr, len),
         false => t.host.register_buffer(res as usize, addr, len),
@@ -1212,6 +1248,7 @@ pub(crate) fn buffer_created(res: This, addr: u64, len: u64, own: bool) {
 /// title makes thousands of variants (device slot 0x1b8) a minute and a new one often gets a freed
 /// one's address (which drew text with the old variant's blend state: glyphs as boxes).
 pub(crate) fn pipeline_released(pipeline: This) {
+    let _site = super::locktime::at(super::locktime::Site::Resource);
     let key = pipeline as usize;
     with_title(|t| {
         t.pipelines.retain(|(k, _), _| *k != key);
@@ -1222,6 +1259,7 @@ pub(crate) fn pipeline_released(pipeline: This) {
 }
 
 pub(crate) fn resource_released(res: This) {
+    let _site = super::locktime::at(super::locktime::Site::Resource);
     with_title(|t| {
         t.host.release_resource(res as usize);
         t.texture_released(res as usize);
@@ -1231,6 +1269,7 @@ pub(crate) fn resource_released(res: This) {
 /// A title texture object: its host texture is made, and filled from title memory when work is
 /// next submitted.
 pub(crate) fn texture_created(res: This) {
+    let _site = super::locktime::at(super::locktime::Site::Resource);
     if let Some(info) = crate::resource::texture_info(res) {
         with_title(|t| t.texture_created(res as usize, info));
     }
@@ -1426,6 +1465,7 @@ fn trace_clear_skipped(why: &str) {
 static HEAPS: Mutex<Vec<(u64, u64, bool, usize)>> = Mutex::new(Vec::new());
 
 pub(crate) fn heap_created(start: u64, samplers: bool, count: usize) {
+    let _site = super::locktime::at(super::locktime::Site::Resource);
     let step = if samplers { 16 } else { 32 };
     HEAPS
         .lock()
@@ -1434,6 +1474,7 @@ pub(crate) fn heap_created(start: u64, samplers: bool, count: usize) {
 }
 
 pub(crate) fn heap_released(start: u64) {
+    let _site = super::locktime::at(super::locktime::Site::Resource);
     HEAPS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1475,6 +1516,7 @@ fn heap_of(t: &mut MetalTitle, handle: u64) -> Option<(Rc<super::list::NativeHea
 
 /// The title wrote a view at `handle` (the call `descriptor::mirror` is on Windows).
 pub(crate) fn mirror(handle: u64) {
+    let _site = super::locktime::at(super::locktime::Site::Resource);
     with_title(|t| {
         match crate::descriptor::view(handle) {
             // A texture the title placed in its own memory has no resource object: the host
@@ -1559,11 +1601,86 @@ fn strides_signature(record: &[(u32, u32)], strides: &[u32]) -> u64 {
     h
 }
 
-/// The host pipeline of title pipeline `key` for a draw into `targets` with `strides` bound, made
+/// What a title pipeline is being made for. A draw or mesh dispatch whose pipeline is missing is
+/// skipped (the next frame draws it); a compute dispatch is not: its output (a built buffer, the
+/// GI probes, shadow masks) is often read by work that runs once, so a dropped dispatch leaves it
+/// zero for good, and it waits (bounded) for its translation instead.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PipeKind {
+    Draw,
+    Dispatch,
+}
+
+/// How long compute dispatches may wait in a frame for their pipelines' translations
+/// (`VICTORY_DISPATCH_WAIT_MS`, 5 s): a dispatch whose output later work reads is run once, and the
+/// title's own watchdog ends the process 30 s into a stalled frame. A frame's wait is shared by its
+/// dispatches; past it a dispatch is put off as before.
+fn dispatch_wait_budget() -> std::time::Duration {
+    static BUDGET: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("VICTORY_DISPATCH_WAIT_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map_or(std::time::Duration::from_millis(5_000), std::time::Duration::from_millis)
+    })
+}
+
+/// What this frame has left of its dispatch wait.
+static DISPATCH_BUDGET: std::sync::Mutex<crate::prewarm::FrameBudget> =
+    std::sync::Mutex::new(crate::prewarm::FrameBudget::new());
+
+fn dispatch_wait_left() -> std::time::Duration {
+    DISPATCH_BUDGET
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .left(crate::frame::current(), std::time::Instant::now(), dispatch_wait_budget())
+}
+
+/// Waits (within the frame's dispatch wait) for the translations title pipeline `key` is missing,
+/// and asks the prewarm pool for them first. A `OnceLock` the pool's worker fills, so the wait is
+/// only until the worker gets there; the frame never translates one inline (a translation has taken
+/// 47 to 52 s). Returns whether every stage is translated now.
+fn wait_for_pipeline_stages(key: usize) -> bool {
+    let Some(pending) = crate::pipeline::pending_stages(key as This) else {
+        return false;
+    };
+    if pending.is_empty() {
+        return true;
+    }
+    for s in &pending {
+        crate::pipeline::prewarm_next(s);
+    }
+    wait_within_frame(|| pending.iter().all(|s| s.native_ready()))
+}
+
+/// Polls `ready` for what the frame's dispatch wait has left (2 ms steps, not a spin): the
+/// translations are made on the prewarm pool's workers, and this thread never translates one
+/// inline (a translation has taken 47 to 52 s, past the title's 30 s watchdog).
+fn wait_within_frame(mut ready: impl FnMut() -> bool) -> bool {
+    let frame = crate::frame::current();
+    let mut left = dispatch_wait_left();
+    let step = std::time::Duration::from_millis(2);
+    while !ready() {
+        if left < step || stopped() || crate::frame::current() != frame {
+            return false;
+        }
+        std::thread::sleep(step);
+        left = left.saturating_sub(step);
+    }
+    true
+}
+
+/// The host pipeline of title pipeline `key` for `kind` into `targets` with `strides` bound, made
 /// at first use. A console pipeline's state names no target formats, so it is made again for each
 /// set of targets; and a described pipeline's vertex descriptor names the strides its streams
 /// step by, so it is made again for each set of strides the draw bound. Both are part of the key.
-fn pipe(t: &mut MetalTitle, key: usize, targets: &TargetFormats, strides: &[u32]) -> Pipe<Metal> {
+fn pipe(
+    t: &mut MetalTitle,
+    key: usize,
+    targets: &TargetFormats,
+    strides: &[u32],
+    kind: PipeKind,
+) -> Pipe<Metal> {
     let geometry = stream_signature(t, key, strides);
     if let Some(p) = t.pipelines.get(&(key, geometry)) {
         return p.clone();
@@ -1571,6 +1688,12 @@ fn pipe(t: &mut MetalTitle, key: usize, targets: &TargetFormats, strides: &[u32]
     let console_key = (key, targets.clone(), geometry);
     if let Some(p) = t.console_pipes.get(&console_key) {
         return p.clone();
+    }
+    // A compute dispatch whose output later work reads waits for its translations (bounded): a
+    // dropped one is never re-run, so the buffer it builds, the probes or the masks stay zero. A
+    // draw or mesh dispatch is skipped instead: the next frame draws it.
+    if kind == PipeKind::Dispatch {
+        wait_for_pipeline_stages(key);
     }
     // A cold first world frame binds ~1,300 pipelines; translating them all here holds the frame
     // past the title's watchdog. Once the frame has spent its budget, a pipeline whose shaders are
@@ -1599,7 +1722,14 @@ fn pipe(t: &mut MetalTitle, key: usize, targets: &TargetFormats, strides: &[u32]
     }
     // A pipeline Metal is still compiling when the budget ends is put off the same way.
     super::hosttime::enter(super::hosttime::Phase::Pipeline);
-    t.compile_wait = compile_wait(t);
+    // A dispatch also waits for the Metal compile of its pipeline (within the same frame budget):
+    // put off is never re-run, and a compile the pipeline archive does not hold takes longer than
+    // the frame's 20 ms window. A draw keeps the short window (`compile_wait`).
+    t.compile_wait = if kind == PipeKind::Dispatch {
+        compile_wait(t).max(dispatch_wait_left())
+    } else {
+        compile_wait(t)
+    };
     let put_off = t.shaders.put_off;
     let (made, console) = make_pipe(t, key, targets, strides);
     super::hosttime::leave();
@@ -1623,6 +1753,14 @@ fn frame_left() -> std::time::Duration {
 #[cfg(test)]
 pub(crate) fn frame_left_now() -> std::time::Duration {
     frame_left()
+}
+
+/// Starts the frame's budgets over, for a test that must not depend on which test ran before it:
+/// the pipeline budget (a compile crash spends it) and the dispatch wait.
+#[cfg(test)]
+pub(crate) fn forget_frame_state() {
+    *BUDGET.lock().unwrap_or_else(|e| e.into_inner()) = crate::prewarm::FrameBudget::new();
+    *DISPATCH_BUDGET.lock().unwrap_or_else(|e| e.into_inner()) = crate::prewarm::FrameBudget::new();
 }
 
 /// Spends what the current frame has left of its budget for new pipelines: from here on [`pipe`]
@@ -2188,11 +2326,12 @@ pub(crate) fn log_draw_counts(frame: u64) {
     let (mesh, mesh_indirect, _, copies, _) = crate::list::dropped_kinds();
     let copies_recorded = COPIES[0].load(Ordering::Relaxed);
     let indirect = crate::list::indirect_dropped();
-    let (r, heap_cleared, [dropped_unset_root, dropped_unmapped, dropped_failed, typed_views, resource_heaps], metal_mb) = with_title(|t| {
+    let (r, heap_cleared, [dropped_unset_root, dropped_unmapped, dropped_failed, typed_views, resource_heaps], metal_bytes) = with_title(|t| {
         let h = &t.host;
-        (h.backend.residency_counts(), h.cleared(), [h.unset_roots(), h.unmapped(), h.failed(), h.typed_views(), h.resource_heaps() as u64], victory_backend::backend::ComputeBackend::allocated_bytes(&h.backend) >> 20)
+        (h.backend.residency_counts(), h.cleared(), [h.unset_roots(), h.unmapped(), h.failed(), h.typed_views(), h.resource_heaps() as u64], victory_backend::backend::ComputeBackend::allocated_bytes(&h.backend))
     })
     .unwrap_or_default();
+    let metal_mb = metal_bytes >> 20;
     // Where the memory is when command buffers stall (#79): Metal's own count and the process footprint.
     #[cfg(target_os = "macos")]
     let footprint_mb = victory_platform::mem::footprint() >> 20;
@@ -2202,6 +2341,29 @@ pub(crate) fn log_draw_counts(frame: u64) {
     let no_pipeline_draws = DROPPED_DRAWS.load(Ordering::Relaxed);
     let no_pipeline_dispatches = DROPPED_DISPATCHES.load(Ordering::Relaxed);
     tracing::info!(frame, recorded, encoded, no_pipeline, no_pipeline_draws, no_pipeline_dispatches, no_texture, mesh, mesh_indirect, indirect, texture_copies = copies, copies_recorded, use_resource = r.use_resource, heap_resources = r.heap_resources, heap_entries = r.heap_entries, heap_allocations = r.heap_allocations, heap_set_mb = r.heap_set_bytes >> 20, metal_mb, footprint_mb, heap_cleared, dropped_unset_root, dropped_unmapped, dropped_failed, typed_views, resource_heaps, "native draws so far");
+    // What `metal_mb` is made of, by kind: the line above says how much the device holds, this says
+    // what holds it, so a run that fills the Mac can name the kind to cut. `other_mb` is what the
+    // counters do not account for (pipeline states, libraries, command buffers, Metal's own).
+    // The counters are Metal's (victory-metal is the macOS backend): nothing to say elsewhere.
+    #[cfg(target_os = "macos")]
+    {
+        let a = victory_metal::alloc::counts();
+        tracing::info!(
+            frame,
+            texture_mb = a.texture_bytes >> 20,
+            texture_allocations = a.texture_allocations,
+            texture_bytes = a.texture_bytes,
+            pool_mb = a.pool_bytes >> 20,
+            pool_allocations = a.pool_allocations,
+            pool_bytes = a.pool_bytes,
+            buffer_mb = a.buffer_bytes >> 20,
+            buffer_allocations = a.buffer_allocations,
+            buffer_bytes = a.buffer_bytes,
+            heap_mb = a.heap_bytes >> 20,
+            other_mb = metal_bytes.saturating_sub(a.bytes()) >> 20,
+            "native memory by kind (texture: host copies of title textures; pool: the title's own pages, wrapped by address; buffer: host upload and staging; heap: descriptor heaps' buffers; other: pipelines, libraries, command buffers)"
+        );
+    }
     if let Some(n) = super::host::heap_set_trace()
         && let Some([all, idle, never]) = with_title(|t| t.host.heap_set_report(n)).flatten()
     {
@@ -2274,8 +2436,13 @@ fn thread_pipe(t: &mut MetalTitle, key: usize) -> Pipe<Metal> {
         && s.pool_has_it()
         && !s.threads_ready()
     {
-        put_off(format!("{} threads", s.hash), move || drop(s.native_threads_shader()));
-        return Pipe::Refused;
+        // A dispatch of thread counts is a dispatch too: ask for the form and wait for it within
+        // the frame's dispatch wait, rather than dropping work that may be run once.
+        let asked = s.clone();
+        put_off(format!("{} threads", s.hash), move || drop(asked.native_threads_shader()));
+        if !wait_within_frame(|| s.threads_ready()) {
+            return Pipe::Refused;
+        }
     }
     let (hash, shader) = crate::pipeline::native_threads(key as This);
     let name = format!("compute {hash} by thread counts");
@@ -2356,10 +2523,21 @@ fn make_host_pipe(
     }
     let find = |stage: &str| hosts.iter().find(|h| h.0 == stage).map(|h| &*h.1);
     match graphics {
-        None => match find("compute") {
-            Some(cs) => t.compute_pipe(cs, &name),
-            None => Pipe::Refused,
-        },
+        None => {
+            let made = match find("compute") {
+                Some(cs) => t.compute_pipe(cs, &name),
+                None => Pipe::Refused,
+            };
+            // A compute pipeline the run made is one the warm step compiles ahead of the next run
+            // (`victory translate --cache --pipelines`): its stage's container is enough to make
+            // the same pipeline, and its compile is the 20-52 s one a run cannot afford.
+            if matches!(made, Pipe::Compute(_))
+                && let Some((_, stage)) = stages.iter().find(|(stage, _)| *stage == "compute")
+            {
+                super::pipelines::record_compute(&stage.hash);
+            }
+            made
+        }
         Some(g) if g.is_guessed() => match hosts.iter().find(|h| h.0 == "vertex") {
             Some((_, vs)) => Pipe::Guess(Rc::new(Guessed {
                 vs_source: stages.iter().find(|s| s.0 == "vertex").expect("a vertex stage").1.clone(),
@@ -2404,6 +2582,9 @@ pub(crate) fn install_test_render_pipeline(
 ) {
     with_title(|t| {
         t.pipelines.insert((key, 0), Pipe::Render(pso, None));
+        // No stage-in streams (stream signature 0, the key above): `key` is no pipeline object
+        // for `stream_signature` to read its input layout from.
+        t.pipeline_streams.insert(key, Vec::new());
     });
 }
 
@@ -2413,7 +2594,7 @@ pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
             builder_dropped(t, l, &format!("[{x}, {y}, {z}]"), &why);
             return;
         }
-        match pipe(t, l.pipeline, &TargetFormats::default(), &[]) {
+        match pipe(t, l.pipeline, &TargetFormats::default(), &[], PipeKind::Dispatch) {
             Pipe::Compute(pso) => {
                 watch_dispatch(t, l);
                 trace_record_dispatch(t, l, "ran");
@@ -2498,7 +2679,7 @@ fn dropped_dispatch(t: &MetalTitle, l: &mut MetalList, how: &str) {
     dropped("a dispatch without a host compute pipeline");
     drop_shaders(l.pipeline, true);
     #[cfg(target_os = "macos")]
-    trace_dropped_writes(t, l);
+    trace_dropped_writes(t, l, false);
     if pass_on() {
         pass_note(t, l, &format!("dispatch {how}"), "a dispatch without a host compute pipeline", true, 1);
     }
@@ -2519,12 +2700,33 @@ fn dropped_dispatch(t: &MetalTitle, l: &mut MetalList, how: &str) {
 }
 
 /// `VICTORY_TRACE_GPU_VERTICES`: what a dispatch dropped for want of a host compute pipeline
-/// may have written this frame, for the draws that read it (`gpu_vertex_trace`).
+/// (`threads`: a dispatch of thread counts) may have written this frame, for the draws that read
+/// it (`gpu_vertex_trace`), with why it was dropped and what its program may write.
 #[cfg(target_os = "macos")]
-fn trace_dropped_writes(t: &MetalTitle, l: &MetalList) {
-    if super::gpu_vertex_trace::on() {
-        super::gpu_vertex_trace::dropped_dispatch(&t.host, l.list.compute_args(), &stage_hashes(l.pipeline).join(" "));
+fn trace_dropped_writes(t: &MetalTitle, l: &MetalList, threads: bool) {
+    if !super::gpu_vertex_trace::on() {
+        return;
     }
+    let cs = crate::pipeline::native_stages(l.pipeline as This)
+        .and_then(|(stages, _)| stages.into_iter().find(|(s, _)| *s == "compute"))
+        .map(|(_, sh)| sh);
+    let why = match &cs {
+        None => "no compute shader",
+        Some(sh) => match (sh.native_state(), threads.then(|| sh.threads_state())) {
+            (Some(false), _) | (_, Some(Some(false))) => "refused",
+            (None, _) | (_, Some(None)) => "not translated yet",
+            _ => "no host pipeline yet",
+        },
+    };
+    let profile = cs.as_ref().and_then(|sh| sh.write_profile());
+    super::gpu_vertex_trace::dropped_dispatch(
+        &t.host,
+        l.list.compute_args(),
+        l.list.compute_heap(),
+        &stage_hashes(l.pipeline).join(" "),
+        why,
+        profile.as_deref(),
+    );
 }
 
 /// The stages of title pipeline `pipeline` with their shader hashes (for traces).
@@ -2626,7 +2828,7 @@ pub(crate) fn dispatch_threads(this: This, threads: [u32; 3]) {
                 dropped("a dispatch of thread counts without a host compute pipeline");
                 drop_shaders(l.pipeline, true);
                 #[cfg(target_os = "macos")]
-                trace_dropped_writes(t, l);
+                trace_dropped_writes(t, l, true);
                 if pass_on() {
                     pass_note(t, l, &format!("dispatch-threads{threads:?}"), "a dispatch of thread counts without a host compute pipeline", true, 1);
                 }
@@ -2848,7 +3050,7 @@ fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool) -> Option<b
         }
     }
     let targets = l.targets.clone();
-    let (made, rect) = match pipe(t, l.pipeline, &targets, &l.strides) {
+    let (made, rect) = match pipe(t, l.pipeline, &targets, &l.strides, PipeKind::Draw) {
         Pipe::Guess(g) => (guess(t, l, &g, rect), rect),
         p if rect => {
             if env_set!("VICTORY_TRACE_RECTS") {
@@ -3193,7 +3395,7 @@ pub(crate) fn execute_indirect(
                     builder_dropped(t, l, "indirect", &why);
                     return;
                 }
-                match pipe(t, l.pipeline, &TargetFormats::default(), &[]) {
+                match pipe(t, l.pipeline, &TargetFormats::default(), &[], PipeKind::Dispatch) {
                     Pipe::Compute(pso) => {
                         trace_record_dispatch(t, l, "ran");
                         if pass_on() {
@@ -3902,4 +4104,53 @@ mod stop_tests {
             .unwrap();
         assert!(out.status.success(), "{out:?}");
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn a_dispatch_waits_for_its_pipelines_translation_and_is_not_dropped() {
+    use std::time::{Duration, Instant};
+    // The budgets are the process's: an earlier test may have spent this frame's pipeline budget
+    // or its compile window, and the dispatch would be put off for that, not for its translation.
+    forget_frame_state();
+    // A shader the prewarm pool holds and has not translated yet; a "worker" fills it shortly, as
+    // the pool's own threads do (`native()` is a OnceLock, whoever gets there first translates).
+    let container = crate::pipeline::test_compute_container(&[0xBF81_0000], &[], 7);
+    let s = crate::pipeline::test_shader("compute", &container, true);
+    assert!(!s.native_ready(), "the shader starts untranslated, as a queued one is");
+    let worker = {
+        let s = s.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            let _ = s.native();
+        })
+    };
+    let p = crate::pipeline::test_pipeline(vec![s.clone()]);
+    let key = &*p as *const crate::pipeline::Pipeline as usize;
+    let started = Instant::now();
+    let mut was_pending = false;
+    let made = with_title(|t| {
+        // Another test may have started the prewarm pool, whose worker can translate this first:
+        // then there is no wait to test (the pipeline is made from the shader, as any other).
+        was_pending = !s.native_ready();
+        matches!(
+            pipe(t, key, &TargetFormats::default(), &[], PipeKind::Dispatch),
+            Pipe::Compute(_)
+        )
+    });
+    let waited = started.elapsed();
+    worker.join().unwrap();
+    if !was_pending {
+        eprintln!("skipped: a pool worker translated the shader before the dispatch");
+        return;
+    }
+    assert_eq!(
+        made,
+        Some(true),
+        "a dispatch's pipeline is waited for and made, not dropped for being untranslated"
+    );
+    assert!(
+        waited >= Duration::from_millis(20),
+        "the dispatch waited for the translation ({waited:?}); a drop would return at once"
+    );
 }

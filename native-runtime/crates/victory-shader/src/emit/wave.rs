@@ -1328,6 +1328,7 @@ mod tests {
                 io: StageIo::Cs(ComputeIo {
                     rsrc2: 2 << 1,
                     threads: [lanes, 1, 1],
+                    float_mode: None,
                 }),
                 code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
             };

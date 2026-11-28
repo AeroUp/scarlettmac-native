@@ -92,6 +92,10 @@ pub(crate) struct Shader {
     /// except the one `prewarm-test` stage, so tests translate inline as before.
     #[cfg(target_os = "macos")]
     queued: std::sync::atomic::AtomicBool,
+    /// `VICTORY_TRACE_GPU_VERTICES`: what its compute program may write, read from the container
+    /// before it is let go (`native::gpu_vertex_trace::profile_of`; `None`: no compute program).
+    #[cfg(target_os = "macos")]
+    writes: std::sync::OnceLock<Option<Arc<crate::native::gpu_vertex_trace::WriteProfile>>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -272,6 +276,8 @@ impl Shader {
             builder: std::sync::atomic::AtomicBool::new(crate::native::builder::named(bytes)),
             #[cfg(target_os = "macos")]
             queued: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(target_os = "macos")]
+            writes: std::sync::OnceLock::new(),
         }
     }
 
@@ -289,6 +295,11 @@ impl Shader {
                 {
                     let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{}_{}.bin", self.stage, self.hash)), &*container);
                 }
+                // `VICTORY_TRACE_GPU_VERTICES`: what a dispatch of it that is dropped may write.
+                #[cfg(target_os = "macos")]
+                if self.stage == "compute" && crate::native::gpu_vertex_trace::on() {
+                    let _ = self.writes.set(crate::native::gpu_vertex_trace::profile_of(&container).map(Arc::new));
+                }
                 // A vertex shader keeps its container (a rectangle-list draw translates it again),
                 // and a pixel shader its (integer colour targets do: the title may have freed it).
                 if self.stage != "vertex" && self.stage != "pixel" {
@@ -305,6 +316,23 @@ impl Shader {
 
 #[cfg(target_os = "macos")]
 impl Shader {
+    /// `VICTORY_TRACE_GPU_VERTICES`: what its compute program may write; read from the container
+    /// if the translation has not let it go yet (and no other thread holds it), else as the
+    /// translation noted it. `None`: not known.
+    pub(crate) fn write_profile(&self) -> Option<Arc<crate::native::gpu_vertex_trace::WriteProfile>> {
+        if let Some(p) = self.writes.get() {
+            return p.clone();
+        }
+        let container = self.container.try_lock().ok()?;
+        if container.is_empty() {
+            return None;
+        }
+        let p = crate::native::gpu_vertex_trace::profile_of(&container).map(Arc::new);
+        drop(container);
+        let _ = self.writes.set(p.clone());
+        p
+    }
+
     /// Whether the translation for the native host is made (or refused) already.
     pub(crate) fn native_ready(&self) -> bool {
         self.native.get().is_some()
@@ -527,7 +555,7 @@ fn with_resources(
 }
 
 #[repr(C)]
-struct Pipeline {
+pub(crate) struct Pipeline {
     object: Object,
     packet: [u32; 8],
     /// Each used stage's container.
@@ -648,6 +676,39 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
             }
         })
         .collect()
+}
+
+/// The stages of `this` whose translation is not made yet (the prewarm pool's to finish).
+/// `None` for a null pipeline; the empty list when every stage is translated.
+#[cfg(target_os = "macos")]
+pub(crate) fn pending_stages(this: This) -> Option<Vec<Arc<Shader>>> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    Some(p.shaders.iter().filter(|s| !s.native_ready()).cloned().collect())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+/// A `Shader` over `bytes` for tests, `queued` as the prewarm pool holds it (so a title thread
+/// leaves its translation to the pool instead of translating it inline).
+pub(crate) fn test_shader(stage: &'static str, bytes: &[u8], queued: bool) -> Arc<Shader> {
+    let s = Arc::new(Shader::new(stage, bytes));
+    s.queued.store(queued, std::sync::atomic::Ordering::Relaxed);
+    s
+}
+
+#[cfg(all(test, target_os = "macos"))]
+/// A title pipeline of `shaders` (compute: no graphics state) for tests that need one in the
+/// registry: the pointer `&*p` is what the host's `This` is. Keep the box alive while it is used.
+pub(crate) fn test_pipeline(shaders: Vec<Arc<Shader>>) -> Box<Pipeline> {
+    Box::new(Pipeline {
+        object: Object::new(&FUNCTIONS),
+        packet: [0; 8],
+        graphics: None,
+        shaders,
+        bound: std::sync::atomic::AtomicBool::new(false),
+    })
 }
 
 #[cfg(all(windows, feature = "diagnostics"))]

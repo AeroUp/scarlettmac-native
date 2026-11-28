@@ -181,6 +181,7 @@ fn build(
         io: StageIo::Cs(ComputeIo {
             rsrc2: 3 << 1,
             threads: [threads, 1, 1],
+            float_mode: None,
         }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };

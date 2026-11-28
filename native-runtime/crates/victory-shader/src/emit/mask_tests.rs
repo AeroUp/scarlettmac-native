@@ -46,6 +46,7 @@ fn lowered(body: &[u32], lanes: u32, wave32_host: bool) -> Result<Lowered, crate
         io: StageIo::Cs(ComputeIo {
             rsrc2: 2 << 1,
             threads: [lanes, 1, 1],
+            float_mode: None,
         }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
@@ -87,6 +88,7 @@ fn lowered32(body: &[u32], lanes: u32) -> Result<Lowered, crate::ShaderError> {
         io: StageIo::Cs(ComputeIo {
             rsrc2: 2 << 1,
             threads: [lanes, 1, 1],
+            float_mode: None,
         }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
@@ -822,6 +824,7 @@ fn pixel_and_other_width_mask_number_negatives_stay_refused() {
         io: StageIo::Cs(ComputeIo {
             rsrc2: 2 << 1,
             threads: [32, 1, 1],
+            float_mode: None,
         }),
         code: w32_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };

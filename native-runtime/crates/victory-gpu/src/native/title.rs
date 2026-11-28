@@ -160,6 +160,9 @@ pub struct Stats {
     pub detiles: u64,
     /// Textures whose layout the host cannot detile (counted once per content).
     pub undetilable: u64,
+    /// Submissions whose tables were read for the budget that also worked out the figures only
+    /// the budget's trace prints ([`Title::keep_named`]).
+    pub heap_only_figures: u64,
 }
 
 /// What a title pipeline object became on the host.
@@ -268,6 +271,11 @@ pub struct Title<B: PresentBackend> {
     /// (`super::textures::release_pages_on`): on unless `VICTORY_TEXTURE_RELEASE_PAGES=0`, and off
     /// in tests unless one turns it on (a title access to a released page is not caught yet).
     pub release_pages: bool,
+    /// Most bytes of decoded copies whose title pages may be out at once
+    /// (`super::textures::release_limit_on`, `VICTORY_TEXTURE_RELEASE_MB`, 3 GiB): the fault path's
+    /// page set holds 4 GiB of pages, and a page protected but not in the set would fault into the
+    /// loader's handler instead of ours.
+    pub release_limit: u64,
     /// Give a *streamed* copy's title pages back as soon as it is uploaded
     /// (`super::textures::release_streamed_on`): the title's streamer put those bytes there for the
     /// GPU, the Metal texture is the only copy anything reads, and the title's own access faults
@@ -379,6 +387,11 @@ impl<B: PresentBackend> Title<B> {
             zero_copy: cfg!(not(test)) && crate::native::textures::zero_copy_on(),
             release_pages: cfg!(not(test)) && crate::native::textures::release_pages_on(),
             release_streamed: cfg!(not(test)) && crate::native::textures::release_streamed_on(),
+            release_limit: if cfg!(test) {
+                u64::MAX
+            } else {
+                crate::native::textures::release_limit_on()
+            },
             libraries: Default::default(),
             textures: Default::default(),
             budget: Default::default(),
@@ -561,6 +574,7 @@ impl<B: PresentBackend> Title<B> {
         if self.held.is_empty() {
             return;
         }
+        let _timed = super::locktime::time(super::locktime::Part::Pump);
         let Title {
             host,
             queues,

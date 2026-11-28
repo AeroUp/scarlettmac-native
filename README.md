@@ -17,7 +17,7 @@ The bar counts ten equally weighted milestones. It tracks verified outcomes and 
 | --- | --- |
 | Native boot, menus and input, loading the opening, presenting world frames | Correct models, correct lighting and shadows, roughly 8 GiB footprint, sustained 5 FPS in the opening, stable world runs across repeats, verified gameplay controls |
 
-In the latest measured native opening on the **18 GiB M3 Pro**, one world interval averaged **745 ms/frame (1.34 FPS)** and the last sampled process footprint was **11.48 GiB**. The included snapshot carries a newer light-list shader fix, an index trace for stretched geometry, and a texture refresher cap. See the [run details](docs/native-series-s.md) for what each change has verified so far.
+In the latest windowed run on the **18 GiB M3 Pro** (build 85459998, November 28), the opening ran for **21 minutes**, the longest so far, before the game's watchdog. **0.8% of draws** were dropped by refused shaders, compute that used to be lost while its pipeline compiled now waits for it, and swap no longer grew during the run. The models' spikes and shards are gone. The world below the sky is still unlit, and the footprint is still about 12 GiB. See the [run details](docs/native-series-s.md) and the [open issues](https://github.com/AeroUp/scarlettmac-native/issues) for what's being worked on.
 
 ## Build the native runtime
 
@@ -45,18 +45,27 @@ tools/macos/run-native.sh --console series-s /path/to/your/game/folder
 | Boot, menus, input | ✅ Works |
 | Loading the opening | ✅ Works |
 | Presenting world frames | ✅ Works, in a window, 720p internal with MetalFX upscale |
-| Frame rate | 🟥 About 1.3 FPS at best in the world (745 ms/frame), target 5 FPS |
-| Memory | 🟨 8.0–11.5 GB footprint, target about 8 GB like the console |
-| Models | 🟥 Stretched, "stringy" geometry; index trace in progress |
-| Lighting | 🟨 First lit world on Nov 28: skin, sky, clouds and metal are shaded; large areas still dark |
+| Frame rate | 🟥 0.2–0.8 FPS in the world on 18 GB (memory-bound: the game pages to swap); 36 GB Macs report about 4–5 FPS. Target 5 FPS |
+| Memory | 🟥 12–13 GB footprint, mostly the title's own 7.4 GB plus ~1–3 GB of texture copies. Swap no longer grows during a run. Target about 9 GB |
+| Models | 🟨 Spikes and shards fixed (buffer views over title memory with holes now read real pages, zeros only in the holes). Needs confirmation in a lit scene |
+| Lighting | 🟨 Sky, clouds and character detail render. The ground is still unlit: the lighting and GI compute was being dropped while its pipelines compiled, and that's fixed now and being verified |
 | Shadows | 🟥 Not confirmed on screen yet |
-| Dropped draws | 🟨 3% (refused shaders down from 244 to 176) |
-| Stability | 🟨 Runs of 8–14 minutes; some end on the game's 30-second watchdog |
+| Dropped draws | ✅ 0.8% dropped by refused shaders (target under 1%). Compute that used to be dropped while its pipeline compiled now waits for it |
+| Stability | 🟨 Longest run 21 minutes (Nov 28, build 85459998). Runs still end on the game's watchdog; target 30 minutes |
 | Gameplay | 🟥 Not reached |
 
 ## Screenshots from native runs
 
 All captured on an M3 Pro (18 GB) running the Series S profile in a window, November 27–28, 2026. The overlay in the top left is the run HUD (F3).
+
+<p align="center"><a href="assets/native/jersey-sunset.jpg"><img src="assets/native/jersey-sunset.jpg" width="860" alt="Character in a number 15 jersey against a cloudy sunset sky"></a><br><strong>21-minute run (November 28, build 85459998)</strong><br>Clean character model and sky. The ground is still unlit.</p>
+
+<table>
+  <tr>
+    <td width="50%" align="center"><a href="assets/native/models-before.jpg"><img src="assets/native/models-before.jpg" width="420" alt="Opening credits scene covered in black shards"></a><br><strong>Before: shards and spikes</strong><br>Model vertex buffers with holes were read as all zeros.</td>
+    <td width="50%" align="center"><a href="assets/native/models-after.jpg"><img src="assets/native/models-after.jpg" width="420" alt="The same credits scene with clean geometry"></a><br><strong>After: the same moment</strong><br>Real pages are read, with zeros only in the holes.</td>
+  </tr>
+</table>
 
 <p align="center"><a href="assets/native/lit-world.jpg"><img src="assets/native/lit-world.jpg" width="860" alt="Lit character, cloudy sky and lit props in the Series S opening"></a><br><strong>First lit world (November 28, build 1edbd4db)</strong><br>The descriptor fix let Metal build the lighting shaders.</p>
 

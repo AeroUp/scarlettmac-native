@@ -52,6 +52,7 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
         io: StageIo::Cs(ComputeIo {
             rsrc2: 2 << 1,
             threads: [32, 1, 1],
+            float_mode: None,
         }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
