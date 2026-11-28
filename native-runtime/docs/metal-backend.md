@@ -1044,3 +1044,67 @@ The fault itself is not attributed to reuse. A reused view is the object the old
 from the same parent texture or `Buffer`. The host hands out a `Buffer` (pool, wrap of title pages, page range
 over holes) only while it holds it as current, so every heap entry names the same memory as on the old path.
 The kept views only lengthen the life of view objects, inside their parent. World runs fault on `main` too.
+
+## A draw record past a cap runs nothing (29 November)
+
+Every indirect dispatch, mesh dispatch and draw goes through the gate (`gfx.rs`), counted or not. The gate
+runs a garbage record as nothing and clamps only a product past a cap: a dispatch's or mesh dispatch's three
+group counts past 65,535 in any dimension run nothing, and within the dimensions a product past 2^18 (262,144)
+groups is clamped; a draw's vertex (or index) count past 4,194,304, or instance count past 65,536, runs
+nothing, and within both a product past 4,194,304 runs clamped. An indexed draw's record is also held inside
+its index buffer: `start index + count` past the indices the bound view holds (measured to the end of the
+wrapped title range, so a view the title sized without bytes is not cut short) runs nothing, where the GPU
+would read memory that is not there. A rectangle-list record is clamped the same way (four vertices a
+rectangle).
+
+The host cuts direct dispatches, draws and mesh dispatches to the same caps before recording them
+(`victory_backend::backend::clamp_dispatch_groups`, `clamp_draw_counts`), with a `native host runs nothing for
+a draw or dispatch past its cap` line (or `native host clamps ...`, when only the product was past) naming the
+first four of each kind and what they asked for; an indirect record logs `metal: an indirect record past the
+cap is garbage and runs nothing` (or `... is clamped before it runs`) when it is already past a cap at encode
+time, with the first two words read as floats, which is usually what they are.
+
+Draws, not dispatches, are where clamping bit. A run of the depth-view branch (2026-11-28, `perf/bvh-builder`)
+logged `what="indirect draw" record=0xae886ffd0 asked=[3220697921, 1057576440, 0] ran=[4194304, 1, 0]` 167 s
+in, and one second later `the GPU could not reach what a residency set holds (Caused GPU Address Fault Error
+(0000000b:kIOGPUCommandBufferCallbackErrorPageFault))`; a second run read `[1084314628, 1083198468, 0]` at
+0xaede6ffd0. Both are float bit patterns (-2.0 and 0.54; 4.34 and 4.07) and both addresses end in 0x6ffd0: the
+title's own argument buffer at a fixed offset in a pool that moved between runs, not an address the host
+computed wrong. The clamped 4,194,304 vertices are what the GPU then ran, and the residency fault is what a
+run of them cost.
+
+The caps are guards of ours, not console rules: the title's own records are far below them (9,192 groups at
+most in these runs; other ports report 67,440 to 115,200 x 1 x 1 on 2560x1440 targets, eight groups a tile,
+not measured here), and D3D12 neither drops nor clamps an oversized dispatch. Clamping rather than running
+nothing keeps a dispatch record that a writer left partly finished closer to what the title meant, while a
+record read from garbage stays bounded (a clamped 262,144 groups cannot be the billions that never end); a
+draw record has no such middle ground, because the count in it is either a count or the leftover of something
+else, and running 4.19 million of them is what faulted the GPU.
+
+Guess: on the console the record never holds such counts when the dispatch runs. Here it does because its
+writer is refused: compute `eee76bf6265f33bb` (16 x 16 lanes a group, 64-lane waves) begins by storing
+`[0, 1, 1]` (`buffer_store_dwordx3`) in 25 dispatch records 32 bytes apart, the ones the ray-traced passes run
+from (`0af6bb55602abf70`, `52f01bcb9deb1536`, `67662685792cf604`, `caa50df725bcb2cb`, 8 x 4 lanes a group), and
+is dropped ("a cross-lane operation between host waves in divergent code"). So those records keep what their
+memory held: zeros most frames (`[n, 0, 0]`: the pass does not run at all), leftovers when the title reuses the
+memory. `VICTORY_TRACE_RECORD_WRITERS=<those four hashes>` lists 88 compute programs that hold the records'
+buffer for unordered access, 13 of them dropped (nine for that reason).
+
+Where an indirect record is read: D3D12 puts command `i` of an `ExecuteIndirect` at
+`pArgumentBuffer + ArgumentBufferOffset + i * ByteStride`, and the host reads exactly that (`victory-gpu/src/list.rs`
+`execute_indirect` adds the offset to the resource's address, `native/glue.rs` `execute_indirect` steps by the
+signature's stride). The draw's own arguments are not always at the start of a command: a signature may name
+constants, root views, a vertex or index buffer view before it. The host runs only signatures whose single
+argument is the draw or dispatch (`signature::command`), so a command that would need a per-argument offset is
+refused whole ("an indirect execution of a signature the host does not run") instead of being read at the wrong
+offset; GTA VI's five signatures are single-argument (stride 16, 20, 12, 12, 12).
+
+Tests: `victory-backend` `a_dispatch_past_the_caps_is_clamped`, `a_draw_with_a_count_past_a_cap_runs_nothing`,
+`a_draw_within_both_caps_is_unchanged` and `a_draw_whose_product_is_past_the_cap_is_clamped`; `victory-metal`
+`an_indirect_dispatch_past_a_dimension_runs_nothing`, `a_garbage_draw_record_runs_nothing` (a render pass, both
+reported records) and `gfx::gate_tests::` `the_gate_compiles_with_the_hosts_caps`,
+`the_gate_drops_a_garbage_record`, `a_draw_record_past_a_cap_runs_nothing`,
+`an_indexed_record_past_its_index_buffer_runs_nothing`; `victory-gpu`
+`native::list::tests::a_draw_past_a_cap_is_recorded_running_nothing`, `a_draw_within_the_caps_is_recorded_as_it_asks`,
+`a_draw_whose_product_is_past_the_cap_is_recorded_clamped` and
+`native::tests::mesh_tests::an_indirect_mesh_dispatch_past_a_cap_is_clamped_or_runs_nothing`.

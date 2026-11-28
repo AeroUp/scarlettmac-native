@@ -1697,26 +1697,36 @@ fn groups(threads: [u32; 3], per: [usize; 3]) -> [usize; 3] {
     std::array::from_fn(|d| (threads[d] as usize).div_ceil(per[d].max(1)))
 }
 
-/// Logs a count the host clamped before it reached the GPU, the first few of each kind: a count
-/// past the caps is garbage or a record a culling pass never finished, and the line says what it
-/// asked for beside what runs.
+/// Logs a count the host cut before it reached the GPU, the first few of each kind: a count past
+/// the caps is garbage or a record a culling pass never finished, and the line says what it asked
+/// for beside what runs -- nothing at all when a count is past its cap, or a clamped product when
+/// only the product was ("runs nothing" only where that is what happens).
 fn note_clamped(what: &'static str, asked: [u64; 3], ran: [u64; 3]) {
     static SEEN: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if seen.iter().filter(|s| **s == what).count() < 4 {
         seen.push(what);
+        let nothing = (asked[0] != 0 && ran[0] == 0) || (asked[1] != 0 && ran[1] == 0);
         tracing::warn!(
             what,
             asked = ?asked,
             ran = ?ran,
-            "native host clamps a draw or dispatch past its cap"
+            "{}",
+            if nothing {
+                "native host runs nothing for a draw or dispatch past its cap"
+            } else {
+                "native host clamps a draw or dispatch past its cap"
+            }
         );
     }
 }
 
-/// `call` with any count past [`victory_backend::backend::MAX_DRAW_COUNTS`] (or a mesh dispatch's
-/// groups past [`victory_backend::backend::MAX_DISPATCH_GROUPS`]) clamped. The caller's counts are
-/// what the title asked for; a garbage record asks for billions, which would hang the GPU.
+/// `call` with any count past a cap of
+/// [`victory_backend::backend::MAX_DRAW_COUNTS`] (or
+/// [`victory_backend::backend::MAX_DRAW_INSTANCES`], or a mesh dispatch's groups past
+/// [`victory_backend::backend::MAX_DISPATCH_GROUPS`]) cut before it reaches the GPU. The caller's
+/// counts are what the title asked for; a garbage record asks for billions, which would hang the
+/// GPU, so a count past its cap runs nothing and only a product past a cap runs clamped.
 fn clamp_draw_call(call: DrawCall) -> DrawCall {
     match call {
         DrawCall::Arrays {
@@ -1826,25 +1836,30 @@ mod tests {
         assert_eq!(groups([0, 5, 9], [8, 4, 2]), [0, 2, 5]);
     }
 
-    /// A draw recorded with a count read from garbage reaches the GPU clamped, as an indirect one
-    /// is by the backend's gate: billions of vertices in all instances would hang it.
+    /// A draw recorded with a count read from garbage reaches the GPU running nothing, as an
+    /// indirect one is by the backend's gate: the record a run of this branch found 167 s in held
+    /// the bits of two floats and ran 4,194,304 vertices of a clamped count, and the GPU faulted a
+    /// second later.
     #[test]
-    fn a_draw_past_the_cap_is_recorded_clamped() {
-        let DrawCall::Arrays { vertex_count, instance_count, .. } = clamp_draw_call(DrawCall::Arrays {
-            vertex_count: 3_190_467_240,
-            instance_count: 1_051_372_204,
-            first_vertex: 7,
-            first_instance: 9,
-        }) else {
+    fn a_draw_past_a_cap_is_recorded_running_nothing() {
+        let record = [3_220_697_921, 1_057_576_440];
+        let DrawCall::Arrays { vertex_count, instance_count, first_vertex, first_instance } =
+            clamp_draw_call(DrawCall::Arrays {
+                vertex_count: record[0],
+                instance_count: record[1],
+                first_vertex: 7,
+                first_instance: 9,
+            })
+        else {
             panic!("an array draw stays one")
         };
-        assert_eq!(vertex_count as u64, MAX_DRAW_COUNTS);
-        assert_eq!(instance_count, 1);
-        // The offsets are the title's; only the counts are capped.
+        assert_eq!((vertex_count, instance_count), (0, 0), "garbage runs nothing");
+        // The offsets are the title's; only the counts are cut.
+        assert_eq!((first_vertex, first_instance), (7, 9));
         let DrawCall::Indexed { index_count, instance_count, first_index, base_vertex, first_instance, wide } =
             clamp_draw_call(DrawCall::Indexed {
-                index_count: 1_000,
-                instance_count: 1_000_000,
+                index_count: record[0],
+                instance_count: record[1],
                 first_index: 3,
                 base_vertex: -2,
                 first_instance: 4,
@@ -1853,8 +1868,55 @@ mod tests {
         else {
             panic!("an indexed draw stays one")
         };
+        assert_eq!((index_count, instance_count), (0, 0));
+        assert_eq!((first_index, base_vertex, first_instance, wide), (3, -2, 4, true));
+        // One count past its own cap is enough, either of them.
+        for (vertices, instances) in [(MAX_DRAW_COUNTS as u32 + 1, 1), (36, 1 << 17)] {
+            let DrawCall::Arrays { vertex_count, instance_count, .. } =
+                clamp_draw_call(DrawCall::Arrays {
+                    vertex_count: vertices,
+                    instance_count: instances,
+                    first_vertex: 0,
+                    first_instance: 0,
+                })
+            else {
+                panic!("an array draw stays one")
+            };
+            assert_eq!((vertex_count, instance_count), (0, 0), "{vertices} x {instances}");
+        }
+    }
+
+    /// A draw within both caps reaches the GPU unchanged.
+    #[test]
+    fn a_draw_within_the_caps_is_recorded_as_it_asks() {
+        let DrawCall::Arrays { vertex_count, instance_count, first_vertex, first_instance } =
+            clamp_draw_call(DrawCall::Arrays {
+                vertex_count: 36,
+                instance_count: 1_024,
+                first_vertex: 12,
+                first_instance: 3,
+            })
+        else {
+            panic!("an array draw stays one")
+        };
+        assert_eq!((vertex_count, instance_count), (36, 1_024));
+        assert_eq!((first_vertex, first_instance), (12, 3));
+    }
+
+    /// A draw within both caps whose product is past the cap is still drawn, clamped.
+    #[test]
+    fn a_draw_whose_product_is_past_the_cap_is_recorded_clamped() {
+        let DrawCall::Indexed { index_count, instance_count, .. } = clamp_draw_call(DrawCall::Indexed {
+            index_count: 1_000,
+            instance_count: 8_000,
+            first_index: 3,
+            base_vertex: -2,
+            first_instance: 4,
+            wide: true,
+        }) else {
+            panic!("an indexed draw stays one")
+        };
         assert_eq!(index_count, 1_000);
         assert_eq!(instance_count as u64, MAX_DRAW_COUNTS / 1_000);
-        assert_eq!((first_index, base_vertex, first_instance, wide), (3, -2, 4, true));
     }
 }

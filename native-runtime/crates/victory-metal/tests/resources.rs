@@ -641,31 +641,35 @@ fn indirect(m: &Metal, record: [u32; 3]) -> Vec<u32> {
     a.read(dst, N)
 }
 
-/// A record that asks for more than the cap is what its writer left unfinished there: the gate
-/// clamps it to the cap (its work is bounded, never billions of groups, which never end). The
-/// shader writes one word a thread of the first `x` dimension, so what ran shows in how many of
-/// the destination's first `64 * x` words it filled.
+/// A record that asks for more than a cap is what its writer left unfinished there. Past D3D12's
+/// 65,535 groups in one dimension the gate runs nothing at all (a clamp ran 262,144 groups of the
+/// pipeline's real kernel for such a record, until 28 November); the product clamp within the
+/// dimensions is the gate kernel's own test (`gfx::gate_tests`). The shader writes one word a
+/// thread of the first `x` dimension, so what ran shows in how many of the destination's first
+/// `64 * x` words it filled.
 #[test]
-fn an_indirect_dispatch_past_the_most_groups_is_clamped() {
-    use victory_backend::backend::clamp_dispatch_groups;
+fn an_indirect_dispatch_past_a_dimension_runs_nothing() {
     for m in backends() {
         let half = (N / 128) as u32;
-        for record in [[half, 1 << 20, 1], [half, 1_182_027_346, 1_314_076_063], [1 << 16, 1 << 16, 1 << 16]] {
+        for record in [
+            [half, 1 << 20, 1],
+            [half, 1_182_027_346, 1_314_076_063],
+            [1 << 16, 1 << 16, 1 << 16],
+            [half, 1, 70_000],
+            [32, 1_048_576, 1],
+        ] {
             let out = indirect(&m, record);
-            let ran = clamp_dispatch_groups(record.map(|n| n as usize));
-            let written = (ran[0] * 64).min(N);
-            assert!(
-                out[..written].iter().enumerate().all(|(i, v)| *v == i as u32 * 5 + 7),
-                "{record:?} (ran {ran:?}): first mismatch {:?}",
-                out[..written].iter().enumerate().find(|(i, v)| **v != *i as u32 * 5 + 7)
-            );
-            assert!(out[written..].iter().all(|v| *v == 0), "{record:?}: wrote past its threads");
+            assert!(out.iter().all(|v| *v == 0), "{record:?} ran nothing: {:?}", &out[..8]);
         }
-        // More than D3D12's 65,535 groups in one dimension is clamped to that dimension's limit
-        // (the title asks for more only as garbage), and the draw still runs.
-        let out = indirect(&m, [half, 1, 70_000]);
-        assert!(out[..N / 2].iter().enumerate().all(|(i, v)| *v == i as u32 * 5 + 7), "{:?}", &out[..4]);
-        assert!(out[N / 2..].iter().all(|v| *v == 0));
+        // Within the dimension, as it asks.
+        let written = (half as usize * 64).min(N);
+        let out = indirect(&m, [half, 1, 1]);
+        assert!(
+            out[..written].iter().enumerate().all(|(i, v)| *v == i as u32 * 5 + 7),
+            "first mismatch {:?}",
+            out[..written].iter().enumerate().find(|(i, v)| **v != *i as u32 * 5 + 7)
+        );
+        assert!(out[written..].iter().all(|v| *v == 0), "wrote past its threads");
     }
 }
 

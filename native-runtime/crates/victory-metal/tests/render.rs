@@ -505,6 +505,73 @@ fn indirect_draws_read_their_records_from_title_memory() {
     assert_eq!(px(&p, 12, 8), [255, 0, 0, 255], "plain record where only it covers");
 }
 
+/// The draw records two runs of this branch found 167 s in held the bits of two floats
+/// (`[3220697921, 1057576440]` and `[1084314628, 1083198468]`, -2.0 and 0.54, 4.34 and 4.07), not
+/// counts: a draw past a cap now runs nothing, where a clamped one ran 4,194,304 vertices and the
+/// GPU faulted a second later. An indexed record whose start index runs past the bound index
+/// buffer runs nothing too, instead of reading memory that is not there.
+#[test]
+fn a_garbage_draw_record_runs_nothing() {
+    let Some(m) = backend() else { return };
+    let s = Scene::new(&m, Some((true, Compare::Less)));
+    s.arena.write(
+        0,
+        &[
+            v(-1.0, -1.0, GREEN),
+            v(0.0, -1.0, GREEN),
+            v(0.0, 1.0, GREEN),
+            v(-1.0, 1.0, GREEN),
+        ],
+    );
+    s.arena.write(4096, &[0u16, 1, 2, 0, 2, 3]);
+    s.arena.write(
+        512,
+        &[v(-1.0, -1.0, RED), v(3.0, -1.0, RED), v(-1.0, 3.0, RED)],
+    );
+    // The sane indexed record (the green quad), then the two a run read: one whose words are
+    // floats and one whose start index is past the sixteen indices at 4096.
+    s.arena.write(6144, &[6u32, 1, 0, 0, 0]);
+    s.arena.write(6164, &[3_220_697_921u32, 1_057_576_440, 0, 0]);
+    s.arena.write(6180, &[3u32, 1, 0x0FFF_FFFF, 0, 0]);
+    let none = DrawCall::Arrays {
+        vertex_count: 0,
+        instance_count: 0,
+        first_vertex: 0,
+        first_instance: 0,
+    };
+    let no_index = DrawCall::Indexed {
+        index_count: 0,
+        instance_count: 0,
+        first_index: 0,
+        base_vertex: 0,
+        first_instance: 0,
+        wide: false,
+    };
+    let record = |at: usize| Some((&s.arena.buf, s.arena.at(at) as *const u8));
+    let draw = |z: f32, call: DrawCall, verts: usize, indexed: bool, at: usize| {
+        let mut d = s.draw(z, call, verts, indexed);
+        d.indirect = record(at);
+        d
+    };
+    let quad = draw(0.25, no_index, 0, true, 6144);
+    let floats = draw(0.75, none, 512, false, 6164);
+    let start = draw(0.5, no_index, 512, true, 6180);
+    s.submit(&[s.pass(vec![quad, floats, start], [0.0, 0.0, 0.0, 1.0])]);
+    let p = s.pixels();
+    assert_eq!(px(&p, 4, 8), [0, 255, 0, 255], "the sane record draws its quad");
+    assert_eq!(px(&p, 12, 8), [0, 0, 0, 255], "neither garbage record drew anything");
+    // The same two records, sane: the full-screen triangle covers the right half, so the target
+    // above would have shown it red had a clamped count run.
+    s.arena.write(6164, &[3u32, 1, 0, 0]);
+    s.arena.write(6180, &[3u32, 1, 0, 0, 0]);
+    let quad = draw(0.25, no_index, 0, true, 6144);
+    let floats = draw(0.75, none, 512, false, 6164);
+    let start = draw(0.5, no_index, 512, true, 6180);
+    s.submit(&[s.pass(vec![quad, floats, start], [0.0, 0.0, 0.0, 1.0])]);
+    let p = s.pixels();
+    assert_eq!(px(&p, 12, 8), [255, 0, 0, 255], "a sane record draws where it covers");
+}
+
 #[test]
 fn a_refused_pass_keeps_its_fence_signal_and_the_passes_after_it() {
     // The submission commits even when a pass cannot be encoded (its fence signals and the value
