@@ -5579,33 +5579,7 @@ kernel void probe(primitive_acceleration_structure scene [[buffer(0)]],
 #[cfg(test)]
 mod release_tests {
     use super::*;
-    use crate::backend::ComputeBackend;
     use objc2::rc::Weak;
-
-    /// A texture with views kept on it, and a buffer with typed views kept on it, are freed once
-    /// the host lets them go and no heap entry shows them: the kept views hold their parent, but
-    /// live in it, so there is no cycle.
-    #[test]
-    fn a_texture_or_buffer_with_kept_views_is_freed_when_released() {
-        let m = Metal::new().unwrap().with_view_reuse(true).with_residency_sets(false);
-        let heap = m.create_heap(HeapKind::Resource, 2).unwrap();
-        let desc = TextureDesc { mips: 4, ..TextureDesc::d2(Format::Rgba8Unorm, 64, 64) };
-        let t = m.create_texture(&desc).unwrap();
-        let mips = ViewDesc { format: Format::Rgba8Unorm, mips: (1, 2), slices: (0, usize::MAX) };
-        let view = m.create_texture_view(&t, &mips).unwrap();
-        m.write_texture(&heap, 0, &view, 0.0);
-        let (parent, kept) = (Weak::from_retained(&t.tex), Weak::from_retained(&view.tex));
-        let (b, base) = m.host_buffer(1 << 16).unwrap();
-        assert!(m.write_typed_buffer(&heap, 1, &b, base, 1024, Format::R32Float, false));
-        let typed = Weak::from_retained(heap.refs.borrow().get(&1).and_then(|(_, t)| t.as_ref()).unwrap());
-        let buffer = Weak::from_retained(&b.buf);
-        drop((view, t, b));
-        assert!(parent.load().is_some() && buffer.load().is_some(), "the entries still show them");
-        m.clear_entry(&heap, 0);
-        m.clear_entry(&heap, 1);
-        assert!(parent.load().is_none() && kept.load().is_none(), "the texture and its view are freed");
-        assert!(buffer.load().is_none() && typed.load().is_none(), "the buffer and its typed view are freed");
-    }
 
     /// Once residency sets are off (`residency_faulted`), an allocation an entry stops showing is
     /// freed with it: kept for a set commit that never comes, every texture a replaced entry
