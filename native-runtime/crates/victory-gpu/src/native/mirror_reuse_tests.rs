@@ -57,7 +57,7 @@ fn a_mirror_reads_the_record_once_without_a_system_call() {
     let after = super::super::SAFE_READS.with(|n| n.get());
     assert_eq!(after, before, "the record was read again with a system call");
     let record: [u8; 12] = record_bytes(start);
-    assert_eq!(heap.mirrored.borrow().get(&0), Some(&record));
+    assert_eq!(heap.mirrored.borrow().get(0), Some(record));
     drop(slots);
 }
 
