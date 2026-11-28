@@ -320,6 +320,26 @@ The window carries a dark translucent panel in its top-left corner with live fig
 - **Header**: `ScarlettMac Native | <Series S or X> | <short commit>`, the window title's own text (`window::window_title`).
 - **FPS and frame time**: presents counted by `victory_metal::pace::presented` (called for every frame `present.rs` shows, hidden or not) in the last panel interval; the last gap, the mean of the recent ones, and the last 40 gaps as blocks (taller for slower frames). The ring of 480 gaps lives in atomics, so reading it never waits on the title.
 - **RAM**: `phys_footprint` (`victory_platform::mem::footprint`), resident bytes from `task_info(TASK_BASIC_INFO)`, and the title's own committed title memory of its console budget (`xmem_physical::title_memory`: every pool, by the console's CPU and GRAPHICS kinds) — the host's copies are the TEX line.
+- **The host's own heap, and the sync's read buffers (29 November).** The memory line's
+  `rust_heap_mib` and `rust_heap_peak_mib` come from a counting global allocator
+  (`victory_platform::alloc`, installed by `apps/victory` on macOS): the title's own UCRT heap
+  calls the C library's `malloc` directly and Rosetta's code is mapped, so it counts exactly what
+  the host's Rust code holds. In the run of 16:47 that was 581 MiB at 10 s, 909 to 926 MiB after
+  the load, and 1167 MiB at its peak; `rust_heap_large_mib`/`rust_heap_small_mib` split it into
+  blocks of 1 MiB or more and the rest. Beside it, `host structures` lists the host's maps by
+  entries and by the size of an entry, largest first (`NativeHost::structure_report` plus the
+  title's own), because the 912 MiB was 236 MiB of shader containers and 147 MiB of DXIL and some
+  530 MiB nothing named: that line names the per-entry descriptor-heap maps (`mirrored` 12 bytes a
+  record, `title_views` 24, `images` 8 an entry and 4 dwords a texture), the texture copies and
+  the budget's names, without allocating anything to do it. Of the same run's process malloc
+  (619 MiB dirty at 2 minutes) 324 MiB was `Malloc Large (empty)` in vmmap: freed large blocks the
+  zone kept, and the texture sync was the churn — one read buffer per thread per submission, sized
+  to a texture and freed at the end of it. `textures::prepare` now takes its buffers from a pool
+  (`Scratch`: up to `SYNC_THREADS`, at most 32 MiB each) and gives them back. Rosetta and Metal
+  are not the lever by the same evidence: Rosetta's JIT held 152 KiB resident, Metal's own
+  non-transient allocations 33 MiB. Tests: `the_live_total_follows_allocations`,
+  `a_read_buffer_is_kept_for_the_next_submission`,
+  `the_structure_report_counts_the_hosts_own_maps`.
 - **The memory line** (every 10 s, `memory-report` in `apps/victory/src/native_run.rs`): the same parts apart, so a footprint that outgrows the machine can be attributed: `memory: title committed .. MiB (.. CPU, .. GRAPHICS in .. pools, capped at .. MiB), host texture copies .. of .. MiB, Metal allocated .. MiB, DXIL .. MiB, footprint .. MiB (other .. MiB), .. copies waiting for a submission to name them; the title is told .. MiB of title memory (Series S: .. + ..)`. A second line follows it, on the texture path: `texture copies: what is sampled from title memory, and what the decoded copies are needed for ...` with `zero_copy_mib`, `zero_copy_textures`, `decoded_mib` and the decoded pool by reason, one per copy, in MiB that add up to `decoded_mib` (checked in this order): `depth_mib`, `multisampled_mib`, `bcpack_mib` (block-compressed, one image), `bc_mipped_mib` (block-compressed with mips, slices or a volume: a streamed asset), `layout_mib` (an uncompressed mip chain, slice stack or volume), `format_mib` (a conversion on upload), `tiled_mib` (uncompressed, the console's swizzle), `alignment_mib`, `other_mib` (a copy Metal could have taken) — and `gpu_written_mib`/`sampled_only_mib`, the pool the GPU writes and the rest (`Title::decoded_report`). Until 29 November a BC copy was counted under `bcpack` on top of its reason (twice for one image) and a mipped one under `layout`, so the reasons passed `decoded_mib`. It also reports `in_place_mib`/`in_place_copies`: of the decoded copies,
   the bytes a *block permutation* could turn into the title's own pages with no second resident
   copy — a tiled, uncompressed, single-mip, sampled-only texture whose linear image fits the bytes
@@ -1455,7 +1475,12 @@ and Metal then failed ordinary command buffers with `kIOGPUCommandBufferCallback
   back from the texture first (`gpu_written`); and nothing is released while the copies are over
   their budget, where the budget's eviction would put the pages back only to take the copy
   (as the idle sweep does since the same change). Released copies are off the scanner and the
-  probes while their pages are out. **Most bytes out at once:** `VICTORY_TEXTURE_RELEASE_MB`
+  probes while their pages are out. **A release waits `VICTORY_TEXTURE_RELEASE_DELAY_MS`
+  (default 750) before it happens**, and a host write into the copy in that window cancels it: in
+  the windowed run of 28 November 15:57 the streamer filled 253 released copies again (356 MiB)
+  against 101 MiB that stayed out, and each undo cost a whole re-read and upload of the texture
+  the release was meant to save. A cancelled copy is not released again once its pages have been
+  out (`Tracked::restreamed`). **Most bytes out at once:** `VICTORY_TEXTURE_RELEASE_MB`
   (3 GiB by default) across the copies, counted from what is out. The fault path's page set holds
   4 GiB of pages, and a page made `PROT_NONE` but not in the set would fault into the loader's
   handler rather than ours — a crash instead of a restore — so `release_pages` refuses the release
@@ -1467,7 +1492,8 @@ and Metal then failed ordinary command buffers with `kIOGPUCommandBufferCallback
   back), and the bounds of the duplicate: `under_copies_mib` (bytes of title memory under the
   copies) and `duplicate_copies_mib` (copies over memory another live copy already covers). Tests:
   `the_report_counts_the_streamers_textures_apart`,
-  `a_streamed_copy_gives_its_pages_back_as_soon_as_it_is_uploaded` (which also holds the cap).
+  `a_streamed_copy_gives_its_pages_back_as_soon_as_it_is_uploaded` (which also holds the cap),
+  `a_release_the_streamer_would_undo_is_not_made`.
 * **Decoded textures kept on disk (27 November).** The detile is a pure function of the console's
   bytes and the layout, so its result is kept: `texture_cache` stores each decode (the levels,
   their row and slice pitches, and the `to_host` conversion) keyed by the blake3 of the tiled

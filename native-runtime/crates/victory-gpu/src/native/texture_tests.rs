@@ -3468,13 +3468,17 @@ fn a_streamed_copy_gives_its_pages_back_as_soon_as_it_is_uploaded() {
     t.texture_created(key, info);
     assert!(t.realize(key));
     t.set_release_streamed(true);
+    // No wait: this test is about what a release does, not when it happens.
+    t.set_release_delay_ms(0);
     // The title's own store: not the streamer's, so nothing goes back.
     t.sync_textures();
+    t.release_due(std::time::Instant::now());
     assert!(!t.is_released(key), "the title's own bytes stay");
     // A DirectStorage read's, as it records before it writes: released at the upload.
     crate::title_memory_write(memory, size);
     pool.write(at, &vec![0x62u8; size]);
     t.sync_textures();
+    t.release_due(std::time::Instant::now());
     assert!(t.is_released(key), "a streamed copy's pages go at its upload");
     assert_eq!(t.released_bytes(), size as u64);
     assert!(crate::native::textures::streamed_released_bytes() >= size as u64, "and the line counts them");
@@ -3484,6 +3488,7 @@ fn a_streamed_copy_gives_its_pages_back_as_soon_as_it_is_uploaded() {
     assert_eq!(t.released_bytes(), 0);
     assert_eq!(pool.read::<u8>(at, 4), [0x62; 4], "the bytes are the streamed ones");
     t.sync_textures();
+    t.release_due(std::time::Instant::now());
     assert!(!t.is_released(key), "read back once, it is no longer given away");
     assert_eq!(t.decoded_report().streamed, 0, "and it is the title's now");
 
@@ -3498,17 +3503,20 @@ fn a_streamed_copy_gives_its_pages_back_as_soon_as_it_is_uploaded() {
     crate::title_memory_write(again_memory, again_size);
     pool.write(at2, &vec![0x65u8; again_size]);
     t.sync_textures();
+    t.release_due(std::time::Instant::now());
     assert!(t.is_released(again_key), "released at its first streamed upload");
     // A page of it opens for the streamer's next write.
     assert!(crate::title_memory_write(again_memory + 0x2000, 0x1000), "the released page opens");
     pool.write(at2 + 0x2000, &vec![0x66u8; 0x1000]);
     t.sync_textures();
+    t.release_due(std::time::Instant::now());
     assert!(!t.is_released(again_key), "the release is dropped for a fresh read");
     assert!(crate::native::textures::streamed_released_undone().0 >= 1, "and the line counts it");
     assert_eq!(pool.read::<u8>(at2 + 0x2000, 4), [0x66; 4]);
     crate::title_memory_write(again_memory, again_size);
     pool.write(at2, &vec![0x67u8; again_size]);
     t.sync_textures();
+    t.release_due(std::time::Instant::now());
     assert!(!t.is_released(again_key), "a texture the streamer fills twice stays home");
 
     // The page set holds 4 GiB and a page protected but not in it would fault into the loader's
@@ -3517,6 +3525,7 @@ fn a_streamed_copy_gives_its_pages_back_as_soon_as_it_is_uploaded() {
     crate::title_memory_write(memory, size);
     pool.write(at, &vec![0x68u8; size]);
     t.sync_textures();
+    t.release_due(std::time::Instant::now());
     assert!(!t.is_released(key), "past the cap, nothing more goes back");
     t.set_release_limit(u64::MAX);
 
@@ -3530,7 +3539,76 @@ fn a_streamed_copy_gives_its_pages_back_as_soon_as_it_is_uploaded() {
     let pools = t.host.memory();
     pools.unmapped(emissary + 0x4000, 0x4000);
     t.sync_textures();
+    t.release_due(std::time::Instant::now());
     assert!(!t.is_released(partial_key), "a partly readable streamed texture waits");
+}
+
+/// The host's structure report counts what the host keeps: a texture a view names shows in the
+/// texture map the memory line reports, and the per-entry maps of a descriptor heap are named
+/// with what they hold, so a run can say where the host's own heap went.
+#[test]
+fn the_structure_report_counts_the_hosts_own_maps() {
+    let Some((mut t, pool)) = budget_title() else { return };
+    let before = t.textures.len();
+    let _key = budget_texture(&mut t, &pool, 0, 0, 0x21);
+    assert_eq!(t.textures.len(), before + 1, "the copy is counted");
+    let report = t.host.structure_report();
+    assert!(report.iter().any(|&(name, ..)| name == "heap mirrored"), "the per-entry maps are named");
+    assert!(report.iter().any(|&(name, ..)| name == "heap title views"));
+    assert!(report.iter().any(|&(name, ..)| name == "heap images"));
+    // The bytes are the entries times the size the report states for each.
+    assert!(report.iter().all(|&(_, n, bytes)| bytes == 0 || n > 0));
+}
+
+/// A streamed copy is not released at once: the streamer may fill the same texture again, and a
+/// release it undoes costs a whole re-read and upload of the texture (253 copies, 356 MiB, in the
+/// windowed run of 28 November 15:57). A second stream into it cancels the release; one nothing
+/// writes again goes once its delay is up.
+#[test]
+fn a_release_the_streamer_would_undo_is_not_made() {
+    assert!(victory_platform::faults::install(|_| false), "the page-restore helper starts");
+    let Some((mut t, pool)) = budget_title() else { return };
+    let base = pool.va(0) as usize;
+    let at = (0x4000 - base % 0x4000) % 0x4000;
+    let res = crate::resource::test_texture_at(pool.va(at), (128, 128), 1, 28, Swizzle::SW_4KB_S.0, 0);
+    let info = crate::resource::texture_info(res).unwrap();
+    let (key, size, memory) = (res as usize, info.size, info.memory as usize);
+    t.texture_created(key, info);
+    assert!(t.realize(key));
+    t.set_release_streamed(true);
+    // A delay no sync in this test outlasts.
+    t.set_release_delay_ms(60_000);
+    let undone = crate::native::textures::streamed_released_undone().0;
+
+    crate::title_memory_write(memory, size);
+    pool.write(at, &vec![0x71u8; size]);
+    t.sync_textures();
+    t.release_due(std::time::Instant::now());
+    assert!(!t.is_released(key), "not at once: the streamer may fill it again");
+
+    // It does: another DirectStorage read into the same pages.
+    crate::title_memory_write(memory, size);
+    pool.write(at, &vec![0x72u8; size]);
+    t.sync_textures();
+    t.release_due(std::time::Instant::now());
+    assert!(!t.is_released(key), "the release the write would have undone is dropped");
+    assert_eq!(
+        crate::native::textures::streamed_released_undone().0,
+        undone,
+        "and nothing was released to be undone"
+    );
+
+    // Nothing writes it again: once the delay is up the pages go.
+    t.set_release_delay_ms(0);
+    t.release_due(std::time::Instant::now());
+    assert!(t.is_released(key), "a quiet streamed copy gives its pages back");
+    assert_eq!(t.released_bytes(), size as u64);
+    // The streamer filling a released one is what the delay avoids: undo it as the host write does.
+    assert!(crate::title_memory_write(memory + 0x2000, 0x1000), "the released page opens");
+    t.sync_textures();
+    t.release_due(std::time::Instant::now());
+    assert!(!t.is_released(key), "and once undone, it is not released again");
+    assert!(crate::native::textures::streamed_released_undone().0 > undone);
 }
 
 /// A host writer into a released copy's title pages (DirectStorage staging, a file read, XG

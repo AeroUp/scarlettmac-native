@@ -218,6 +218,13 @@ fn stop_gpu_on_signals() {
 #[global_allocator]
 static ALLOC: victory_gpu::CountingAlloc = victory_gpu::CountingAlloc;
 
+/// The memory line's `rust_heap_mib`: what this process's Rust code holds, against a footprint
+/// that also carries the title's own heap, Rosetta's translated code and Metal's objects. A plain
+/// counting wrapper, so it says nothing about anything outside Rust.
+#[cfg(target_os = "macos")]
+#[global_allocator]
+static ALLOC: victory_platform::alloc::CountingAlloc = victory_platform::alloc::CountingAlloc;
+
 fn main() -> Result<()> {
     victory_core::logging::init("info");
     #[cfg(target_os = "macos")]

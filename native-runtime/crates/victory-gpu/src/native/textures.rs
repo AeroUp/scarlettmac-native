@@ -1631,6 +1631,13 @@ impl<B: PresentBackend> Title<B> {
         self.release_limit = bytes;
     }
 
+    /// Sets how long a streamed copy waits before its pages go back (tests: no delay, so nothing
+    /// is released until one is set, [`release_delay_ms_on`]).
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn set_release_delay_ms(&mut self, ms: u64) {
+        self.release_delay_ms = ms;
+    }
+
     /// Makes `key` look unused since `at` (tests: the release threshold is wall time).
     #[cfg(all(test, target_os = "macos"))]
     pub(super) fn set_texture_last_used_at(&mut self, key: usize, at: std::time::Instant) {
@@ -2628,6 +2635,7 @@ impl<B: PresentBackend> Title<B> {
         // staging, a file read, XG tiling): those bytes are new, so the copy goes before the
         // scanner decides what changed.
         self.drop_host_written(crate::queue::presented());
+        self.release_due(std::time::Instant::now());
         self.release_placed();
         for key in self.host.take_wanted() {
             self.realize(key);
@@ -2966,7 +2974,7 @@ impl<B: PresentBackend> Title<B> {
             // exists for. A partial one (fine mips not mapped yet) waits: the next mip it streams
             // would fault a page back at once.
             if r.streamed && !r.blank && !r.unreadable && !t.restreamed {
-                streamed.push(key);
+                streamed.push((key, r.read_serial));
             }
         }
         let pools = host.memory();
@@ -2993,14 +3001,15 @@ impl<B: PresentBackend> Title<B> {
                 }
             }
         });
-        // Outside the loop above (it borrows the textures): a streamed copy's console bytes go back
-        // to the OS now that the decoded copy holds them.
-        // Not while the copies are over their budget: the budget puts those pages back to give the
-        // copy up, so the release would be wasted work on exactly the copies it takes.
-        let over_budget = self.budget.limit > 0 && self.budget.live > self.budget.limit;
-        if self.release_streamed && !over_budget {
-            for key in streamed {
-                self.release_pages(key);
+        // Outside the loop above (it borrows the textures): a streamed copy's console bytes go
+        // back to the OS once the decoded copy holds them and the streamer has moved on
+        // (`Self::release_due`). Not at once: a title that streams into the same texture again
+        // (253 copies, 356 MiB of the run of 28 November 15:57) only costs a whole re-read and
+        // upload, so the copy waits a moment first and a write in it cancels the release.
+        if self.release_streamed {
+            let now = std::time::Instant::now();
+            for (key, serial) in streamed {
+                self.note_release_due(key, serial, now);
             }
         }
         cost.upload = started.elapsed();
@@ -3089,7 +3098,7 @@ pub(super) fn batches(jobs: Vec<Job>) -> Vec<Vec<Job>> {
 impl Job {
     /// Reads its memory into `tiled` (kept from job to job: a fresh buffer each time maps and
     /// faults in new pages) and detiles it unless it is what the host texture holds.
-    fn read(&self, tiled: &mut Vec<u8>) -> Ready {
+    fn read(&self, tiled: &mut Scratch) -> Ready {
         let started = std::time::Instant::now();
         // Before the read: a host write that lands after it is the next read's to see, and one that
         // landed before it (the streamer's) is this read's.
@@ -3159,6 +3168,55 @@ impl Job {
     }
 }
 
+/// The `tiled` buffers the sync's threads read into, kept for the next submission.
+///
+/// A read buffer is a texture's size (up to a whole batch, 256 MiB): allocating one per thread per
+/// submission and freeing it left the malloc zone's large blocks resident — vmmap showed 324 MiB of
+/// `Malloc Large (empty)` at 2 minutes of the run of 28 November 16:47, while only 150 MiB of
+/// objects were live. The pool hands a thread the buffer an earlier one used, so the zone is not
+/// asked again; a buffer larger than [`SCRATCH_KEEP`] is not kept (one huge texture must not pin
+/// its read buffer for the run), and at most [`SCRATCH_MAX`] are.
+static SCRATCH: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
+/// Largest read buffer kept for the next submission.
+const SCRATCH_KEEP: usize = 32 << 20;
+/// Most read buffers kept.
+const SCRATCH_MAX: usize = SYNC_THREADS;
+
+/// A read buffer from [`SCRATCH`], given back when it goes.
+struct Scratch(Vec<u8>);
+
+impl Scratch {
+    fn take() -> Scratch {
+        Scratch(SCRATCH.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default())
+    }
+}
+
+impl std::ops::Deref for Scratch {
+    type Target = Vec<u8>;
+    fn deref(&self) -> &Vec<u8> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Scratch {
+    fn deref_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if self.0.capacity() == 0 || self.0.capacity() > SCRATCH_KEEP {
+            return;
+        }
+        let mut pool = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < SCRATCH_MAX {
+            self.0.clear();
+            pool.push(std::mem::take(&mut self.0));
+        }
+    }
+}
+
 /// Reads, hashes and detiles the textures of `jobs`, in their order. This is the bulk of a texture
 /// sync and needs nothing of the host, so it runs without the host's lock, on a few threads.
 pub(super) fn prepare(jobs: &[Job]) -> Prepared {
@@ -3166,7 +3224,7 @@ pub(super) fn prepare(jobs: &[Job]) -> Prepared {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let done = std::sync::Mutex::new(Vec::with_capacity(jobs.len()));
     let work = || {
-        let mut tiled = Vec::new();
+        let mut tiled = Scratch::take();
         loop {
             let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let Some(job) = jobs.get(i) else { break };
@@ -3297,6 +3355,12 @@ pub struct Budget {
 }
 
 impl Budget {
+    /// Entries of the names a submission keeps (`Title::keep_named`): the host's bookkeeping
+    /// report.
+    pub(super) fn named_len(&self) -> usize {
+        self.named.len()
+    }
+
     /// Whether the trace logs at this submission's check (once a second).
     fn trace_due(&self) -> bool {
         env_set!("VICTORY_TRACE_TEXTURE_SYNC") && self.logged.is_none_or(|t| t.elapsed().as_secs() >= 1)
@@ -3535,6 +3599,21 @@ pub fn release_limit_on() -> u64 {
     })
 }
 
+/// Milliseconds a streamed copy waits before its console bytes go back to the OS
+/// (`VICTORY_TEXTURE_RELEASE_DELAY_MS`, default 750): a streamer that fills the same texture again
+/// inside that window cancels the release, where releasing it at once only cost a whole re-read
+/// and upload of it (`streamed_released_undone`: 253 copies and 356 MiB against 101 MiB released
+/// in the windowed run of 28 November 15:57).
+pub fn release_delay_ms_on() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_RELEASE_DELAY_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(750)
+    })
+}
+
 /// The process's resident bytes and `phys_footprint`, as the memory line samples them (0 off
 /// macOS): `VICTORY_TRACE_RELEASE_RSS` logs both across a release batch.
 fn resident_and_footprint() -> (u64, u64) {
@@ -3599,6 +3678,19 @@ pub fn release_frames() -> u64 {
             .unwrap_or(600)
     })
 }
+
+/// A streamed copy whose title pages are due to go back once the streamer has had its chance to
+/// fill the texture again ([`Title::release_due`]).
+#[derive(Clone, Copy)]
+pub(super) struct PendingRelease {
+    pub(super) key: usize,
+    pub(super) at: std::time::Instant,
+    /// [`write_serial`] when the copy was read: a host write after it cancels the release.
+    pub(super) serial: u64,
+}
+
+/// Most copies waiting to be released at once (a world streams a few thousand textures a second).
+const RELEASE_PENDING_MAX: usize = 8192;
 
 /// What the decoded copies are needed for, in bytes, and the zero-copy side: the memory report's
 /// answer to "why is the copy pool this big" (`glue::memory_parts`).
@@ -3980,6 +4072,50 @@ impl<B: PresentBackend> Title<B> {
             })
         });
         key.is_some_and(|k| self.restore_pages(k))
+    }
+
+    /// Remembers that streamed copy `key` (read at `serial`) may give its pages back once
+    /// `release_delay` has passed and nothing has written it since.
+    fn note_release_due(&mut self, key: usize, serial: u64, now: std::time::Instant) {
+        if self.release_pending.len() >= RELEASE_PENDING_MAX {
+            // A run that streams more than this in a window keeps them: the first goes, so the
+            // list cannot grow without bound.
+            self.release_pending.remove(0);
+        }
+        self.release_pending.push(PendingRelease { key, at: now, serial });
+    }
+
+    /// Gives back the pages of the streamed copies whose [`Self::note_release_due`] has waited
+    /// `release_delay` with no host write in them. A copy the streamer filled again (its read
+    /// serial moved) is dropped from the list instead: releasing it would only cost the whole
+    /// re-read and upload the release was meant to save.
+    pub(super) fn release_due(&mut self, now: std::time::Instant) {
+        if !self.release_streamed || self.release_pending.is_empty() {
+            return;
+        }
+        // Over budget the budget's own eviction takes the copies: it puts a released copy's pages
+        // back to give the copy up, so releasing them would be work thrown away.
+        if self.budget.limit > 0 && self.budget.live > self.budget.limit {
+            return;
+        }
+        let delay = self.release_delay_ms;
+        let mut keep = Vec::new();
+        for p in std::mem::take(&mut self.release_pending) {
+            let Some(t) = self.textures.get(&p.key) else { continue };
+            if t.restreamed || self.released.contains_key(&p.key) {
+                continue;
+            }
+            if t.write_serial != p.serial {
+                // A host wrote it since it was read: it is being streamed again.
+                continue;
+            }
+            if now.saturating_duration_since(p.at).as_millis() < u128::from(delay) {
+                keep.push(p);
+                continue;
+            }
+            self.release_pages(p.key);
+        }
+        self.release_pending = keep;
     }
 
     /// [`DecodedReport`] of the copies there are now.
@@ -4709,6 +4845,29 @@ mod tests {
         // 706.5 MiB, 705 rounded down one by one: the lost MiB goes to the largest remainder.
         assert_eq!(&mib[..3], &[4, 2, 700]);
         assert_eq!(mib[5], 0);
+    }
+
+    /// The sync threads' read buffers are kept and handed back: the second take is the first
+    /// one's, and one too large to keep (or more than the threads) is not.
+    #[test]
+    fn a_read_buffer_is_kept_for_the_next_submission() {
+        let first = {
+            let mut s = Scratch::take();
+            s.resize(1 << 20, 7);
+            s.as_ptr() as usize
+        };
+        let second = Scratch::take();
+        assert_eq!(second.as_ptr() as usize, first, "the same buffer, not another allocation");
+        assert_eq!(second.len(), 0, "cleared for its next reader");
+        // One buffer larger than the keep limit is not kept.
+        let huge = SCRATCH_KEEP + (1 << 20);
+        drop({
+            let mut s = Scratch::take();
+            s.resize(huge, 1);
+        });
+        let pool = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(pool.iter().all(|b| b.capacity() <= SCRATCH_KEEP), "a huge buffer is not kept");
+        assert!(pool.len() <= SCRATCH_MAX, "and no more than the threads' worth");
     }
 
     /// A title texture at `memory`, for the [`written_twin`] test.

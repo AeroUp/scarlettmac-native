@@ -24,7 +24,7 @@ use victory_shader::{Container, io, ir, resource, structure};
 
 /// Every lane: `dst[tid] = src[tid] + **(src + 0x1000)`; the same again at `dst + 1024` through a
 /// 64-bit VGPR address; `dst[+2040] += 1`. `s[0:1]` is `src`, `s[2:3]` is `dst`.
-const COMPUTED: &[u32] = &[
+pub(crate) const COMPUTED: &[u32] = &[
     0x3402_0082, // v_lshlrev_b32_e32 v1, 2, v0
     0xDC30_8000,
     0x0200_0001, // global_load_dword v2, v1, s[0:1]
@@ -237,7 +237,7 @@ fn translate_root_view(words: &[u32], kind: ResourceType) -> HostShader {
     try_translate_native(&native, shaders::options()).expect("emit")
 }
 
-pub(super) fn title() -> Option<Title<Metal>> {
+pub(crate) fn title() -> Option<Title<Metal>> {
     if !std::path::Path::new(victory_metal::msc::DEFAULT_DYLIB).exists()
         && std::env::var_os("VICTORY_MSC_DYLIB").is_none()
     {
@@ -251,20 +251,20 @@ pub(super) fn title() -> Option<Title<Metal>> {
 }
 
 /// Title addresses nothing in this process is mapped at.
-pub(super) const VA_A: u64 = 0x12_3450_0000;
+pub(crate) const VA_A: u64 = 0x12_3450_0000;
 const VA_B: u64 = 0x7000_0000;
 const POOL: usize = 0x10_0000;
-pub(super) const CANARY: u32 = 0xEEEE_EEEE;
+pub(crate) const CANARY: u32 = 0xEEEE_EEEE;
 
 /// A pool of 1 MiB filled with a canary, shown at `VA_A` (512 KiB from pool offset 0x2_0000) and
 /// `VA_B` (128 KiB from the pool's start).
-pub(super) struct Fixture {
+pub(crate) struct Fixture {
     mem: Alias,
     info: PoolInfo,
 }
 
 impl Fixture {
-    pub(super) fn new(t: &Title<Metal>) -> Fixture {
+    pub(crate) fn new(t: &Title<Metal>) -> Fixture {
         Fixture::with_id(t, 1)
     }
 
@@ -285,12 +285,12 @@ impl Fixture {
         f
     }
 
-    pub(super) fn put<T: Copy>(&self, at: usize, v: &[T]) {
+    pub(crate) fn put<T: Copy>(&self, at: usize, v: &[T]) {
         // SAFETY: inside the pool's own mapping; the GPU is idle.
         unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), self.mem.primary.add(at).cast(), v.len()) };
     }
 
-    pub(super) fn get(&self, at: usize, n: usize) -> Vec<u32> {
+    pub(crate) fn get(&self, at: usize, n: usize) -> Vec<u32> {
         // SAFETY: inside the pool's own mapping; read after the fence wait.
         unsafe { std::slice::from_raw_parts(self.mem.primary.add(at).cast::<u32>(), n).to_vec() }
     }
@@ -314,12 +314,12 @@ pub(super) fn dispatch(t: &mut Title<Metal>, shader: &HostShader, root: &[u32], 
     super::run(&t.host, &[&l]);
 }
 
-pub(super) fn halves(v: u64) -> [u32; 2] {
+pub(crate) fn halves(v: u64) -> [u32; 2] {
     [v as u32, (v >> 32) as u32]
 }
 
 /// Expectations of [`COMPUTED`] with `src` at pool offset `src_at`, `dst` at `dst_at`.
-fn check_computed(f: &Fixture, src_at: usize, dst_at: usize) {
+pub(crate) fn check_computed(f: &Fixture, src_at: usize, dst_at: usize) {
     let first = f.get(dst_at, 64);
     let second = f.get(dst_at + 1024, 64);
     for i in 0..64u32 {
@@ -335,7 +335,7 @@ fn check_computed(f: &Fixture, src_at: usize, dst_at: usize) {
     assert_eq!(f.get(dst_at + 2044, 1), [CANARY]);
 }
 
-fn prepare_computed(f: &Fixture, src_at: usize, dst_at: usize) {
+pub(crate) fn prepare_computed(f: &Fixture, src_at: usize, dst_at: usize) {
     f.put(src_at, &(0..64u32).map(|i| i * 3 + 1).collect::<Vec<_>>());
     // At src + 0x1000, a pointer to VA_B + 0x100, where there is 0xBEEF.
     f.put(src_at + 0x1000, &[VA_B + 0x100]);

@@ -1017,3 +1017,30 @@ about the extra build cost per frame make sense.
 
 **Not planned:** building acceleration structures for the *presentation* path, or a DXR compatibility
 layer. The title has no D3D12 AS objects, so there is nothing to translate one-to-one.
+
+A view is the same `MTLTexture` whichever entry shows it: an entry holds its own reference, so another entry's
+rewrite does not free it. With the change, under Rosetta, the benchmark's calls took 241 ns (buffer view), 423 ns
+(texture view), 83 ns (sampler) and 342 ns (typed buffer view). `VICTORY_MIRROR_REUSE=0` restores the old path
+(second read, a new view for each write) for a same-build comparison: compare `mirror_ms` over `mirror_n`,
+`hold_resource_ms`, `remirror_ms`, `typed_ms` and `resident_ms` (residency commits), with `view_misses` and
+`typed_misses` counting the views made either way. Tests: `native::host::mirror_reuse_tests` and
+`victory-metal`'s `gfx::view_reuse_tests`.
+
+**The first game comparison (29 November, 300 s each, same build).** With reuse on, a world frame's
+`mirror` calls went from 3.39 to 1.97 µs each (`mirror_ms` 270 to 152), with 6,232 texture views and 7,601 typed
+views reused against 382 and 581 made. That run also lost 2.5 GB more to Metal (`metal_own_mib` 1,773 to 4,260),
+and `names_ms`, `hold_textures_ms`, `hold_timer_ms` and `gpu_ms` all rose. All of it came after the one
+`kIOGPUCommandBufferCallbackErrorPageFault` of that run. Before the fault `metal_own_mib` tracked the other run
+(941 to 1,149 MiB at 2.3 minutes); after it, it grew by ~450 MiB every 20 s. A residency fault turns the
+heaps' sets off for the rest of the run (`residency_faulted`). From then on, an allocation an entry stopped
+showing was still queued for a set commit that never came (`Heap::removed`), so every replaced texture, view
+and buffer stayed alive. Encoders also named every allocation again, which explains the other rises. The kept
+views were not the cause: a texture or buffer with kept views is freed once the host and the heap entries let
+go of it (`gfx::release_tests::a_texture_or_buffer_with_kept_views_is_freed_when_released`). Once sets are
+off, a replaced allocation now goes at once, as on a Mac without sets, and what was queued goes at the next
+encoder (`a_replaced_allocation_is_freed_once_sets_are_off`).
+
+The fault itself is not attributed to reuse. A reused view is the object the old path would have made again,
+from the same parent texture or `Buffer`. The host hands out a `Buffer` (pool, wrap of title pages, page range
+over holes) only while it holds it as current, so every heap entry names the same memory as on the old path.
+The kept views only lengthen the life of view objects, inside their parent. World runs fault on `main` too.

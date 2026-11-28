@@ -15,7 +15,7 @@ use victory_metal::mem::{Alias, page_size};
 use victory_metal::metal::Metal;
 
 #[path = "addr_tests.rs"]
-mod addr_tests;
+pub(crate) mod addr_tests;
 #[path = "float_rules_tests.rs"]
 mod float_rules_tests;
 #[path = "f16_round_tests.rs"]

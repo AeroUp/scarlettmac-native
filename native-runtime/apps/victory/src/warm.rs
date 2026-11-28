@@ -63,19 +63,21 @@ fn warm_pipelines(dir: &std::path::Path) -> anyhow::Result<()> {
         anyhow::bail!("no pipeline record: is the shader cache on?");
     };
     let hashes = victory_gpu::native::pipelines::records(&file);
+    let renders = victory_gpu::native::pipelines::renders(&file);
     anyhow::ensure!(
-        !hashes.is_empty(),
+        !hashes.is_empty() || !renders.is_empty(),
         "no pipelines recorded in {} yet: run the title once",
         file.display()
     );
+    let (computes, graphics) = (hashes.len(), renders.len());
     let containers = dir.join("containers");
     let started = Instant::now();
     let (made, lost, reasons) =
-        victory_gpu::native::pipelines::warm_compute_pipelines(&containers, hashes.clone())
+        victory_gpu::native::pipelines::warm_pipelines(&containers, hashes, renders)
             .map_err(anyhow::Error::msg)?;
     println!(
-        "pipelines    {} in {:.1} s: {made} compiled, {lost} not",
-        hashes.len(),
+        "pipelines    {} in {:.1} s: {made} compiled, {lost} not ({computes} compute, {graphics} render/mesh)",
+        computes + graphics,
         started.elapsed().as_secs_f64()
     );
     for r in reasons.iter().take(16) {

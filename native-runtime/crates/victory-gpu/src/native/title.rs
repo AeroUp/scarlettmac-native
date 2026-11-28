@@ -252,6 +252,9 @@ pub struct Title<B: PresentBackend> {
     /// Host pipelines of compute pipelines dispatched with thread counts (`DispatchX`), whose
     /// shader is translated for that, by title pipeline object.
     pub thread_pipes: HashMap<usize, Pipe<B>>,
+    /// Compute dispatches dropped for a pipeline that was still compiling, to replay at the next
+    /// present once it lands (`glue::replay_dispatches`).
+    pub replays: Vec<super::glue::Replay<B>>,
     /// What the shader path did, and refused.
     pub shaders: super::shaders::ShaderStats,
     /// How long a new pipeline may hold the frame while Metal compiles it (`glue::compile_wait`):
@@ -282,6 +285,10 @@ pub struct Title<B: PresentBackend> {
     /// them back (`Title::release_pages`). The duplicate copy a streamed texture keeps in title
     /// memory is what fills an 18 GB Mac's swap.
     pub release_streamed: bool,
+    /// Streamed copies waiting out the release delay (`super::textures::release_delay_ms_on`).
+    pub(super) release_pending: Vec<super::textures::PendingRelease>,
+    /// Milliseconds a streamed copy waits before its pages go back (tests: no delay).
+    pub(super) release_delay_ms: u64,
     pub(super) libraries: super::shaders::Libraries<B>,
     pub(super) textures: super::textures::Textures<B>,
     /// The byte budget of host texture copies ([`Self::keep_to_budget`]).
@@ -381,12 +388,19 @@ impl<B: PresentBackend> Title<B> {
             console_pipes: HashMap::new(),
             pipeline_streams: HashMap::new(),
             thread_pipes: HashMap::new(),
+            replays: Vec::new(),
             shaders: Default::default(),
             compile_wait: std::time::Duration::MAX,
             skip_empty_lists: crate::switch::on("VICTORY_SKIP_EMPTY_LISTS"),
             zero_copy: cfg!(not(test)) && crate::native::textures::zero_copy_on(),
             release_pages: cfg!(not(test)) && crate::native::textures::release_pages_on(),
             release_streamed: cfg!(not(test)) && crate::native::textures::release_streamed_on(),
+            release_pending: Vec::new(),
+            release_delay_ms: if cfg!(test) {
+                u64::MAX
+            } else {
+                crate::native::textures::release_delay_ms_on()
+            },
             release_limit: if cfg!(test) {
                 u64::MAX
             } else {
@@ -436,7 +450,7 @@ impl<B: PresentBackend> Title<B> {
         }
     }
 
-    fn queue(&mut self, key: usize) -> Result<Rc<B::Queue>, String> {
+    pub(crate) fn queue(&mut self, key: usize) -> Result<Rc<B::Queue>, String> {
         if let Some(q) = self.queues.get(&key) {
             return Ok(q.clone());
         }
