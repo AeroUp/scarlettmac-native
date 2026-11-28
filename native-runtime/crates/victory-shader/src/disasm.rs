@@ -798,6 +798,7 @@ mod tests {
             io: StageIo::Cs(ComputeIo {
                 rsrc2: 0,
                 threads: [64, 1, 1],
+                float_mode: None,
             }),
             code,
         }

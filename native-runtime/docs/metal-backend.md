@@ -169,6 +169,21 @@ is tested; MSC takes it as it is. Prototype results:
   `b916af43ceba0a29` and `dec5136b141ac4b2` segfault `metal-shaderconverter` from main's DXIL;
   `4e2be81db49aece1` and `c22779675a2f025d` convert, but from a phi with no value on an edge.
   Test: `store_tests::a_join_whose_incoming_values_were_not_all_made_is_refused`.
+- The f16 round mode a compute program starts in is its own: `COMPUTE_PGM_RSRC1`'s `FLOAT_MODE`
+  (bits 19:12; bits 3:2 round f16 and f64, 0 nearest even, 3 toward zero), which an `FSPX`
+  packet carries (`ComputeIo::float_mode`). The translator used to start every program at nearest
+  even and follow only the program's own MODE writes (`s_round_mode`, `s_setreg`). Of the kept
+  store's 2,700 `FSPX` programs, 83 start in 0xCC (f16 toward zero, the rest 0xC0); all use
+  `v_fma_mixlo_f16`/`v_fma_mixhi_f16`, which now round toward zero there (70000.0 gives 65504,
+  not infinity; the last bit too). `v_cvt_pkrtz_f16_f32` was already right. Against main
+  `66f1ad0` the outputs of exactly the 81 of them that translate change (the other 2 are refused
+  before and after, for a lane-mask join), and all 81 convert with `metal-shaderconverter`. No program has f32
+  rounding other than nearest even (bits 1:0 are 0 in every one). `FSSM` records and the guessed
+  graphics programs (`FSPG`) give no decoded `RSRC1`: they still start at nearest even (the word
+  at an `FSSM` record's +0x44 reads 0xC0 in all 77 of the store and may be it; not decoded).
+  Tests: `lower::tests::the_initial_float_mode_rounds_f16_results`,
+  `native::tests::reads_the_fspx_float_mode`, and on Metal
+  `f16_round_tests::f16_results_round_as_the_initial_float_mode_says`.
 
 ### Obtaining MSC
 

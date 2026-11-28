@@ -552,13 +552,22 @@ fn round16_after(inst: &Inst, mode: Option<u8>) -> Option<u8> {
     }
 }
 
-/// The 16/64-bit round mode each block starts with: nearest even at the
+/// The 16/64-bit round mode a program starts with: its `FLOAT_MODE` bits 3:2
+/// where its register image gives them (`COMPUTE_PGM_RSRC1`), else nearest even.
+fn initial_round16(native: &NativeProgram) -> u8 {
+    match native.io {
+        StageIo::Cs(cs) => cs.float_mode.map_or(0, |m| m >> 2 & 3),
+        _ => 0,
+    }
+}
+
+/// The 16/64-bit round mode each block starts with: `initial` at the
 /// program's start, then as the MODE writes on the way set it; `None` where
 /// paths that set it differently join (or a write is not a constant).
-fn round16(p: &crate::ir::Program) -> Vec<Option<u8>> {
+fn round16(p: &crate::ir::Program, initial: u8) -> Vec<Option<u8>> {
     // None: not reached yet; Some(m): the mode (m None: not known).
     let mut entry: Vec<Option<Option<u8>>> = vec![None; p.blocks.len()];
-    entry[0] = Some(Some(0));
+    entry[0] = Some(Some(initial));
     let order = crate::ir::reverse_postorder(&p.blocks);
     loop {
         let mut changed = false;
@@ -1320,8 +1329,8 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             abort: None,
-            round16: round16(p),
-            mode16: Some(0),
+            round16: round16(p, initial_round16(x.native)),
+            mode16: Some(initial_round16(x.native)),
             split_inputs: Map::default(),
             debug_pos: None,
             rect_corner: None,
@@ -4184,7 +4193,8 @@ impl<'a> Lower<'a> {
 
     /// `f` as an f16 in the low bits, rounded as the program's MODE says at
     /// this point: toward zero where it set that for 16-bit results (the
-    /// title does around its 16-bit interpolation), else to nearest even;
+    /// title does around its 16-bit interpolation, and the upscaler's compute
+    /// programs start so: `FLOAT_MODE` 0xCC), else to nearest even;
     /// f32 denormals read as zero; on the bits, where the host's own
     /// conversion rounds as it likes (toward zero on the RX 6700 XT and WARP).
     // shortcut: rounding toward +-infinity, or a mode not known at this
@@ -16911,6 +16921,15 @@ mod tests {
 
     /// Whether a synthetic compute program translates with these input registers.
     fn lowers(words: &[u32], rsrc2: u32) -> Result<(), crate::ShaderError> {
+        lowered_in_mode(words, rsrc2, None).map(|_| ())
+    }
+
+    /// [`lowers`]' program lowered, starting in `float_mode` (`COMPUTE_PGM_RSRC1`'s).
+    fn lowered_in_mode(
+        words: &[u32],
+        rsrc2: u32,
+        float_mode: Option<u8>,
+    ) -> Result<Lowered, crate::ShaderError> {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let native = NativeProgram {
             stage: HwStage::Cs,
@@ -16921,6 +16940,7 @@ mod tests {
             io: StageIo::Cs(ComputeIo {
                 rsrc2,
                 threads: [1, 1, 1],
+                float_mode,
             }),
             code,
         };
@@ -16947,7 +16967,32 @@ mod tests {
             copy_params: [0; 32],
             view_marks: false,
         })
-        .map(|_| ())
+    }
+
+    /// A compute program whose `FLOAT_MODE` (`COMPUTE_PGM_RSRC1`) rounds f16 results toward zero
+    /// (0xCC, as the upscaler's programs start) narrows `v_fma_mixlo_f16` as one that sets that
+    /// mode itself does (`s_round_mode`); 0xC0 (nearest even) as one that gives no mode.
+    #[test]
+    fn the_initial_float_mode_rounds_f16_results() {
+        let words = |first: u32| {
+            [
+                first,
+                0x7E04_02FF, 0x4788_B800, // v_mov_b32 v2, 70000.0
+                0x7E0A_0280, // v_mov_b32 v5, 0
+                0xCC21_0005, 0x0201_E502, // v_fma_mixlo_f16 v5, v2, 1.0, 0
+                0xD834_0000, 0x0000_0500, // ds_write_b32 v0, v5
+                S_ENDPGM,
+            ]
+        };
+        const NOP: u32 = 0xBF80_0000; // s_nop 0
+        const TOWARD_ZERO: u32 = 0xBFA4_000C; // s_round_mode 0xc: f16/f64 toward zero
+        let dxil = |first, mode| lowered_in_mode(&words(first), 1 << 15, mode).unwrap().dxil;
+        assert!(dxil(NOP, Some(0xCC)) == dxil(TOWARD_ZERO, Some(0xC0)), "0xCC: toward zero");
+        assert!(dxil(NOP, Some(0xC0)) == dxil(NOP, None), "0xC0: nearest even");
+        assert!(dxil(NOP, Some(0xCC)) != dxil(NOP, Some(0xC0)), "the two modes differ");
+        // A MODE write still takes over from the initial mode.
+        const NEAREST: u32 = 0xBFA4_0000; // s_round_mode 0
+        assert!(dxil(NEAREST, Some(0xCC)) == dxil(NOP, Some(0xC0)), "s_round_mode 0 after 0xCC");
     }
 
     /// Lowers a compute program with the root parameters `layout` (in user
@@ -16979,6 +17024,7 @@ mod tests {
                 // The layout's user SGPRs (at least two), 512 bytes of LDS.
                 rsrc2: 1 << 15 | sgprs.max(2) << 1,
                 threads: [1, 1, 1],
+                float_mode: None,
             }),
             code,
         };
@@ -17195,6 +17241,7 @@ mod tests {
             io: StageIo::Cs(ComputeIo {
                 rsrc2: 1 << 15,
                 threads: [64, 1, 1],
+                float_mode: None,
             }),
             code,
         };
@@ -18192,6 +18239,7 @@ mod tests {
             io: StageIo::Cs(ComputeIo {
                 rsrc2: 1 << 15 | 2 << 1,
                 threads: [lanes, 1, 1],
+                float_mode: None,
             }),
             code,
         };
@@ -18431,6 +18479,7 @@ mod tests {
                 io: StageIo::Cs(ComputeIo {
                     rsrc2: 1 << 15, // 512 bytes LDS
                     threads: [32, 1, 1],
+                    float_mode: None,
                 }),
                 code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
             };
@@ -18512,7 +18561,7 @@ mod tests {
             vgprs: 8,
             layout: vec![],
             used: vec![],
-            io: StageIo::Cs(ComputeIo { rsrc2: 1 << 15, threads: [32, 1, 1] }),
+            io: StageIo::Cs(ComputeIo { rsrc2: 1 << 15, threads: [32, 1, 1], float_mode: None }),
             code: w.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
         let p = crate::ir::build(&native.code, false, native.vgprs).unwrap();

@@ -16,6 +16,8 @@ use victory_metal::metal::Metal;
 
 #[path = "addr_tests.rs"]
 mod addr_tests;
+#[path = "f16_round_tests.rs"]
+mod f16_round_tests;
 #[path = "gpu_vertex_tests.rs"]
 mod gpu_vertex_tests;
 #[path = "heap_tests.rs"]

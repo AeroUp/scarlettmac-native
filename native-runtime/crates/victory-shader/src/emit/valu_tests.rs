@@ -122,6 +122,7 @@ fn try_build_valu_cs(body: &[u32]) -> Result<HostShader, crate::ShaderError> {
         io: StageIo::Cs(ComputeIo {
             rsrc2: 5 << 1, // 5 user SGPRs: s0..s4
             threads: [1, 1, 1],
+            float_mode: None,
         }),
         code,
     };
@@ -1363,6 +1364,7 @@ fn lower_cs32_with(
         io: StageIo::Cs(ComputeIo {
             rsrc2: 7 << 1,
             threads: [32, 1, 1],
+            float_mode: None,
         }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };

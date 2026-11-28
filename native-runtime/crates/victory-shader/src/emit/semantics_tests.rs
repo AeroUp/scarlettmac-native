@@ -274,6 +274,7 @@ fn lower_program(words: &[u32]) -> Result<HostShader, String> {
         io: StageIo::Cs(ComputeIo {
             rsrc2: 6 << 1 | 1 << 7 | 1 << 15,
             threads: [64, 1, 1],
+            float_mode: None,
         }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };

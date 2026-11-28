@@ -247,7 +247,7 @@ pub(super) fn computed_subword_test_shader(op: u32, bounds: u32) -> super::HostS
             kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 0,
             lower_bound: 0, stride: 0, dwords: 4, user_data: 6, slot: 1,
         }],
-        io: StageIo::Cs(ComputeIo { rsrc2: 7 << 1, threads: [1, 1, 1] }),
+        io: StageIo::Cs(ComputeIo { rsrc2: 7 << 1, threads: [1, 1, 1], float_mode: None }),
         code: bytes_of(&words),
     };
     let p = ir::build(&native.code, false, native.vgprs).unwrap();
@@ -1958,7 +1958,7 @@ fn store_cs(dwords: u8, setup: &[u32], store: [u32; 2]) -> Result<Lowered, Shade
             user_data: 0,
             slot: 0,
         }],
-        io: StageIo::Cs(ComputeIo { rsrc2: 3 << 1, threads: [32, 1, 1] }),
+        io: StageIo::Cs(ComputeIo { rsrc2: 3 << 1, threads: [32, 1, 1], float_mode: None }),
         code: bytes_of(&words),
     };
     let p = ir::build(&native.code, native.wave64, native.vgprs)?;
@@ -2374,7 +2374,7 @@ fn computed_descriptor_cs(computed: bool) -> Result<Lowered, ShaderError> {
             user_data: 2,
             slot: 1,
         }],
-        io: StageIo::Cs(ComputeIo { rsrc2: 3 << 1, threads: [32, 1, 1] }),
+        io: StageIo::Cs(ComputeIo { rsrc2: 3 << 1, threads: [32, 1, 1], float_mode: None }),
         code: bytes_of(&words),
     };
     let p = ir::build(&native.code, native.wave64, native.vgprs)?;
@@ -2466,7 +2466,7 @@ fn indexed_srv_cs(stride: u32) -> Result<Lowered, ShaderError> {
         vgprs: 8,
         layout: vec![table(0, 0), table(1, 1)],
         used: vec![used(ResourceType::Srv, 0, 0, stride), used(ResourceType::Uav, 1, 1, 0)],
-        io: StageIo::Cs(ComputeIo { rsrc2: 2 << 1, threads: [32, 1, 1] }),
+        io: StageIo::Cs(ComputeIo { rsrc2: 2 << 1, threads: [32, 1, 1], float_mode: None }),
         code: bytes_of(&words),
     };
     let p = ir::build(&native.code, native.wave64, native.vgprs)?;
@@ -2952,7 +2952,7 @@ fn emit_cs(words: &[u32], wave64: bool, threads: u32, lds: bool) -> Result<super
         vgprs: 16,
         layout: vec![root_const(0, 5)],
         used: vec![],
-        io: StageIo::Cs(ComputeIo { rsrc2: u32::from(lds) << 15 | 5 << 1, threads: [threads, 1, 1] }),
+        io: StageIo::Cs(ComputeIo { rsrc2: u32::from(lds) << 15 | 5 << 1, threads: [threads, 1, 1], float_mode: None }),
         code: bytes_of(words),
     };
     let p = ir::build(&native.code, wave64, native.vgprs)?;

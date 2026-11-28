@@ -113,6 +113,7 @@ fn lowered(
         io: StageIo::Cs(ComputeIo {
             rsrc2: u32::from(lds) << 15 | 2 << 1,
             threads: [lanes, 1, 1],
+            float_mode: None,
         }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
