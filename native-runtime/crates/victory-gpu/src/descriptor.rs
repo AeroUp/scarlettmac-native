@@ -361,13 +361,16 @@ impl RtvRecord {
         if self.described == 0 {
             return Some((0, 0, layers.max(1) as usize));
         }
+        // `[Format, ViewDimension, Flags, MipSlice, FirstArraySlice, ArraySize]`: a depth view
+        // description holds the view's flags where a render-target view description starts its
+        // union, so the mip is the fourth word and not the third.
         let (mip, first, count) = match self.desc {
             // D3D12_DSV_DIMENSION_TEXTURE1D / TEXTURE1DARRAY.
-            [_, 1, mip, ..] => (mip, 0, 1),
-            [_, 2, mip, first, count, _] => (mip, first, count),
+            [_, 1, _, mip, ..] => (mip, 0, 1),
+            [_, 2, _, mip, first, count] => (mip, first, count),
             // TEXTURE2D / TEXTURE2DARRAY.
-            [_, 3, mip, ..] => (mip, 0, 1),
-            [_, 4, mip, first, count, _] => (mip, first, count),
+            [_, 3, _, mip, ..] => (mip, 0, 1),
+            [_, 4, _, mip, first, count] => (mip, first, count),
             _ => return None,
         };
         let count = count.max(1).min(layers);
@@ -390,7 +393,9 @@ impl RtvRecord {
 
     /// The mip and array slice a depth attachment view selects. D3D12's depth-stencil view
     /// dimensions number the 2D forms one lower than render-target views do (`TEXTURE2D` 3,
-    /// `TEXTURE2DARRAY` 4), so this is not [`Self::native_rtv_subresource`].
+    /// `TEXTURE2DARRAY` 4), and a depth view description holds the view's flags where a
+    /// render-target view description starts its union, so this is not
+    /// [`Self::native_rtv_subresource`].
     #[cfg(target_os = "macos")]
     pub(crate) fn native_dsv_subresource(
         &self,
@@ -407,13 +412,15 @@ impl RtvRecord {
         if samples != 1 {
             return None;
         }
+        // `[Format, ViewDimension, Flags, MipSlice, FirstArraySlice, ArraySize]`. A view naming
+        // several slices attaches its first: Metal renders into one layer.
         let (mip, slice) = match self.desc {
             // D3D12_DSV_DIMENSION_TEXTURE1D / TEXTURE1DARRAY.
-            [_, 1, mip, ..] if dimension == Tex1d => (mip, 0),
-            [_, 2, mip, slice, 1, _] if dimension == Tex1d => (mip, slice),
+            [_, 1, _, mip, ..] if dimension == Tex1d => (mip, 0),
+            [_, 2, _, mip, slice, _] if dimension == Tex1d => (mip, slice),
             // TEXTURE2D / TEXTURE2DARRAY.
-            [_, 3, mip, ..] if dimension == Tex2d => (mip, 0),
-            [_, 4, mip, slice, 1, _] if dimension == Tex2d => (mip, slice),
+            [_, 3, _, mip, ..] if dimension == Tex2d => (mip, 0),
+            [_, 4, _, mip, slice, _] if dimension == Tex2d => (mip, slice),
             _ => return None,
         };
         (slice < layers && (mip as usize) < mips).then_some((mip as usize, slice as usize))
@@ -1148,9 +1155,10 @@ pub(crate) mod tests {
         assert_eq!(texture_2d.native_rtv_subresource(Tex2d, 2, 2, 1), Some((1, 0)));
     }
 
-    /// Depth-stencil views number their dimensions one lower than render-target views, and a
-    /// view of one array slice selects that slice; this is what the cascades' and light faces'
-    /// per-slice bindings and clears depend on.
+    /// Depth-stencil view descriptions are `[format, view dimension, flags, then the union]`, and
+    /// their dimensions number the 2D forms one lower than render-target views do; a view of one
+    /// array slice selects that slice. This is what the cascades' and light faces' per-slice
+    /// bindings and clears depend on.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_depth_view_selects_its_own_slice_and_clear_range() {
@@ -1163,28 +1171,42 @@ pub(crate) mod tests {
             resource: std::ptr::null(),
             desc,
         };
-        // D3D12_DSV_DIMENSION_TEXTURE2D is 3 and TEXTURE2DARRAY is 4.
-        let slice = explicit([53, 4, 0, 3, 1, 0]);
+        // D3D12_DSV_DIMENSION_TEXTURE2D is 3 and TEXTURE2DARRAY is 4; slice 3 of six clears alone.
+        let slice = explicit([53, 4, 0, 0, 3, 1]);
         assert_eq!(slice.native_dsv_subresource(Tex2d, 6, 1, 1), Some((0, 3)));
         assert_eq!(slice.native_dsv_range(6, 1, 1), Some((0, 3, 1)));
-        assert_eq!(slice.native_dsv_subresource(Tex2d, 6, 1, 4), None, "multisampled");
-        assert_eq!(slice.native_dsv_subresource(Tex2d, 3, 1, 1), None, "past the array");
+        assert_eq!(slice.native_dsv_subresource(Tex2d, 3, 1, 1), None, "slice 3 of three layers");
         assert_eq!(slice.native_dsv_subresource(Tex3d, 6, 1, 1), None, "not a 2D resource");
+        // A read-only depth view's flags are not its mip: the light passes bind
+        // D3D12_DSV_FLAG_READ_ONLY_DEPTH (1) and both bits (3) over mip 0 of one-mip textures.
+        let read_only = explicit([20, 3, 1, 0, 0, 0]);
+        assert_eq!(read_only.native_dsv_subresource(Tex2d, 1, 1, 1), Some((0, 0)));
+        assert_eq!(read_only.native_dsv_range(1, 1, 1), Some((0, 0, 1)));
+        let both = explicit([20, 3, 3, 0, 0, 0]);
+        assert_eq!(both.native_dsv_subresource(Tex2d, 1, 1, 1), Some((0, 0)));
+        assert_eq!(both.native_dsv_range(1, 1, 1), Some((0, 0, 1)));
+        // The sun's cascades bind one slice of a three-layer array, the first included.
+        assert_eq!(explicit([55, 4, 0, 0, 0, 1]).native_dsv_subresource(Tex2d, 3, 1, 1), Some((0, 0)));
+        assert_eq!(explicit([55, 4, 0, 0, 2, 1]).native_dsv_subresource(Tex2d, 3, 1, 1), Some((0, 2)));
+        assert_eq!(explicit([55, 4, 0, 0, 2, 1]).native_dsv_range(3, 1, 1), Some((0, 2, 1)));
+        // A view of the whole array clears every layer; a slice count past the array is cut to it.
+        assert_eq!(explicit([55, 4, 0, 0, 0, 3]).native_dsv_range(3, 1, 1), Some((0, 0, 3)));
+        assert_eq!(explicit([55, 4, 0, 0, 0, 3]).native_dsv_range(2, 1, 1), Some((0, 0, 2)));
         // A 2D view numbers 3 (render-target views use 4): mip 1 of layer 0.
-        let mip = explicit([53, 3, 1, 0, 0, 0]);
+        let mip = explicit([53, 3, 0, 1, 0, 0]);
         assert_eq!(mip.native_dsv_subresource(Tex2d, 4, 2, 1), Some((1, 0)));
+        assert_eq!(mip.native_dsv_range(4, 2, 1), Some((1, 0, 1)));
         assert_eq!(mip.native_dsv_subresource(Tex2d, 4, 1, 1), None, "past the mips");
         // A null description is the whole base mip: a clear covers every layer.
         let base = super::RtvRecord { tag: DSV_TAG, described: 0, resource: std::ptr::null(), desc: [0; 6] };
         assert_eq!(base.native_dsv_subresource(Tex2d, 6, 1, 1), Some((0, 0)));
         assert_eq!(base.native_dsv_range(6, 1, 1), Some((0, 0, 6)));
-        // An array view with a count clears that range; one past the texture does not.
-        let three = explicit([53, 4, 0, 1, 3, 0]);
-        assert_eq!(three.native_dsv_range(6, 1, 1), Some((0, 1, 3)));
-        assert_eq!(three.native_dsv_range(3, 1, 1), None);
+        // A multisampled depth texture has no single-sampled view to attach.
+        assert_eq!(slice.native_dsv_subresource(Tex2d, 6, 1, 4), None, "multisampled");
+        assert_eq!(slice.native_dsv_range(6, 1, 4), None, "multisampled");
         // 1D forms number 1 and 2.
         assert_eq!(explicit([53, 1, 0, 0, 0, 0]).native_dsv_subresource(Tex1d, 1, 1, 1), Some((0, 0)));
-        assert_eq!(explicit([53, 2, 0, 1, 1, 0]).native_dsv_range(2, 1, 1), Some((0, 1, 1)));
+        assert_eq!(explicit([53, 2, 0, 1, 1, 1]).native_dsv_range(2, 2, 1), Some((1, 1, 1)));
     }
 
     /// Work to run while `make_read` makes the textures of a read slot (the

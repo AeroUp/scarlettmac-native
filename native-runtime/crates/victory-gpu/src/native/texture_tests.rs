@@ -1256,8 +1256,9 @@ fn a_depth_array_slice_is_one_layer_and_clears_alone() {
     // The whole array, cleared through a null-description DSV, then slice 1 alone.
     crate::descriptor::create_dsv(std::ptr::null(), rt, std::ptr::null(), base_handle);
     crate::native::glue::clear_dsv(list, base_handle, 1, 1.0, 0, 0);
-    // D3D12_DSV_DIMENSION_TEXTURE2DARRAY is 4 (render-target views number it 5).
-    let slice = [53, 4, 0, 1, 1, 0];
+    // D3D12_DSV_DIMENSION_TEXTURE2DARRAY is 4 (render-target views number it 5), and the
+    // description is [format, view dimension, flags, mip, first slice, slice count].
+    let slice = [53, 4, 0, 0, 1, 1];
     crate::descriptor::create_dsv(std::ptr::null(), rt, &slice, handle);
     crate::native::glue::clear_dsv(list, handle, 1, 0.25, 0, 0);
 

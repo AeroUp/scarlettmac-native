@@ -2409,11 +2409,13 @@ mod tests {
                 for (view, count, rectangles, expected) in [
                     (Some([20, view_dimension, 0, 0, 0, 0]), 1, &rect as *const Rect, false),
                     (Some([20, view_dimension, 0, 0, 0, 0]), 1, null.cast(), false),
-                    (Some([20, view_dimension, 0, 1, 0, 0]), 0, null.cast(), false),
+                    // Mip 1 of a two-mip resource clears through a one-mip view (a multisampled
+                    // one has no view at all).
+                    (Some([20, view_dimension, 0, 1, 0, 0]), 0, null.cast(), supported),
                     // A one-layer array view of a one-layer resource names the same subresource
-                    // (cleared through a one-slice view); two layers of one do not exist.
-                    (Some([20, view_dimension + 1, 0, 0, 1, 1]), 0, null.cast(), supported),
-                    (Some([20, view_dimension + 1, 0, 0, 2, 0]), 0, null.cast(), false),
+                    // (cleared through a one-slice view); a second slice of one does not exist.
+                    (Some([20, view_dimension + 1, 0, 0, 0, 1]), 0, null.cast(), supported),
+                    (Some([20, view_dimension + 1, 0, 0, 1, 1]), 0, null.cast(), false),
                     (Some([20, 0, 0, 0, 0, 0]), 0, null.cast(), false),
                     (Some([20, view_dimension, 0, 0, 0, 0]), 0, &rect as *const Rect, supported),
                     (None, 0, null.cast(), supported),
