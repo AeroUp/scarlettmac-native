@@ -1044,3 +1044,25 @@ The fault itself is not attributed to reuse. A reused view is the object the old
 from the same parent texture or `Buffer`. The host hands out a `Buffer` (pool, wrap of title pages, page range
 over holes) only while it holds it as current, so every heap entry names the same memory as on the old path.
 The kept views only lengthen the life of view objects, inside their parent. World runs fault on `main` too.
+
+## The allocator: the title's heap and the host's (`host_posix::ucrt::heap`)
+
+The title's `malloc`/`free` is mimalloc, and a macOS build makes the same library what the host's
+`#[global_allocator]` allocates from (`victory_platform::alloc::CountingAlloc` forwards to
+`mimalloc::MiMalloc` under `cfg(target_os = "macos")`, installed by `apps/victory`), so a block either
+side allocated can be freed by either; libSystem's `malloc` stays for what macOS allocates itself. The
+counting wrapper stays installed, so the memory line's `rust_heap_mib` figures are still measured there.
+
+The live-bytes figure the memory line adds to the title's pools is summed from one counter per thread,
+not one shared atomic: each thread writes its own cache line with a load and a store, since under Rosetta
+an atomic read-modify-write is a handshake between the cores and the title allocates from every thread it
+has. A counter outlives its thread, so a block freed on another thread still nets out; it costs one cache
+line per thread that has ever allocated.
+
+Measured on an M5 Pro, x86-64 release, blocks of 16 B to 64 KiB mostly small, median of three: the
+title's `malloc`/`free`/`realloc` went from 92 to 29 ns/op on one thread and from 31 to 5.2 ns/op of wall
+time at eight (245 ns/op per thread before, so it did not scale at all), and the host's own `Vec`/`Box`
+churn from 254 to 130 ns/op on one thread, 36 to 22 at eight — the host figures for a bare `MiMalloc`,
+taken before the counting wrapper was put back over it, so the shipped allocator adds its two relaxed
+atomics per call to them. In three 300 s game runs the title reached its world 20 to 60 s sooner than
+without it, at the same frame rate.
