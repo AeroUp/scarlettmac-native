@@ -227,6 +227,9 @@ mod flow_tests;
 pub mod host;
 mod lockstep;
 mod lower;
+/// The refusal of a wave64 exchange in divergent code, which the per-lane fallback of a wave
+/// vote (`translate_with`) does not retry.
+pub use lower::DIVERGENT_EXCHANGE;
 mod mesh_size;
 mod rect;
 pub use rect::{rectangle_gs, right_angle};
