@@ -260,10 +260,11 @@ pub(crate) fn lower_graphics(parts: &Parts, guessed: bool) -> Result<Lowered, Sh
     // never needs them (a value that keeps one only in lanes or a half nothing reads) translates
     // as it did before they could be loaded, with no SV_Barycentrics input.
     let mut eager_barycentrics = false;
+    let facts = Facts::new(parts.p);
     loop {
         #[cfg(test)]
         PASSES.set(PASSES.get() + 1);
-        let mut lower = Lower::new(parts, &bad, console, guessed);
+        let mut lower = Lower::new(parts, &bad, &facts, console, guessed);
         lower.eager_image_dwords |= eager_image_dwords;
         lower.eager_barycentrics = eager_barycentrics;
         match lower.run() {
@@ -390,11 +391,62 @@ fn half_shift(width: u32) -> u32 {
 /// parameter and byte offset.
 type EntryAddress = (usize, u32);
 
+/// What every lowering pass of a program finds alike: facts of the program and its structure
+/// (`Parts`) alone, never of what a pass chose. They are made once, or by the first pass that
+/// asks, and the passes after it (`lower_graphics` tries again with more phis left out, often a
+/// dozen times for a large program) reuse them.
+struct Facts<'a> {
+    /// IR phi location by value.
+    phi_at: Map<Value, (usize, usize)>,
+    /// Block writing each value.
+    def_block: Map<Value, usize>,
+    /// The instruction writing each value ([`Lower::def_inst`]).
+    def_insts: Map<Value, &'a Inst>,
+    /// [`Lower::unneeded_edges`].
+    unneeded: std::cell::OnceCell<Set<(Value, usize)>>,
+    /// [`Lower::dead_on_edge`] by its arguments.
+    dead_on_edge: std::cell::RefCell<Map<(usize, usize, Reg), bool>>,
+    /// [`Lower::never_taken`] by its arguments.
+    never_taken: std::cell::RefCell<Map<(usize, usize), bool>>,
+}
+
+impl<'a> Facts<'a> {
+    fn new(p: &'a Program) -> Self {
+        let mut phi_at = Map::default();
+        for (b, block) in p.blocks.iter().enumerate() {
+            for (i, phi) in block.phis.iter().enumerate() {
+                phi_at.insert(phi.value, (b, i));
+            }
+        }
+        Facts {
+            phi_at,
+            def_block: p
+                .blocks
+                .iter()
+                .enumerate()
+                .flat_map(|(b, block)| {
+                    block
+                        .insts
+                        .iter()
+                        .flat_map(move |i| i.writes.iter().map(move |w| (w.1, b)))
+                        .chain(block.phis.iter().map(move |phi| (phi.value, b)))
+                })
+                .collect(),
+            def_insts: def_insts(p),
+            unneeded: std::cell::OnceCell::new(),
+            dead_on_edge: std::cell::RefCell::default(),
+            never_taken: std::cell::RefCell::default(),
+        }
+    }
+}
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
     guessed: bool,
     bad: &'a HashMap<Value, Why>,
+    /// Shared with the program's other passes.
+    facts: &'a Facts<'a>,
     lane_fail: Map<Value, Why>,
     vals: Map<Value, Val>,
     /// VGPR values written under a lane guard, by value ([`Guarded`]): what a run of lane-local
@@ -426,12 +478,10 @@ struct Lower<'a> {
     cur: usize,
     bools: Map<(usize, Bool), V>,
     lane_bits: Map<Value, V>,
-    /// IR phi location by value.
-    phi_at: Map<Value, (usize, usize)>,
+    /// IR phi location by value ([`Facts::phi_at`]).
+    phi_at: &'a Map<Value, (usize, usize)>,
     mask_phis: Map<Value, V>,
     pending_masks: Vec<(V, usize, usize)>,
-    /// [`Lower::unneeded_edges`], made at the first join that asks.
-    unneeded: std::cell::OnceCell<Set<(Value, usize)>>,
     /// [`Lower::load_use`], made at the first descriptor load read as data.
     load_uses: std::cell::OnceCell<Map<Site, (Site, u8)>>,
     data_phis: Vec<(V, usize, usize)>,
@@ -546,11 +596,11 @@ struct Lower<'a> {
     /// own value as a number (an opaque mask keyed by a dword it shares
     /// with another) would otherwise recurse until the stack overflows.
     balloting: Set<Value>,
-    /// Block writing each value.
-    def_block: Map<Value, usize>,
+    /// Block writing each value ([`Facts::def_block`]).
+    def_block: &'a Map<Value, usize>,
     /// The instruction writing each value ([`Lower::def_inst`]), found once rather than by a
     /// scan of its block at every look-up.
-    def_insts: Map<Value, &'a Inst>,
+    def_insts: &'a Map<Value, &'a Inst>,
     /// IR block being lowered.
     cur_ir: usize,
     /// Whole-wave sections by block and start index.
@@ -1124,14 +1174,14 @@ impl<'a> InterpUses<'a> {
 }
 
 impl<'a> Lower<'a> {
-    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>, console: bool, guessed: bool) -> Self {
+    fn new(
+        x: &'a Parts<'a>,
+        bad: &'a HashMap<Value, Why>,
+        facts: &'a Facts<'a>,
+        console: bool,
+        guessed: bool,
+    ) -> Self {
         let p = x.p;
-        let mut phi_at = Map::default();
-        for (b, block) in p.blocks.iter().enumerate() {
-            for (i, phi) in block.phis.iter().enumerate() {
-                phi_at.insert(phi.value, (b, i));
-            }
-        }
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
@@ -1308,6 +1358,7 @@ impl<'a> Lower<'a> {
             x,
             guessed,
             bad,
+            facts,
             lane_fail: Map::default(),
             vals: Map::default(),
             guarded: Map::default(),
@@ -1323,10 +1374,9 @@ impl<'a> Lower<'a> {
             cur: 0,
             bools: Map::default(),
             lane_bits: Map::default(),
-            phi_at,
+            phi_at: &facts.phi_at,
             mask_phis: Map::default(),
             pending_masks: Vec::new(),
-            unneeded: std::cell::OnceCell::new(),
             load_uses: std::cell::OnceCell::new(),
             data_phis: Vec::new(),
             spill_phis: Map::default(),
@@ -1388,19 +1438,8 @@ impl<'a> Lower<'a> {
             uniform_scc: Map::default(),
             uniform_bits: Map::default(),
             balloting: Set::default(),
-            def_block: p
-                .blocks
-                .iter()
-                .enumerate()
-                .flat_map(|(b, block)| {
-                    block
-                        .insts
-                        .iter()
-                        .flat_map(move |i| i.writes.iter().map(move |w| (w.1, b)))
-                        .chain(block.phis.iter().map(move |phi| (phi.value, b)))
-                })
-                .collect(),
-            def_insts: def_insts(p),
+            def_block: &facts.def_block,
+            def_insts: &facts.def_insts,
             cur_ir: 0,
             sections: HashMap::new(),
             section_out: Set::default(),
@@ -3135,10 +3174,7 @@ impl<'a> Lower<'a> {
         if self.x.native.wave64
             && !self.phi_at.contains_key(&v)
             && let Some(&b) = self.def_block.get(&v)
-            && let Some(inst) = self.x.p.blocks[b]
-                .insts
-                .iter()
-                .find(|i| i.writes.iter().any(|w| w.1 == v))
+            && let Some(inst) = self.def_inst(v)
             && let Fields::Sop {
                 dst: Some(Operand::Scalar { code, dwords: 1 }),
                 ..
@@ -3160,11 +3196,7 @@ impl<'a> Lower<'a> {
         // a later partial 32-bit update `(lo1, hi0)` overwriting `st.highs[&hi0]` does not clobber
         // `hi0`'s lookup.
         let (lo, high) = if self.x.native.wave64
-            && let Some(&b) = self.def_block.get(&v)
-            && let Some(inst) = self.x.p.blocks[b]
-                .insts
-                .iter()
-                .find(|i| i.writes.iter().any(|w| w.1 == v))
+            && let Some(inst) = self.def_inst(v)
             && let [(_, w_lo), (Reg::S(_), w_hi), ..] = inst.writes.as_slice()
             && *w_hi == v
             && self.x.st.masks.contains_key(w_lo)
@@ -3707,11 +3739,7 @@ impl<'a> Lower<'a> {
             return self.mask_phi_number(lo, b, i);
         }
         let &b = self.def_block.get(&lo).ok_or(INPUT)?;
-        let inst = p.blocks[b]
-            .insts
-            .iter()
-            .find(|i| i.writes.iter().any(|w| w.1 == lo))
-            .ok_or(INPUT)?;
+        let inst = self.def_inst(lo).ok_or(INPUT)?;
         let Fields::Sop {
             dst: Some(Operand::Scalar { code, .. }),
             src,
@@ -4800,10 +4828,7 @@ impl<'a> Lower<'a> {
                 .map(|q| q.value);
         }
         let b = *self.def_block.get(&lo)?;
-        let inst = p.blocks[b]
-            .insts
-            .iter()
-            .find(|i| i.writes.iter().any(|w| w.1 == lo))?;
+        let inst = self.def_inst(lo)?;
         let &(reg, _) = inst.writes.iter().find(|w| w.1 == lo)?;
         let hreg = pick(reg)?;
         if let Some(hi) = inst.write(hreg) {
@@ -12591,7 +12616,7 @@ impl<'a> Lower<'a> {
     /// the set itself (a register the console compiler reuses on a path those lanes skip, as a
     /// nested if's else part writes it again before any read; a loop passing it round).
     fn unneeded_edges(&self) -> &Set<(Value, usize)> {
-        self.unneeded.get_or_init(|| {
+        self.facts.unneeded.get_or_init(|| {
             let (p, st) = (self.x.p, self.x.st);
             let mut reads: Map<Value, Vec<(usize, usize)>> = Map::default();
             let mut uses: Map<Value, Vec<(usize, usize, usize)>> = Map::default();
@@ -12829,7 +12854,12 @@ impl<'a> Lower<'a> {
 
     /// Whether no lane goes from IR block `q` to `b`.
     fn never_taken(&self, q: usize, b: usize) -> bool {
-        !self.x.st.bools.meet(&self.lane_edge(q, b))
+        let known = self.facts.never_taken.borrow().get(&(q, b)).copied();
+        known.unwrap_or_else(|| {
+            let never = !self.x.st.bools.meet(&self.lane_edge(q, b));
+            self.facts.never_taken.borrow_mut().insert((q, b), never);
+            never
+        })
     }
 
     /// Whether, at a per-lane join `b` of a lane mask whose register holds
@@ -14438,7 +14468,7 @@ impl<'a> Lower<'a> {
         // the constant) is no offset; any other makes `off` computed, which
         // the typed store below refuses.
         let so = so.filter(|_| {
-            !(typed && store && self.konst_operand(&HashMap::new(), inst, soffset) == Some(0))
+            !(typed && store && self.konst_operand(&Map::default(), inst, soffset) == Some(0))
         });
         let src = self
             .descriptors
@@ -15549,23 +15579,36 @@ impl<'a> Lower<'a> {
     /// if (f) use(x)`, with `f` 0 on the other path), where the register
     /// that holds `x` holds a stale value, often a lane mask, on that path.
     fn dead_on_edge(&self, b: usize, n: usize, reg: Reg) -> bool {
+        let known = self.facts.dead_on_edge.borrow().get(&(b, n, reg)).copied();
+        known.unwrap_or_else(|| {
+            let dead = self.walk_dead_on_edge(b, n, reg);
+            self.facts.dead_on_edge.borrow_mut().insert((b, n, reg), dead);
+            dead
+        })
+    }
+
+    /// [`Self::dead_on_edge`], worked out.
+    fn walk_dead_on_edge(&self, b: usize, n: usize, reg: Reg) -> bool {
         let p = self.x.p;
         let st = self.x.st;
         // Values computed from the stale one on some path followed.
-        let mut tainted = HashSet::new();
-        let mut work = vec![(b, n, HashMap::new(), BTreeSet::from([reg]))];
+        let mut tainted = Set::default();
+        let mut work = vec![(b, n, Map::default(), BTreeSet::from([reg]))];
         // Per block reached and registers holding tainted values on entry:
         // the phi values known there, over the paths so far.
-        let mut at: HashMap<(usize, BTreeSet<Reg>), HashMap<Value, u32>> = HashMap::new();
+        let mut at: Map<(usize, BTreeSet<Reg>), Map<Value, u32>> = Map::default();
         let mut visits = 0;
+        let mut known = Vec::new();
         while let Some((b, n, mut env, mut regs)) = work.pop() {
             let block = &p.blocks[b];
-            let known: Vec<_> = block
-                .phis
-                .iter()
-                .map(|phi| (phi.value, self.konst(&env, phi.args[n])))
-                .collect();
-            for (v, k) in known {
+            known.clear();
+            known.extend(
+                block
+                    .phis
+                    .iter()
+                    .map(|phi| (phi.value, self.konst(&env, phi.args[n]))),
+            );
+            for &(v, k) in &known {
                 match k {
                     Some(k) => env.insert(v, k),
                     None => env.remove(&v),
@@ -15578,15 +15621,15 @@ impl<'a> Lower<'a> {
             }
             let key = (b, regs.clone());
             if let Some(old) = at.get(&key) {
-                let agreed: HashMap<Value, u32> = old
+                // Nothing new known on this path: the walk from here was made.
+                if old.iter().all(|(v, k)| env.get(v) == Some(k)) {
+                    continue;
+                }
+                env = old
                     .iter()
                     .filter(|&(v, k)| env.get(v) == Some(k))
                     .map(|(&v, &k)| (v, k))
                     .collect();
-                if agreed.len() == old.len() {
-                    continue;
-                }
-                env = agreed;
             }
             at.insert(key, env.clone());
             visits += 1;
@@ -15655,7 +15698,7 @@ impl<'a> Lower<'a> {
                     taken,
                     not_taken,
                 } => {
-                    let (no, yes) = self.can_be(when, &env, &mut HashMap::new());
+                    let (no, yes) = self.can_be(when, &env, &mut Map::default());
                     !(no && yes && self.touches(when, &env, &tainted))
                         && (!yes || go(taken, env.clone(), regs.clone()))
                         && (!no || go(not_taken, env, regs))
@@ -15670,9 +15713,9 @@ impl<'a> Lower<'a> {
 
     /// Whether deciding `b`, given the values in `env`, may test an atom
     /// of a `tainted` value.
-    fn touches(&self, b: Bool, env: &HashMap<Value, u32>, tainted: &HashSet<Value>) -> bool {
+    fn touches(&self, b: Bool, env: &Map<Value, u32>, tainted: &Set<Value>) -> bool {
         let mut stack = vec![b];
-        let mut seen = HashSet::new();
+        let mut seen = Set::default();
         while let Some(b) = stack.pop() {
             let Some((atom, lo, hi)) = self.x.st.bools.node(b) else {
                 continue;
@@ -15706,7 +15749,7 @@ impl<'a> Lower<'a> {
 
     /// The lane's bit of the lane mask joined at phi `v` (an [`Atom::Phi`]), where `env` holds
     /// the mask none or all lanes: both dwords' phis for a Wave64 program.
-    fn joined_mask(&self, env: &HashMap<Value, u32>, v: Value) -> Option<bool> {
+    fn joined_mask(&self, env: &Map<Value, u32>, v: Value) -> Option<bool> {
         let &(b, i) = self.phi_at.get(&v)?;
         let phis = &self.x.p.blocks[b].phis;
         let Reg::S(c) = phis[i].reg else { return None };
@@ -15731,8 +15774,8 @@ impl<'a> Lower<'a> {
     fn can_be(
         &self,
         b: Bool,
-        env: &HashMap<Value, u32>,
-        memo: &mut HashMap<Bool, (bool, bool)>,
+        env: &Map<Value, u32>,
+        memo: &mut Map<Bool, (bool, bool)>,
     ) -> (bool, bool) {
         if b == Bool::TRUE || b == Bool::FALSE {
             return (b == Bool::FALSE, b == Bool::TRUE);
@@ -15985,7 +16028,7 @@ impl<'a> Lower<'a> {
     }
 
     /// The constant `v` holds, `env` giving phi values: moves of constants.
-    fn konst(&self, env: &HashMap<Value, u32>, v: Value) -> Option<u32> {
+    fn konst(&self, env: &Map<Value, u32>, v: Value) -> Option<u32> {
         if let Some(&k) = env.get(&v) {
             return Some(k);
         }
@@ -16044,7 +16087,7 @@ impl<'a> Lower<'a> {
         self.konst_operand(env, inst, op)
     }
 
-    fn konst_operand(&self, env: &HashMap<Value, u32>, inst: &Inst, op: &Operand) -> Option<u32> {
+    fn konst_operand(&self, env: &Map<Value, u32>, inst: &Inst, op: &Operand) -> Option<u32> {
         match *op {
             Operand::Const(c) => crate::resource::inline(c),
             Operand::Literal(x) => Some(x),
@@ -16058,7 +16101,7 @@ impl<'a> Lower<'a> {
 
     /// The lane's bit of the 32-bit integer compare writing `v` (a VALU
     /// result before EXEC masking, or SCC), when its operands are constants.
-    fn compared(&self, env: &HashMap<Value, u32>, v: Value) -> Option<bool> {
+    fn compared(&self, env: &Map<Value, u32>, v: Value) -> Option<bool> {
         let inst = self.def_inst(v)?;
         let name = inst.name();
         let rest = ["v_cmpx_", "v_cmp_", "s_cmp_"]
@@ -18024,6 +18067,110 @@ mod tests {
         };
         let direct = [&words[..2], &words[9..]].concat();
         assert_eq!(refusal(&words), refusal(&direct));
+    }
+
+    /// What a pass leaves in [`super::Facts`] for the passes after it is what a pass working it
+    /// out alone finds, whatever the later pass chose (console lanes, phis given up on): those
+    /// facts depend on the program only. Both answers of `dead_on_edge` come up: the stale
+    /// timestamp's edge is dead while the flag guards its read, live once the flag is set on
+    /// both paths.
+    #[test]
+    fn facts_shared_between_passes_are_what_a_pass_alone_finds() {
+        let words = |flag: u32| {
+            [
+                0xF490_0180,
+                0,           // s_memtime s[6:7]
+                flag,        // v_mov_b32 v1, 0 (or -1)
+                0xBF06_8000, // s_cmp_eq_u32 s0, 0
+                0xBF85_0002, // s_cbranch_scc1 -> join
+                0xBE86_0385, // s_mov_b32 s6, 5
+                0x7E02_02C1, // v_mov_b32 v1, -1
+                0x7D84_02C1, // join: v_cmp_eq_u32 vcc_lo, -1, v1
+                0xBF86_0003, // s_cbranch_vccz -> end
+                0xBF07_8006, // s_cmp_lg_u32 s6, 0
+                0xBF85_0001, // s_cbranch_scc1 -> end
+                0xBE84_0380, // s_mov_b32 s4, 0
+                S_ENDPGM,
+            ]
+        };
+        let mut dead_seen = std::collections::BTreeSet::new();
+        for flag in [0x7E02_0280, 0x7E02_02C1] {
+            let code: Vec<u8> = words(flag).iter().flat_map(|w| w.to_le_bytes()).collect();
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 256,
+                layout: vec![],
+                used: vec![],
+                io: StageIo::Cs(ComputeIo { rsrc2: 3 << 7, threads: [1, 1, 1], float_mode: None }),
+                code,
+            };
+            let p = ir::build(&native.code, false, 256).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            let parts = Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: vec![],
+                outputs: vec![],
+                prims: vec![],
+                mesh_stride: 0,
+                atomic_locks: false,
+                bias_as_gradients: false,
+                narrow_waves: false,
+                wave32_host: false,
+                zero_copy_memory: false,
+                rect_list: false,
+                copy_params: [0; 32],
+                view_marks: false,
+            };
+            // Every phi's every edge: (block, edge, register, predecessor).
+            let edges: Vec<_> = p
+                .blocks
+                .iter()
+                .enumerate()
+                .flat_map(|(b, block)| {
+                    block.phis.iter().flat_map(move |phi| {
+                        block.preds.iter().enumerate().map(move |(n, &q)| (b, n, phi.reg, q))
+                    })
+                })
+                .collect();
+            assert!(edges.len() >= 4, "{} phi edges", edges.len());
+            let shared = super::Facts::new(&p);
+            let none = std::collections::HashMap::new();
+            let first = super::Lower::new(&parts, &none, &shared, false, false);
+            let found: Vec<_> = edges
+                .iter()
+                .map(|&(b, n, reg, q)| (first.dead_on_edge(b, n, reg), first.never_taken(q, b)))
+                .collect();
+            let unneeded = first.unneeded_edges().clone();
+            drop(first);
+            let given_up = edges.iter().map(|&(b, ..)| (p.blocks[b].phis[0].value, "given up"));
+            let given_up: std::collections::HashMap<_, _> = given_up.collect();
+            let later = super::Lower::new(&parts, &given_up, &shared, true, false);
+            let alone = super::Facts::new(&p);
+            let alone = super::Lower::new(&parts, &given_up, &alone, true, false);
+            for (&(b, n, reg, q), &(dead, never)) in edges.iter().zip(&found) {
+                assert_eq!(later.dead_on_edge(b, n, reg), dead, "block {b} edge {n} {reg:?}");
+                assert_eq!(alone.walk_dead_on_edge(b, n, reg), dead, "block {b} edge {n} {reg:?}");
+                assert_eq!(later.never_taken(q, b), never, "edge {q} -> {b}");
+                assert_eq!(!st.bools.meet(&alone.lane_edge(q, b)), never, "edge {q} -> {b}");
+                if reg == ir::Reg::S(6) {
+                    dead_seen.insert(dead);
+                }
+            }
+            assert_eq!(*later.unneeded_edges(), unneeded);
+            assert_eq!(*alone.unneeded_edges(), unneeded);
+            // Each fact was worked out once, by the first pass.
+            let distinct: std::collections::HashSet<_> =
+                edges.iter().map(|&(b, n, reg, _)| (b, n, reg)).collect();
+            assert_eq!(shared.dead_on_edge.borrow().len(), distinct.len());
+        }
+        assert_eq!(dead_seen.into_iter().collect::<Vec<_>>(), [false, true], "s6's edges");
     }
 
     #[test]
