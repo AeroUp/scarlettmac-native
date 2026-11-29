@@ -757,6 +757,7 @@ fn fmad_probe() -> Result<HostShader, crate::ShaderError> {
         rect_list: false,
         copy_params: [0; 32],
         refuse_unknown_kept_lanes: false,
+        pair_spin_probe: None,
         view_marks: false,
     })?;
     Ok(HostShader {

@@ -11,13 +11,19 @@
 //! programs mix branches that skip on EXEC, else arms, loops whose lanes leave at different
 //! iterations, votes as branches, ballots and EXEC counts read as data, lane reads, stores and
 //! atomics, with conditions on the thread's id in the group or on data, so the console waves of
-//! a group take different ways. Skipped without the Metal Shader Converter.
+//! a group take different ways; with [`random_with`]'s `more`, also branches on SCC of a mask
+//! operation and on a first-lane read's bit, `v_cmpx`, loops left on SCC and whole-wave reads.
+//! Every run reads back the pair barriers' probe (`Options::pair_spin_probe`) and wants no thread
+//! that gave up waiting for its partner. Loops with exchanges in groups of several console waves
+//! are refused (`PAIR_LOOP`). Skipped without the Metal Shader Converter.
 
-use super::addr_tests::{CANARY, Fixture, VA_A, dispatch, halves, title, try_translate_wave};
+use super::addr_tests::{CANARY, Fixture, VA_A, halves, title, try_translate_wave};
+use crate::native::list::NativeList;
 use crate::native::shaders;
-use crate::native::title::Title;
+use crate::native::title::{Pipe, Title};
 use std::collections::BTreeMap;
 use victory_metal::metal::Metal;
+use victory_shader::emit::Options;
 
 /// Pool offset of `dst` (`s[2:3]`), at `VA_A + 0x4_0000`.
 const DST: usize = 0x6_0000;
@@ -29,6 +35,10 @@ const ATOMIC: u32 = 0x7F00;
 const WORDS: usize = 0x8000 / 4;
 /// Store sites a program may have (each `4 * threads` bytes from `SITES`, below `ATOMIC`).
 const MAX_SITES: u32 = 20;
+/// Pool offset of the pair barriers' probe (`Options::pair_spin_probe`), at `VA_A + 0x4_8000`
+/// past `dst`'s words: the threads that went on without their partner, the threads through a
+/// pair barrier, the most tries a wait took.
+const PROBE: usize = 0x6_8000;
 
 const EXEC: u32 = 126;
 const VCC: u32 = 106;
@@ -96,6 +106,22 @@ enum Node {
     ReadLane { src: u32, lane: u32, dst: u32 },
     /// `v_readfirstlane_b32 s21, v[src]; v_mov_b32 v[dst], s21`.
     ReadFirst { src: u32, dst: u32 },
+    /// A compare, `s_and_saveexec_b64` and `s_cbranch_scc0` over the arm on that SCC (EXEC
+    /// left empty), then `s_or_b64 exec, exec, saved`.
+    SccIf { cmp: Cmp, then: Vec<Node> },
+    /// [`Node::Loop`] whose back edge is `s_cbranch_scc1` on the SCC of `s_andn2_b64 exec,
+    /// exec, vcc`.
+    SccLoop { k: u32, add: u32, body: Vec<Node> },
+    /// `v_readfirstlane_b32 s21, v[src]; s_bitcmp1_b32 s21, 0; s_cbranch_scc0` over the body.
+    FirstBit { src: u32, body: Vec<Node> },
+    /// `v_cmpx`, `s_cbranch_execz` over the arm, EXEC restored from its copy.
+    Cmpx { cmp: Cmp, then: Vec<Node> },
+    /// A scalar loop of `n` trips: `s_mov_b32 s[24 + depth], n`, the body, `s_sub_u32`,
+    /// `s_cmp_lg_u32 .., 0`, `s_cbranch_scc1` back.
+    Counted { n: u32, body: Vec<Node> },
+    /// Whole-wave mode: `s_or_saveexec_b64 saved, -1; v_readlane_b32 s20, v[src], 63`, EXEC
+    /// restored, then `v_mov_b32 v[dst], s20`.
+    Whole { src: u32, dst: u32 },
 }
 
 // ---- encoding (GFX10, wave64) ----
@@ -246,6 +272,69 @@ impl Asm {
             &Node::ReadFirst { src, dst } => {
                 self.vop1(0x02, 21, 256 + src);
                 self.vop1(0x01, dst, 21);
+            }
+            Node::SccIf { cmp, then } => {
+                self.vopc(*cmp);
+                self.sop1(AND_SAVEEXEC, saved, VCC);
+                let over = self.branch(4); // s_cbranch_scc0
+                self.nodes(then, depth + 1);
+                self.land(over);
+                self.sop2(OR, EXEC, EXEC, saved);
+            }
+            Node::SccLoop { k, add, body } => {
+                let (count, limit) = (10 + k, 12 + k);
+                self.vop2(0x25, limit, Src::K(*add), 0);
+                self.vop2(0x1B, limit, Src::K(3), limit);
+                self.vop2(0x25, limit, Src::K(1), limit);
+                self.vop1(0x01, count, 128);
+                self.sop1(MOV, saved, EXEC);
+                let head = self.w.len();
+                self.nodes(body, depth + 1);
+                self.vop2(0x25, count, Src::K(1), count);
+                self.w.push(0x7C00_0000 | 0xC3 << 17 | count << 9 | (256 + limit));
+                self.sop2(ANDN2, EXEC, EXEC, VCC);
+                let back = self.branch(5); // s_cbranch_scc1
+                self.w[back] |= (head as i32 - back as i32 - 1) as u32 & 0xFFFF;
+                self.sop2(OR, EXEC, EXEC, saved);
+            }
+            Node::FirstBit { src, body } => {
+                self.vop1(0x02, 21, 256 + src); // v_readfirstlane_b32 s21
+                self.w.push(0xBF0D_8015); // s_bitcmp1_b32 s21, 0
+                let over = self.branch(4); // s_cbranch_scc0
+                self.nodes(body, depth + 1);
+                self.land(over);
+            }
+            Node::Cmpx { cmp, then } => {
+                self.sop1(MOV, saved, EXEC);
+                let (op, src0, src1) = *cmp;
+                let op = match op {
+                    CmpOp::Lt => 0xD1,
+                    CmpOp::Eq => 0xD2,
+                    CmpOp::Gt => 0xD4,
+                };
+                self.w.push(0x7C00_0000 | op << 17 | src1 << 9 | src9(src0));
+                self.literal(src0);
+                let over = self.branch(8); // s_cbranch_execz
+                self.nodes(then, depth + 1);
+                self.land(over);
+                self.sop1(MOV, EXEC, saved);
+            }
+            Node::Counted { n, body } => {
+                let c = 24 + depth;
+                self.sop1(0x03, c, 255); // s_mov_b32 c, n
+                self.w.push(*n);
+                let head = self.w.len();
+                self.nodes(body, depth + 1);
+                self.sop2(0x01, c, c, 0x81); // s_sub_u32 c, c, 1
+                self.w.push(0xBF07_8000 | c); // s_cmp_lg_u32 c, 0
+                let back = self.branch(5); // s_cbranch_scc1
+                self.w[back] |= (head as i32 - back as i32 - 1) as u32 & 0xFFFF;
+            }
+            &Node::Whole { src, dst } => {
+                self.sop1(0x25, saved, 0xC1); // s_or_saveexec_b64 saved, -1
+                self.w.extend([0xD760_0014, (256 + src) | (128 + 63) << 9]);
+                self.sop1(MOV, EXEC, saved);
+                self.vop1(0x01, dst, 20);
             }
         }
     }
@@ -448,6 +537,38 @@ impl Wave<'_> {
                     let s = self.v[src as usize][first as usize];
                     self.broadcast(dst, s);
                 }
+                Node::SccIf { cmp, then } | Node::Cmpx { cmp, then } => {
+                    // `v_cmpx` writes EXEC alone, not VCC.
+                    let vcc = self.vcc;
+                    self.cmp(*cmp);
+                    let saved = self.exec;
+                    self.exec = saved & self.vcc;
+                    if matches!(n, Node::Cmpx { .. }) {
+                        self.vcc = vcc;
+                    }
+                    if self.exec != 0 {
+                        self.run(then);
+                    }
+                    self.exec = saved;
+                }
+                Node::SccLoop { k, add, body } => {
+                    self.run(&[Node::Loop { k: *k, add: *add, body: body.clone() }]);
+                }
+                Node::Counted { n, body } => {
+                    for _ in 0..*n {
+                        self.run(body);
+                    }
+                }
+                Node::FirstBit { src, body } => {
+                    let first = if self.exec == 0 { 0 } else { self.exec.trailing_zeros() };
+                    if self.v[*src as usize][first as usize] & 1 != 0 {
+                        self.run(body);
+                    }
+                }
+                &Node::Whole { src, dst } => {
+                    let s = self.v[src as usize][63];
+                    self.broadcast(dst, s);
+                }
             }
         }
     }
@@ -468,22 +589,41 @@ impl Gpu {
     }
 
     /// `nodes` run on the GPU as one group of `threads`: the words of `dst` the program wrote
-    /// (by byte offset), or why the translation refused it.
+    /// (by byte offset), or why the translation refused it. No thread went on from a pair
+    /// barrier without its partner ([`Gpu::probe`]).
     fn run(&mut self, nodes: &[Node], threads: u32) -> Result<BTreeMap<u32, u32>, String> {
-        let words = assemble(nodes, threads);
-        let cs = try_translate_wave(&words, 5, 0, threads, true, shaders::options())
-            .map_err(|e| e.to_string())?;
-        self.f.put(DST, &[CANARY; WORDS]);
-        // The atomic's dword starts at 0.
-        self.f.put(DST + ATOMIC as usize, &[0u32]);
-        let [c, d] = halves(VA_A + 0x4_0000);
-        dispatch(&mut self.t, &cs, &[0, 0, c, d, 0], false);
-        assert_eq!(self.t.shaders.refusals(), 0, "{:?}", self.t.shaders.refused);
+        let [missed, ..] = self.probe(nodes, threads, 1)?;
+        assert_eq!(missed, 0, "threads that gave up waiting for their partner: {nodes:?}");
         let got = self.f.get(DST, WORDS);
         Ok((0..WORDS as u32)
             .map(|i| (i * 4, got[i as usize]))
             .filter(|&(at, x)| x != CANARY || at == ATOMIC)
             .collect())
+    }
+
+    /// `nodes` run on the GPU as `groups` groups of `threads` (all writing the same words), with
+    /// the pair barriers' probe (`Options::pair_spin_probe`): the threads that went on without
+    /// their partner, the threads through a pair barrier, and the most tries a wait took.
+    fn probe(&mut self, nodes: &[Node], threads: u32, groups: u32) -> Result<[u32; 3], String> {
+        let words = assemble(nodes, threads);
+        let options = Options { pair_spin_probe: Some(VA_A + 0x4_8000), ..shaders::options() };
+        let cs = try_translate_wave(&words, 5, 0, threads, true, options).map_err(|e| e.to_string())?;
+        self.f.put(DST, &[CANARY; WORDS]);
+        // The atomic's dword starts at 0, and so do the probe's.
+        self.f.put(DST + ATOMIC as usize, &[0u32]);
+        self.f.put(PROBE, &[0u32; 3]);
+        let Pipe::Compute(pso) = self.t.compute_pipe(&cs, "crosslane") else {
+            panic!("not made: {:?}", self.t.shaders)
+        };
+        assert_eq!(self.t.shaders.refusals(), 0, "{:?}", self.t.shaders.refused);
+        let [c, d] = halves(VA_A + 0x4_0000);
+        let mut l = NativeList::default();
+        l.set_compute_pipeline(&pso);
+        l.set_compute_root_constants(0, &[0, 0, c, d, 0]);
+        l.dispatch(groups, 1, 1).unwrap();
+        super::run(&self.t.host, &[&l]);
+        let p = self.f.get(PROBE, 3);
+        Ok([p[0], p[1], p[2]])
     }
 
     /// [`Gpu::run`] against [`model`]: why the translation refused it, or a panic on the first
@@ -545,10 +685,12 @@ fn a_lane_read_in_one_console_wave_of_a_group_reads_across_its_halves() {
 }
 
 #[test]
-fn console_waves_of_a_group_go_round_a_loop_with_lane_reads_apart() {
+fn console_waves_of_a_group_going_round_a_loop_with_lane_reads_are_refused() {
     // Each console wave goes round as often as its slowest lane (`1 + (thread + 1) % 4`) only
     // where its own threads are on; in a group of four waves, the first two skip the loop for
-    // threads below 100 and above 180: the waves meet different numbers of exchanges.
+    // threads below 100 and above 180. Lockstep would sync each wave's halves twice per lane
+    // read or ballot on every trip (`PAIR_LOOP`): a loop of light or ray steps then took seconds
+    // (#48's game runs). One console wave alone still runs, with group barriers.
     let Some(mut g) = Gpu::new() else { return };
     let body = vec![
         Node::ReadLane { src: 1, lane: 50, dst: 2 },
@@ -560,7 +702,69 @@ fn console_waves_of_a_group_go_round_a_loop_with_lane_reads_apart() {
         (CmpOp::Lt, Src::L(100), 0),
         vec![skip_if(below(181), vec![Node::Loop { k: 0, add: 1, body }]), Node::Store(1, 0)],
     )];
-    g.check(&p, 256).unwrap();
+    let why = g.run(&p, 256).expect_err("refused");
+    assert!(why.contains(PAIR_LOOP), "{why}");
+    // One console wave: group barriers, as before.
+    let Node::If { then, .. } = &p[0] else { unreachable!() };
+    let Node::If { then: lp, .. } = &then[0] else { unreachable!() };
+    g.check(&[skip_if(below(40), lp.clone()), Node::Store(1, 0)], 64).unwrap();
+}
+
+/// `victory_shader`'s `PAIR_LOOP`.
+const PAIR_LOOP: &str = "a cross-lane operation between host waves in a loop of a group of several console waves";
+
+#[test]
+fn a_scalar_loop_of_exchanges_in_a_group_of_waves_is_refused_not_run_for_seconds() {
+    // Light by light (a scalar loop over a mask's bits), step by step: 32 x 64 trips of a ballot
+    // and a first-lane read, in a group of two console waves (`fa229615e5c05580`'s shape, which
+    // syncs its halves 20 to 30 times a trip). Before `PAIR_LOOP`, 2,700 such groups took some
+    // 300 ms on an M4 Max, at about two pair barriers a trip.
+    let Some(mut g) = Gpu::new() else { return };
+    let body = vec![
+        skip_if(below(50), vec![Node::Valu(BinOp::Add, 1, Src::K(1), 1)]),
+        Node::Ballot { cmp: (CmpOp::Lt, Src::V(2), 3), lo: 4, hi: 5 },
+        Node::ReadFirst { src: 1, dst: 6 },
+        Node::Valu(BinOp::Xor, 2, Src::V(4), 2),
+    ];
+    let p = [skip_if(
+        below(100),
+        vec![
+            Node::ReadLane { src: 1, lane: 3, dst: 2 },
+            Node::Counted { n: 32, body: vec![Node::Counted { n: 64, body }] },
+        ],
+    )];
+    let why = g.probe(&p, 128, 2700).expect_err("refused");
+    assert!(why.contains(PAIR_LOOP), "{why}");
+}
+
+#[test]
+fn pair_barriers_never_give_up_waiting_over_many_groups() {
+    // 1,000 groups of each targeted program and of random ones: every thread passes every pair
+    // barrier with its partner there, none at the bound (`PAIR_SPINS`), and the barriers met
+    // are the ones the program has (`Options::pair_spin_probe`).
+    let Some(mut g) = Gpu::new() else { return };
+    let read = vec![
+        Node::ReadLane { src: 1, lane: 35, dst: 2 },
+        Node::Ballot { cmp: (CmpOp::Lt, Src::K(20), 0), lo: 3, hi: 4 },
+        Node::Count { dst: 5 },
+    ];
+    // Threads 0..39 of 256: all 256 meet the two of the EXEC skip's ballot, the first console
+    // wave's 64 the lane read's two and the ballot's two (the count is of EXEC's ballot).
+    let [missed, passed, _] = g.probe(&[skip_if(below(40), read)], 256, 1000).unwrap();
+    assert_eq!((missed, passed), (0, 1000 * (256 * 2 + 64 * 4)));
+    let mut ran = 0;
+    for seed in 0..programs() / 4 {
+        let threads = [128, 192, 256, 96, 160][seed as usize % 5];
+        let p = random_with(seed, threads, true);
+        match g.probe(&p, threads, 1000) {
+            Ok([missed, passed, _]) => {
+                assert_eq!(missed, 0, "seed {seed}: {passed} passes");
+                ran += 1;
+            }
+            Err(why) => assert!(why.contains(PAIR_LOOP) && looped(&p), "seed {seed}: {why}"),
+        }
+    }
+    assert!(ran > 0);
 }
 
 #[test]
@@ -637,6 +841,8 @@ struct Gen {
     threads: u32,
     sites: u32,
     loops: u32,
+    /// Also the branches on SCC, `v_cmpx` and whole-wave reads.
+    more: bool,
 }
 
 impl Gen {
@@ -673,6 +879,17 @@ impl Gen {
                 Node::Loop { k, add, body: self.body(depth + 1) }
             }
             22..=26 if depth < 3 => Node::Vote { cmp: self.cmp(), body: self.body(depth + 1) },
+            70..=73 if depth < 3 && self.more => Node::SccIf { cmp: self.cmp(), then: self.body(depth + 1) },
+            74..=76 if depth < 3 && self.more && self.loops < 2 => {
+                self.loops += 1;
+                let (k, add) = (self.loops - 1, self.rng.below(4));
+                Node::SccLoop { k, add, body: self.body(depth + 1) }
+            }
+            77..=79 if depth < 3 && self.more => {
+                Node::FirstBit { src: self.rng.data(), body: self.body(depth + 1) }
+            }
+            80..=83 if depth < 3 && self.more => Node::Cmpx { cmp: self.cmp(), then: self.body(depth + 1) },
+            84..=86 if self.more => Node::Whole { src: self.rng.data(), dst: self.rng.data() },
             27..=33 if self.sites < MAX_SITES => {
                 self.sites += 1;
                 Node::Store(self.rng.data(), self.sites - 1)
@@ -701,8 +918,8 @@ impl Gen {
 /// A random program of seed `seed` for a group of `threads`: an arm some threads skip that reads
 /// another lane first and stores it (which the fast path refuses, so the program runs in
 /// lockstep), then random nodes in it and after it.
-fn random(seed: u64, threads: u32) -> Vec<Node> {
-    let mut g = Gen { rng: Rng(seed), threads, sites: 1, loops: 0 };
+fn random_with(seed: u64, threads: u32, more: bool) -> Vec<Node> {
+    let mut g = Gen { rng: Rng(seed), threads, sites: 1, loops: 0, more };
     let cmp = g.cmp();
     let read = g.rng.data();
     let mut then = vec![
@@ -724,17 +941,45 @@ fn programs() -> u64 {
 
 #[test]
 fn random_programs_match_the_console() {
+    random_programs(false);
+}
+
+#[test]
+fn random_programs_with_scc_branches_vcmpx_and_whole_wave_reads_match_the_console() {
+    // As #48's programs: branches on a mask operation's SCC and on a first-lane read's bit,
+    // `v_cmpx`, loops left on SCC, whole-wave mode.
+    random_programs(true);
+}
+
+/// [`random_with`] programs (with `more`, its other nodes too) against the console's waves:
+/// every one translates but those with a loop in a group of several console waves, which
+/// lockstep refuses for the exchanges in it (`PAIR_LOOP`).
+fn random_programs(more: bool) {
     let Some(mut g) = Gpu::new() else { return };
-    let mut refused: BTreeMap<String, u32> = BTreeMap::new();
-    let mut ran = 0;
+    let (mut ran, mut refused) = (0, 0);
     for seed in 0..programs() {
         let threads = [128, 192, 256, 96, 160, 64][seed as usize % 6];
-        let p = random(seed, threads);
+        let p = random_with(seed, threads, more);
         match g.check(&p, threads) {
             Ok(()) => ran += 1,
-            Err(why) => *refused.entry(why).or_default() += 1,
+            Err(why) => {
+                assert!(why.contains(PAIR_LOOP) && looped(&p) && threads > 64, "seed {seed}: {why}");
+                refused += 1;
+            }
         }
     }
-    eprintln!("ran {ran}, refused {refused:?}");
-    assert!(ran as u64 * 10 >= programs() * 9, "most translate: {refused:?}");
+    eprintln!("ran {ran}, refused {refused} (a loop in a group of several console waves)");
+    // About a third have a loop in a group of several waves.
+    assert!(ran as u64 * 3 >= programs(), "most translate");
+}
+
+/// Whether `nodes` hold a loop.
+fn looped(nodes: &[Node]) -> bool {
+    nodes.iter().any(|n| match n {
+        Node::Loop { .. } | Node::SccLoop { .. } | Node::Counted { .. } => true,
+        Node::If { then, els, .. } => looped(then) || els.as_ref().is_some_and(|e| looped(&e.1)),
+        Node::Vote { body, .. } | Node::FirstBit { body, .. } => looped(body),
+        Node::SccIf { then, .. } | Node::Cmpx { then, .. } => looped(then),
+        _ => false,
+    })
 }
