@@ -26,8 +26,8 @@ const S_WAITCNT_LGKM: u32 = 0xBF8C_C07F;
 /// Pool offset of `dst`, at `VA_A + 0x4_0000`.
 const DST: usize = 0x6_0000;
 
-/// What the fast path refuses `words` for (five user SGPRs, two wave64 waves a group, which
-/// lockstep does not take).
+/// What the translation refuses `words` for (five user SGPRs, two wave64 waves a group, which
+/// lockstep takes only after a cross-lane operation between host waves in divergent code).
 fn refusal(words: &[u32]) -> Option<String> {
     try_translate_wave(words, 5, 0, 128, true, shaders::options()).err().map(|e| e.to_string())
 }
@@ -1620,9 +1620,13 @@ fn wave64_lane63_writelane_and_salu_or_reductions_run_on_the_gpu() {
             0x88FE_107E, // s_or_b64 exec, exec, s[16:17]
             S_ENDPGM,
         ]);
+        // The fast path refuses it; lockstep, which now also takes groups of several waves for
+        // this refusal, does not for a dispatch of thread counts, where the refusal shows.
+        let counts = victory_shader::emit::Options { thread_counts: true, ..shaders::options() };
+        let fast = try_translate_wave(&lockstep_words, 5, 0, 128, true, counts).err();
         assert!(
-            refusal(&lockstep_words).is_some(),
-            "readlane behind EXEC branch must refuse emit_fast"
+            fast.as_ref().is_some_and(|e| e.to_string().contains("between host waves in divergent code")),
+            "readlane behind EXEC branch must refuse emit_fast: {fast:?}"
         );
         assert_eq!(&run_io(&lockstep_words, 0, 64, 0), fast_out);
     }

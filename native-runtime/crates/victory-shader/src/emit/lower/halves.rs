@@ -39,7 +39,9 @@
 //! unless of an LDS word read alike in a barrier phase: `barrier_reads`).
 //! An SCC computed from a `v_readfirstlane` is not uniform here: each half
 //! reads its own first lane. Elsewhere (in a branch of EXEC, a
-//! per-lane loop) the translation is refused. Cost: two barriers and a
+//! per-lane loop) the translation is refused, and then tried in lockstep
+//! (`lockstep.rs`), where in a group of several console waves the two host
+//! waves of each sync with each other alone ([`Lower::pair_barrier`]). Cost: two barriers and a
 //! shared-memory round trip per such operation, 4 bytes per thread of
 //! group-shared memory in all, and `WaveSize(32)` in place of 64.
 //!
@@ -48,18 +50,111 @@
 //! ([`split_wave_barriers`](super::split_wave_barriers)), or is refused.
 
 use super::{Lower, Why};
-use crate::emit::bitcode::{Attr, Bin, V, pred};
+use crate::emit::bitcode::{Attr, Bin, Rmw, Term, V, pred};
 use crate::emit::shader::flags;
 use crate::emit::wave::Op;
 use crate::structure::{LaneExit, Structured};
 
 impl Lower<'_> {
-    /// A group barrier with a shared-memory fence in DXIL block `at`.
+    /// A group barrier with a shared-memory fence in DXIL block `at`, or with
+    /// [`pair_sync`](Lower::pair_sync) the two host waves' of this console wave
+    /// ([`Self::pair_barrier`]). What is added to `at` afterwards runs after it.
     pub(super) fn xchg_barrier(&mut self, at: usize) {
+        if self.pair_sync {
+            self.pair_barrier(at);
+            return;
+        }
         let mode = self.s.m.i32(1 | 8);
         let void = self.s.t.void;
         self.s
             .op(at, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+    }
+
+    /// The exchange slot of this console wave's barrier count: one past the threads' slots.
+    fn pair_count(&mut self, at: usize) -> V {
+        let lanes: u32 = self.s.threads.map_or(0, |t| t.iter().product());
+        let f = self.console_flat();
+        let six = self.s.m.i32(6);
+        let wave = self.s.m.bin(at, Bin::LShr, f, six);
+        let base = self.s.m.i32(lanes.next_multiple_of(64));
+        let index = self.s.m.bin(at, Bin::Add, wave, base);
+        self.xchg_slot(at, index)
+    }
+
+    /// Clears every console wave's barrier count, then a group barrier: in the entry block,
+    /// which every thread of the group runs once before anything else.
+    pub(super) fn pair_counters(&mut self) {
+        let at = self.cur;
+        let count = self.pair_count(at);
+        let z = self.s.m.i32(0);
+        self.s.m.store(at, count, z);
+        self.xchg_barrier_group(at);
+    }
+
+    fn xchg_barrier_group(&mut self, at: usize) {
+        let mode = self.s.m.i32(1 | 8);
+        let void = self.s.t.void;
+        self.s
+            .op(at, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+    }
+
+    /// A barrier between the two host waves of this console wave alone, at the end of DXIL block
+    /// `at`: in lockstep each console wave of a group takes its own branches (`lockstep.rs`), so
+    /// a group barrier there would wait for threads that never come, while the two halves of one
+    /// console wave run the same blocks the same number of times, and so the same sequence of
+    /// these barriers. Each thread adds 1 to its console wave's count (`pair_counters`) and waits
+    /// until the count reaches the next multiple of the wave's threads: the n-th barrier of a
+    /// thread returns `(n - 1) * threads + k` for k < threads, because no thread passes it before
+    /// every thread has come. Shared-memory fences before and after order the exchange slots
+    /// around it. Bounded: past `PAIR_SPINS` tries a thread goes on (a broken promise then gives
+    /// wrong values, not a hung GPU).
+    ///
+    /// `at` keeps its identity as the code after the barrier (`Module::split_before_end`): what
+    /// it held so far moves to a new block, which every branch to `at` then enters.
+    pub(super) fn pair_barrier(&mut self, at: usize) {
+        debug_assert_ne!(at, self.s.entry, "the entry block cannot be split");
+        let lanes: u32 = self.s.threads.map_or(0, |t| t.iter().product());
+        let (i32t, void) = (self.s.t.i32, self.s.t.void);
+        let fence = self.s.m.i32(8);
+        self.s
+            .op(at, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
+        let count = self.pair_count(at);
+        let one = self.s.m.i32(1);
+        let old = self.s.m.atomic(at, Rmw::Add, count, one);
+        // The console wave's threads: 64, or what the group's last wave has.
+        let threads = if lanes.is_multiple_of(64) {
+            self.s.m.i32(64)
+        } else {
+            let f = self.console_flat();
+            let (not63, last) = (self.s.m.i32(!63), self.s.m.i32(lanes & !63));
+            let first = self.s.m.bin(at, Bin::And, f, not63);
+            let short = self.s.m.cmp(at, pred::EQ, first, last);
+            let (part, full) = (self.s.m.i32(lanes % 64), self.s.m.i32(64));
+            self.s.m.select(at, short, part, full)
+        };
+        let done = self.s.m.bin(at, Bin::URem, old, threads);
+        let base = self.s.m.bin(at, Bin::Sub, old, done);
+        let target = self.s.m.bin(at, Bin::Add, base, threads);
+        let head = self.s.m.split_before_end(at);
+        for b in self.block.iter_mut().filter(|b| **b == Some(at)) {
+            *b = Some(head);
+        }
+        let (pre, spin) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(head, Term::Br(pre));
+        self.s.m.terminate(pre, Term::Br(spin));
+        let tries = self.s.m.phi(spin, i32t);
+        let more = self.s.m.bin(spin, Bin::Add, tries, one);
+        let z = self.s.m.i32(0);
+        self.s.m.set_phi(tries, vec![(z, pre), (more, spin)]);
+        let now = self.s.m.atomic(spin, Rmw::Or, count, z);
+        let ahead = self.s.m.bin(spin, Bin::Sub, now, target);
+        let there = self.s.m.cmp(spin, pred::SGE, ahead, z);
+        let limit = self.s.m.i32(super::PAIR_SPINS);
+        let out = self.s.m.cmp(spin, pred::IUGE, more, limit);
+        let leave = self.s.m.bin(spin, Bin::Or, there, out);
+        self.s.m.terminate(spin, Term::CondBr(leave, at, spin));
+        self.s
+            .op(at, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
     }
 
     /// Whether every thread of the group (both halves of a console wave)
@@ -92,6 +187,19 @@ impl Lower<'_> {
         Some(self.s.m.cmp(at, pred::IULT, first, n))
     }
 
+    /// In a lockstep group of several console waves ([`Lower::pair_sync`]): this host wave's
+    /// slot for one value of its own, and its console wave's lower and upper halves' slots: the
+    /// half's first lane's, inside the console wave's own 64, where other console waves, which
+    /// exchange at other times, do not write (elsewhere slot `flat >> 5`, all at once).
+    pub(super) fn pair_slots(&mut self, at: usize) -> (V, V, V) {
+        let f = self.console_flat();
+        let (not31, not63, k32) = (self.s.m.i32(!31), self.s.m.i32(!63), self.s.m.i32(32));
+        let mine = self.s.m.bin(at, Bin::And, f, not31);
+        let lo = self.s.m.bin(at, Bin::And, f, not63);
+        let hi = self.s.m.bin(at, Bin::Add, lo, k32);
+        (mine, lo, hi)
+    }
+
     /// The low and high words of the current host wave's active ballot.
     pub(super) fn host_ballot(&mut self, at: usize, on: V) -> (V, V) {
         let i32t = self.s.t.i32;
@@ -114,6 +222,23 @@ impl Lower<'_> {
             return Ok((x, y));
         }
         self.exchange_site(ir)?;
+        if self.pair_sync {
+            let (mine, lo_at, hi_at) = self.pair_slots(at);
+            let slot = self.xchg_slot(at, mine);
+            self.s.m.store(at, slot, x);
+            self.xchg_barrier(at);
+            let (lo_p, hi_p) = (self.xchg_slot(at, lo_at), self.xchg_slot(at, hi_at));
+            let (lo, hi) = (self.s.m.load(at, lo_p), self.s.m.load(at, hi_p));
+            self.xchg_barrier(at);
+            let hi = match self.xchg_written(at, hi_at, 0) {
+                Some(there) => {
+                    let z = self.s.m.i32(0);
+                    self.s.m.select(at, there, hi, z)
+                }
+                None => hi,
+            };
+            return Ok((lo, hi));
+        }
         let f = self.console_flat();
         let (five, six, one) = (self.s.m.i32(5), self.s.m.i32(6), self.s.m.i32(1));
         let mine = self.s.m.bin(at, Bin::LShr, f, five);
@@ -186,7 +311,6 @@ impl Lower<'_> {
     /// EXEC as `inst` reads it, as a number (0 when none is set).
     pub(super) fn lockstep_first_lane(&mut self, inst: &crate::ir::Inst) -> Result<V, Why> {
         use crate::ir::{EXEC, Reg};
-        let c = self.cur;
         let word = |l: &mut Self, r: u8| -> Result<V, Why> {
             let v = inst.read(Reg::S(r)).ok_or("EXEC of a first lane read")?;
             let was = std::mem::replace(&mut l.mask_ok, true);
@@ -195,6 +319,7 @@ impl Lower<'_> {
             x
         };
         let (lo, hi) = (word(self, EXEC)?, word(self, EXEC + 1)?);
+        let c = self.cur;
         let i32t = self.s.t.i32;
         let flo = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[lo]);
         let fhi = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[hi]);
@@ -221,15 +346,27 @@ impl Lower<'_> {
         let f = self.console_flat();
         let (five, six, one) = (self.s.m.i32(5), self.s.m.i32(6), self.s.m.i32(1));
         let half = self.s.m.bin(c, Bin::LShr, f, five);
-        let slot = self.xchg_slot(c, half);
-        self.s.m.store(c, slot, bits);
-        self.xchg_barrier(c);
-        let pair = self.s.m.bin(c, Bin::LShr, f, six);
-        let lo_at = self.s.m.bin(c, Bin::Shl, pair, one);
-        let hi_at = self.s.m.bin(c, Bin::Add, lo_at, one);
-        let (lo_p, hi_p) = (self.xchg_slot(c, lo_at), self.xchg_slot(c, hi_at));
-        let (lo, hi) = (self.s.m.load(c, lo_p), self.s.m.load(c, hi_p));
-        self.xchg_barrier(c);
+        let (lo, hi, hi_at, shift) = if self.pair_sync {
+            let (mine, lo_at, hi_at) = self.pair_slots(c);
+            let slot = self.xchg_slot(c, mine);
+            self.s.m.store(c, slot, bits);
+            self.xchg_barrier(c);
+            let (lo_p, hi_p) = (self.xchg_slot(c, lo_at), self.xchg_slot(c, hi_at));
+            let (lo, hi) = (self.s.m.load(c, lo_p), self.s.m.load(c, hi_p));
+            self.xchg_barrier(c);
+            (lo, hi, hi_at, 0)
+        } else {
+            let slot = self.xchg_slot(c, half);
+            self.s.m.store(c, slot, bits);
+            self.xchg_barrier(c);
+            let pair = self.s.m.bin(c, Bin::LShr, f, six);
+            let lo_at = self.s.m.bin(c, Bin::Shl, pair, one);
+            let hi_at = self.s.m.bin(c, Bin::Add, lo_at, one);
+            let (lo_p, hi_p) = (self.xchg_slot(c, lo_at), self.xchg_slot(c, hi_at));
+            let (lo, hi) = (self.s.m.load(c, lo_p), self.s.m.load(c, hi_p));
+            self.xchg_barrier(c);
+            (lo, hi, hi_at, 5)
+        };
         let (lo, hi) = if float {
             (self.as_float(lo), self.as_float(hi))
         } else {
@@ -263,7 +400,7 @@ impl Lower<'_> {
             Op::AddH => return Err("a 16-bit wave reduction across the host's waves"),
         };
         // A missing upper half adds nothing: the lower half's result alone.
-        Ok(match self.xchg_written(c, hi_at, 5) {
+        Ok(match self.xchg_written(c, hi_at, shift) {
             Some(there) => self.s.m.select(c, there, both, lo),
             None => both,
         })

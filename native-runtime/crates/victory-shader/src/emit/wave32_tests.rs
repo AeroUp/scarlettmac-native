@@ -150,6 +150,87 @@ fn lowered(
     Ok(l)
 }
 
+/// [`lowered`] in lockstep (`lockstep.rs`), as the host tries a program the fast path refuses.
+fn lowered_in_lockstep(words: &[u32], lanes: u32, lds: bool) -> Lowered {
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 256,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: u32::from(lds) << 15 | 2 << 1,
+            threads: [lanes, 1, 1],
+            float_mode: None,
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = super::lockstep::branches(&ir::build(&native.code, true, 256).unwrap());
+    let st = structure::lockstep(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    lower::lower(&Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+        atomic_locks: false,
+        bias_as_gradients: false,
+        refuse_unknown_kept_lanes: false,
+        narrow_waves: false,
+        wave32_host: true,
+        zero_copy_memory: false,
+        rect_list: false,
+        copy_params: [0; 32],
+        view_marks: false,
+    })
+    .expect("lowers")
+}
+
+/// Lanes below 40 read lane 35 behind `s_cbranch_execz`, and write it to LDS.
+const DIVERGENT_READLANE_LDS: &[u32] = &[
+    0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+    0x7D88_00A8, // v_cmp_gt_u32 vcc, 40, v0
+    0xBE84_246A, // s_and_saveexec_b64 s[4:5], vcc
+    skip_execz(5),
+    0xD760_0006,
+    0x0001_4701, // v_readlane_b32 s6, v1, 35
+    0x7E04_0206, // v_mov_b32 v2, s6
+    0xD834_0000,
+    0x0000_0201, // ds_write_b32 v1, v2
+    0x88FE_047E, // s_or_b64 exec, exec, s[4:5]
+    S_ENDPGM,
+];
+
+#[test]
+fn lockstep_syncs_a_group_of_one_console_wave_whole() {
+    let l = lowered_in_lockstep(DIVERGENT_READLANE_LDS, 64, true);
+    assert!(l.exchanges);
+    assert!(!l.barrier_modes.is_empty());
+    assert!(l.barrier_modes.iter().all(|&m| m == Some(1 | 8)), "{:?}", l.barrier_modes);
+}
+
+#[test]
+fn lockstep_in_a_group_of_several_waves_syncs_each_waves_halves_alone() {
+    // One group barrier, in the entry block (the barrier counts cleared), and otherwise two
+    // fences around each pair barrier: EXEC's ballot for the branch (`branches`) and the lane
+    // read have two barriers each, and the LDS write one on each side (`lds_barriers`).
+    for lanes in [128, 96, 1024] {
+        let l = lowered_in_lockstep(DIVERGENT_READLANE_LDS, lanes, true);
+        assert!(l.exchanges);
+        let syncs = l.barrier_modes.iter().filter(|m| m.is_some_and(|m| m & 1 != 0)).count();
+        assert_eq!(syncs, 1, "{lanes}: {:?}", l.barrier_modes);
+        let fences = l.barrier_modes.iter().filter(|&&m| m == Some(8)).count();
+        assert_eq!(fences, 2 * 6, "{lanes}: {:?}", l.barrier_modes);
+        assert_eq!(l.split_barriers, 2);
+    }
+}
+
 fn host32(words: &[u32], lanes: u32) -> Lowered {
     lowered(words, lanes, false, true).expect("lowers")
 }

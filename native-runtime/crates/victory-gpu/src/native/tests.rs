@@ -18,6 +18,8 @@ use victory_metal::metal::Metal;
 pub(crate) mod addr_tests;
 #[path = "float_rules_tests.rs"]
 mod float_rules_tests;
+#[path = "crosslane_tests.rs"]
+mod crosslane_tests;
 #[path = "f16_round_tests.rs"]
 mod f16_round_tests;
 #[path = "guard_tests.rs"]
