@@ -8,7 +8,8 @@
 //! GPU's own. The line counts views (each named view of each submission), distinct textures and
 //! their bytes in each state, with the formats of the states a draw reads as zeros or blurry. It
 //! also counts the views whose description asks for a minimum LOD clamp or a first mip past 0
-//! (which the host's heap entries do not carry), and the view dimensions.
+//! (which the host's heap entries do not carry), the view dimensions, and the cube views by state
+//! and format.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -68,6 +69,8 @@ pub(super) struct Window {
     first_mip: u64,
     dimensions: BTreeMap<(u32, u32), u64>,
     swizzles: BTreeMap<u32, u64>,
+    /// Cube and cube-array views by the state and format of their textures.
+    cubes: BTreeMap<(&'static str, u32), u64>,
     not_addressable: u64,
     seen_bytes: HashMap<usize, u64>,
     /// [`super::host::NativeHost::indexed_heap_figures`]: the heap-indexing work summed over the
@@ -112,6 +115,9 @@ impl Window {
                 _ => 2,
             });
             *self.dimensions.entry((v.dimension, texture_dim)).or_default() += 1;
+            if matches!(v.dimension, 9 | 10) {
+                *self.cubes.entry((state.name(), info.map_or(0, |i| i.format))).or_default() += 1;
+            }
         }
     }
 
@@ -150,6 +156,7 @@ impl Window {
             first_mip_past_0 = self.first_mip,
             view_and_texture_dimensions = ?self.dimensions,
             swizzles = ?self.swizzles,
+            cube_views = ?self.cubes,
             not_addressable = self.not_addressable,
             heap_indexing_work = self.indexed[0],
             indexed_heap_textures = self.indexed[1],

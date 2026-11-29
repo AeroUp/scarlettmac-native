@@ -180,6 +180,13 @@ pub(super) fn stride_word<T>(view: &View, resources: &HashMap<usize, Res<T>>) ->
     element | kind
 }
 
+/// Whether cube views are cubes on the host (on; `VICTORY_CUBE_VIEWS=0` binds their faces as the
+/// 2D array, as before, for an A/B).
+fn cube_views() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_CUBE_VIEWS").map_or(true, |v| v.trim() != "0"))
+}
+
 /// Object and placed views have the same SRV/UAV union layout.
 fn texture_view(resource: usize, unordered: bool, d: &[u32]) -> Option<Decoded> {
     let (mips, layers) = if unordered {
@@ -188,13 +195,16 @@ fn texture_view(resource: usize, unordered: bool, d: &[u32]) -> Option<Decoded> 
         ((d[4], d[5]), (d[6], d[7]))
     };
     let format = format(d[0]);
-    // A cube view: six faces from slice 0, or (an array of cubes) from its first face, six for
-    // each cube. Shaders sample it by direction, so the host view must be a cube too.
-    let cube = !unordered && matches!(d[1], TEXTURE_CUBE | TEXTURE_CUBE_ARRAY);
+    // A cube view: six faces from slice 0, or (an array of cubes) the six from its first face.
+    // Shaders sample it by direction, so the host view must be a cube too. The translator declares
+    // every cube image a `TextureCube` and leaves out a cube array's slice (`cube_direction`), so
+    // an array of cubes is shown as its first cube: a cube-array view where the program declares a
+    // cube is a type Metal does not promise to sample.
+    let cube = !unordered && matches!(d[1], TEXTURE_CUBE | TEXTURE_CUBE_ARRAY) && cube_views();
     let slices = if d[1] == TEXTURE_2D_ARRAY || cube {
         let layers = match d[1] {
             TEXTURE_CUBE => (0, 6),
-            TEXTURE_CUBE_ARRAY => (layers.0, layers.1.saturating_mul(6)),
+            TEXTURE_CUBE_ARRAY => (layers.0, if layers.1 == 0 { 0 } else { 6 }),
             _ => layers,
         };
         // An empty or unrepresentable array view must not fall back to the whole texture.
@@ -591,7 +601,7 @@ mod tests {
     fn cube_srvs_are_cube_views_of_their_faces() {
         // TextureCube: first mip 1, all mips, min LOD clamp 0.
         let cube = [28, TEXTURE_CUBE, 5768, 0, 1, u32::MAX, 0, 0, 0, 0];
-        // TextureCubeArray: first mip 0, 3 mips, first face 6, 2 cubes.
+        // TextureCubeArray: first mip 0, 3 mips, first face 6, 2 cubes: its first cube.
         let cubes = [28, TEXTURE_CUBE_ARRAY, 5768, 0, 0, 3, 6, 2, 0, 0];
         let mut resource = [0; 14];
         resource[0] = 3; // D3D12_RESOURCE_DIMENSION_TEXTURE2D
@@ -600,7 +610,7 @@ mod tests {
             p[..10].copy_from_slice(&srv);
             View::Placed(false, resource, p)
         };
-        for (srv, mips, slices) in [(cube, (1, u32::MAX), (0, 6)), (cubes, (0, 3), (6, 12))] {
+        for (srv, mips, slices) in [(cube, (1, u32::MAX), (0, 6)), (cubes, (0, 3), (6, 6))] {
             for view in [View::Shader(7, Some(srv)), placed(srv)] {
                 let Some(Decoded::Image { mips: m, slices: s, format, cube, .. }) = decode(&view, &Resources::new()) else {
                     panic!("expected a texture view");
