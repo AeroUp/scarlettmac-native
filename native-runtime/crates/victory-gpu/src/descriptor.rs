@@ -576,9 +576,11 @@ struct Views {
     touched: Vec<u32>,
     /// The cleanup pass under way (0 before the first).
     pass: u32,
-    /// Entries the cleanup freed, with the generation they had: a record still holding
-    /// it is a stale read the cleanup caused (`STALE_COLLECTED`).
-    collected: std::collections::BTreeMap<u32, u32>,
+    /// For each entry, the generation it had when the cleanup last freed it (0: never): a
+    /// record still holding that generation is a stale read the cleanup caused
+    /// (`STALE_COLLECTED`). A dword an entry, as `touched`: entries are reused, so it is
+    /// no longer than `list`.
+    collected: Vec<u32>,
 }
 
 static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
@@ -588,7 +590,7 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     free: Vec::new(),
     touched: Vec::new(),
     pass: 0,
-    collected: std::collections::BTreeMap::new(),
+    collected: Vec::new(),
 });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
@@ -732,7 +734,7 @@ pub(crate) fn view_of(record: [u8; 12]) -> Option<View> {
 
 /// Counts a record naming an entry the cleanup freed (`VICTORY_VIEW_GC`).
 fn stale_read(views: &Views, i: u32, generation: u32) {
-    if views.collected.get(&i) == Some(&generation) {
+    if generation != 0 && views.collected.get(i as usize) == Some(&generation) {
         STALE_COLLECTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
@@ -1558,29 +1560,53 @@ mod view_gc {
             v.pass
         };
         let seen = named();
-        let mut v = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-        let (mut freed, mut kept) = (0u32, 0u32);
-        for i in 0..v.list.len() as u32 {
-            let (view, generation) = v.list[i as usize].clone();
-            let entry = Entry {
-                resource_less: view.resources() == [0, 0],
-                named: seen.contains(&i) || seen_before.contains(&i),
-                live: v.index.get(&view) == Some(&i),
-                touched: v.touched.get(i as usize).copied(),
-            };
-            if !collectable(entry, this_pass) {
-                kept += 1;
-                continue;
+        // The registry is looked through a stretch of entries at a time, the lock let go
+        // between stretches: one hold for the whole of it (some 300,000 entries in the
+        // world) would be the long hold of `VIEWS` this cleanup is there to spare the
+        // title's threads. An entry recorded meanwhile is stamped with this pass
+        // (`touched`), which keeps it, and one added past the end is looked at when the
+        // walk gets there.
+        const STRETCH: u32 = 2048;
+        let (mut freed, mut kept, mut longest) = (0u32, 0u32, std::time::Duration::ZERO);
+        let mut at = 0u32;
+        loop {
+            let mut v = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            let held = std::time::Instant::now();
+            let end = (v.list.len() as u32).min(at.saturating_add(STRETCH));
+            if at >= end {
+                break;
             }
-            v.index.remove(&view);
-            let next = generation.wrapping_add(1).max(1);
-            v.list[i as usize] = (super::View::Constant(0, 0), next);
-            v.collected.insert(i, generation);
-            v.free.push(i);
-            freed += 1;
+            for i in at..end {
+                let (view, generation) = &v.list[i as usize];
+                let entry = Entry {
+                    resource_less: view.resources() == [0, 0],
+                    named: seen.contains(&i) || seen_before.contains(&i),
+                    live: v.index.get(view) == Some(&i),
+                    touched: v.touched.get(i as usize).copied(),
+                };
+                if !collectable(entry, this_pass) {
+                    kept += 1;
+                    continue;
+                }
+                let (view, generation) = (view.clone(), *generation);
+                v.index.remove(&view);
+                let next = generation.wrapping_add(1).max(1);
+                v.list[i as usize] = (super::View::Constant(0, 0), next);
+                if v.collected.len() <= i as usize {
+                    v.collected.resize(i as usize + 1, 0);
+                }
+                v.collected[i as usize] = generation;
+                v.free.push(i);
+                freed += 1;
+            }
+            at = end;
+            drop(v);
+            longest = longest.max(held.elapsed());
         }
-        let (live, total) = (v.index.len(), v.list.len());
-        drop(v);
+        let (live, total) = {
+            let v = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            (v.index.len(), v.list.len())
+        };
         tracing::info!(
             freed,
             kept,
@@ -1588,6 +1614,7 @@ mod view_gc {
             total,
             named = seen.len(),
             stale_reads = super::STALE_COLLECTED.load(Ordering::Relaxed),
+            longest_hold_us = longest.as_micros() as u64,
             "view registry cleanup"
         );
         seen
@@ -1668,7 +1695,7 @@ mod view_gc_tests {
             free: vec![0],
             touched: vec![0],
             pass: 2,
-            collected: [(0u32, 7u32)].into_iter().collect(),
+            collected: vec![7],
         };
         let before = super::STALE_COLLECTED.load(std::sync::atomic::Ordering::Relaxed);
         super::stale_read(&views, 0, 7);
