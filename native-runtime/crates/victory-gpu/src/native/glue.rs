@@ -398,6 +398,9 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             t.let_named_go(named);
             return;
         }
+        if super::sampled_trace::enabled() {
+            super::sampled_trace::note_submission(t, segments.iter().map(|(l, _)| l));
+        }
         if unlocked {
             t.submit_synced(queue as usize, segments);
         } else {

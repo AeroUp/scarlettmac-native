@@ -277,6 +277,28 @@ pub(super) fn decode<T>(view: &View, resources: &HashMap<usize, Res<T>>) -> Opti
 }
 
 fn sampler(f: &crate::sampler::Fields) -> Decoded {
+    // `VICTORY_TRACE_SAMPLED`: the first distinct heap samplers by the fields the host's sampler
+    // does not carry (mip filter, LOD range) and those it does (anisotropy, bias).
+    #[cfg(target_os = "macos")]
+    if super::sampled_trace::enabled() {
+        use std::sync::Mutex;
+        type Key = (u32, u32, u32, u32, u32, u32);
+        static SEEN: Mutex<Vec<Key>> = Mutex::new(Vec::new());
+        let key: Key = (f.min, f.mag, f.mip, f.min_lod.to_bits(), f.max_lod.to_bits(), f.anisotropy);
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.len() < 48 && !seen.contains(&key) {
+            seen.push(key);
+            tracing::info!(
+                filter = format!("{}/{}/{}", f.min, f.mag, f.mip),
+                min_lod = f.min_lod,
+                max_lod = f.max_lod,
+                bias = f.bias,
+                anisotropy = f.anisotropy,
+                address = ?f.address,
+                "sampled textures: a heap sampler the host makes (its LOD range is not applied)"
+            );
+        }
+    }
     let linear = |v: u32| {
         if v == 1 || v == 3 {
             Filter::Linear

@@ -1929,6 +1929,49 @@ impl<B: PresentBackend> Title<B> {
         self.copies_of.get(&key).map_or(key, |&(owner, _)| owner)
     }
 
+    /// What a draw sampling title texture `key` now would read (`VICTORY_TRACE_SAMPLED`), and the
+    /// texture's description when the host knows one.
+    pub(super) fn sampled_state(&self, key: usize) -> (SampledState, Option<TextureInfo>) {
+        let owner = self.owner_of(key);
+        let Some(t) = self.textures.get(&owner) else {
+            let info = self.pending.get(&key).cloned();
+            let state = if self.deferred.contains(&key) {
+                SampledState::Deferred
+            } else if self.host.is_evicted(key) {
+                SampledState::Evicted
+            } else if info.is_some() {
+                SampledState::Pending
+            } else if self.host.knows(key) {
+                // Another texture's copy, registered under this key too (a placed view that
+                // shares the texture of an object at its memory).
+                SampledState::Shared
+            } else {
+                SampledState::Unknown
+            };
+            return (state, info);
+        };
+        let state = if t.zero_copy {
+            SampledState::ZeroCopy
+        } else if t.info.render_target() || t.gpu_written || t.info.flags & UNORDERED_ACCESS != 0 {
+            SampledState::Written
+        } else if self.released.contains_key(&owner) {
+            SampledState::Released
+        } else if t.last.is_none() {
+            SampledState::NotUploaded
+        } else if t.blank {
+            SampledState::Blank
+        } else if t.dropped > t.info.dropped_levels() {
+            SampledState::Trimmed(t.dropped - t.info.dropped_levels())
+        } else if t.partial {
+            SampledState::Partial
+        } else if t.info.layout.mips.len() > 1 && t.uploaded_mips & 1 == 0 {
+            SampledState::TopMipZero
+        } else {
+            SampledState::Uploaded
+        };
+        (state, Some(t.info.clone()))
+    }
+
     /// The format of the host texture of title texture `key`.
     pub fn format_of(&self, key: usize) -> Option<Format> {
         let key = self.owner_of(key);
@@ -4223,6 +4266,61 @@ impl<B: PresentBackend> Title<B> {
         r.under_copies = self.memory_under_copies().0;
         r.duplicate_copies = self.duplicate_copies().0;
         r
+    }
+}
+
+/// What a sampled title texture holds when a submission is encoded (`VICTORY_TRACE_SAMPLED`,
+/// [`Title::sampled_state`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SampledState {
+    /// No copy: a descriptor named it while the budget was spent and no submission has made it.
+    Deferred,
+    /// No copy: the budget gave it up and nothing has made it again.
+    Evicted,
+    /// No copy yet, and neither of those.
+    Pending,
+    /// Another texture's copy, which this key shares ([`Title::share_texture`]).
+    Shared,
+    /// Not a texture the host knows.
+    Unknown,
+    /// Sampled where the title wrote it.
+    ZeroCopy,
+    /// A render target, depth or unordered-access texture: the GPU's contents.
+    Written,
+    /// Its title pages were given back; the copy holds the bytes.
+    Released,
+    /// Made but not uploaded yet: Metal's fresh (zero) texels.
+    NotUploaded,
+    /// Its last upload was all zeros.
+    Blank,
+    /// Made without its first `n` levels, which had no mapped page.
+    Trimmed(usize),
+    /// Its last read met an unmapped or protected range (zeros there).
+    Partial,
+    /// A mip chain whose top level was all zeros at its last upload.
+    TopMipZero,
+    /// Uploaded whole.
+    Uploaded,
+}
+
+impl SampledState {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Deferred => "deferred",
+            Self::Evicted => "evicted",
+            Self::Pending => "pending",
+            Self::Shared => "shared",
+            Self::Unknown => "unknown",
+            Self::ZeroCopy => "zero_copy",
+            Self::Written => "written",
+            Self::Released => "released",
+            Self::NotUploaded => "not_uploaded",
+            Self::Blank => "blank",
+            Self::Trimmed(_) => "trimmed",
+            Self::Partial => "partial",
+            Self::TopMipZero => "top_mip_zero",
+            Self::Uploaded => "uploaded",
+        }
     }
 }
 

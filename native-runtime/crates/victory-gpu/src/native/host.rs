@@ -2041,6 +2041,46 @@ impl<B: GraphicsBackend> NativeHost<B> {
         shown
     }
 
+    /// `VICTORY_TRACE_SAMPLED`: of `lists`' draws and dispatches, how many run a shader that
+    /// indexes its view heap itself; how many textures those heaps show; and how many entries of
+    /// them are cleared now because the texture they showed was given up or released (a shader
+    /// that indexes one reads zeros), with the distinct textures behind those and how many of
+    /// them the budget gave up.
+    pub(crate) fn indexed_heap_figures<'a>(
+        &self,
+        lists: impl Iterator<Item = &'a NativeList<B>>,
+    ) -> [usize; 5]
+    where
+        B: 'a,
+    {
+        let lists: Vec<&NativeList<B>> = lists.collect();
+        let indexing = lists
+            .iter()
+            .flat_map(|l| &l.cmds)
+            .filter(|cmd| {
+                let binding = match cmd {
+                    Cmd::Dispatch { pso, .. } => pso.binding.as_ref(),
+                    Cmd::Draw { binding, .. } => binding.as_deref(),
+                    _ => return false,
+                };
+                binding.is_some_and(|b| b.heap || b.ps.as_ref().is_some_and(|p| p.heap))
+            })
+            .count();
+        let heaps = self.indexed_heaps(&lists);
+        let starts: std::collections::HashSet<u64> = heaps.iter().map(|h| h.start).collect();
+        let shown: usize = heaps.iter().map(|h| h.shown_textures().len()).sum();
+        let (mut entries, mut keys, mut evicted) = (0, 0, 0);
+        for (key, at) in self.cleared_entries.borrow().iter() {
+            let n = at.iter().filter(|(start, _)| starts.contains(start)).count();
+            if n > 0 {
+                entries += n;
+                keys += 1;
+                evicted += usize::from(self.is_evicted(*key));
+            }
+        }
+        [indexing, shown, entries, keys, evicted]
+    }
+
     /// The view heaps `lists`' draws and dispatches bind while running a shader that indexes the
     /// heap itself: such a shader can read any entry of them, so every texture they show is
     /// reachable from that list (decision 0007, "Heap-indexed views").
@@ -2078,7 +2118,29 @@ impl<B: GraphicsBackend> NativeHost<B> {
         B: 'a,
     {
         use crate::descriptor::View;
-        let (mut tables, mut named) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+        let mut named = std::collections::HashSet::new();
+        self.for_each_named_view(lists, |view| match view {
+            View::Shader(r, _) | View::Unordered(r, ..) => {
+                named.insert(*r);
+            }
+            View::Placed(_, res, d) => {
+                named.insert(super::textures::placed_key(u64::from(d[10]) | u64::from(d[11]) << 32, res));
+            }
+            _ => {}
+        });
+        named
+    }
+
+    /// Calls `f` with the view of every record the tables of `lists`' draws and dispatches bind
+    /// ([`Self::resources_named`]), each table span once.
+    pub(crate) fn for_each_named_view<'a>(
+        &self,
+        lists: impl Iterator<Item = &'a NativeList<B>>,
+        mut f: impl FnMut(&crate::descriptor::View),
+    ) where
+        B: 'a,
+    {
+        let mut tables = std::collections::HashSet::new();
         for cmd in lists.flat_map(|l| &l.cmds) {
             let (root, binding) = match cmd {
                 Cmd::Dispatch { root, pso, .. } => (root, pso.binding.as_ref()),
@@ -2100,17 +2162,12 @@ impl<B: GraphicsBackend> NativeHost<B> {
                     if record[..12] == [0; 12] {
                         continue;
                     }
-                    match crate::descriptor::view(h.start + ((span.start + i) * step) as u64) {
-                        Some(View::Shader(r, _) | View::Unordered(r, ..)) => named.insert(r),
-                        Some(View::Placed(_, res, d)) => {
-                            named.insert(super::textures::placed_key(u64::from(d[10]) | u64::from(d[11]) << 32, &res))
-                        }
-                        _ => continue,
-                    };
+                    if let Some(view) = crate::descriptor::view(h.start + ((span.start + i) * step) as u64) {
+                        f(&view);
+                    }
                 }
             }
         }
-        named
     }
 
     /// Writes again the heap entries that showed texture `key` and were cleared when the budget
