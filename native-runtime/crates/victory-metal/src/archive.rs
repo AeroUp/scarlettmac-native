@@ -4,7 +4,9 @@
 //! while pipelines are being added (on a thread of its own: a write takes about half a second
 //! and the frame's thread used to wait for it), and when the backend is dropped, so a run that
 //! is killed loses at most the last few seconds' pipelines. A file Metal refuses (another GPU or
-//! OS) is replaced by an empty archive.
+//! OS) is kept beside it as `<name>.rejected` (`VICTORY_NO_ARCHIVE_REJECTED=1` deletes it, as runs
+//! did before) and the run starts from an empty archive; a write that fails keeps its pipelines
+//! counted for the next one, so neither loses a run's compiles without a line in the log.
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -46,6 +48,24 @@ pub fn counts() -> (u64, u64, u64) {
 /// Hits logged at once: enough to see a run reuse its archive, without a line per pipeline.
 const HITS_LOGGED: u64 = 4;
 
+/// `VICTORY_NO_ARCHIVE_REJECTED=1`: delete a file Metal will not load, as runs did before
+/// (otherwise it is kept beside the archive as `<name>.rejected`).
+fn rejected_kept() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !*OFF.get_or_init(|| {
+        std::env::var_os("VICTORY_NO_ARCHIVE_REJECTED").is_some_and(|v| !v.is_empty() && v != "0")
+    })
+}
+
+/// `VICTORY_ARCHIVE_LOG=1`: report the archive's file and size, every pipeline it refuses to add
+/// and every refused write, with Metal's own text.
+fn logging() -> bool {
+    static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LOG.get_or_init(|| {
+        std::env::var_os("VICTORY_ARCHIVE_LOG").is_some_and(|v| !v.is_empty() && v != "0")
+    })
+}
+
 type Dev = Retained<ProtocolObject<dyn MTLDevice>>;
 
 impl Archive {
@@ -64,10 +84,36 @@ impl Archive {
             }
             dev.newBinaryArchiveWithDescriptor_error(&d)
         };
+        if logging() {
+            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            eprintln!("metal: archive {} held {size} bytes", path.display());
+        }
         let archive = match path.exists().then(|| make(true)) {
             Some(Ok(a)) => a,
-            _ => {
-                let _ = std::fs::remove_file(&path);
+            other => {
+                if let Some(Err(e)) = &other {
+                    // A run that cannot read its archive compiles every pipeline again, so this
+                    // gets a line whether or not the switch is set (once a run, at most). The file
+                    // is moved aside rather than deleted: it is the evidence, and the OS that
+                    // wrote it can use it again.
+                    let kept = path.with_extension("rejected");
+                    if rejected_kept() {
+                        let _ = std::fs::rename(&path, &kept);
+                        eprintln!(
+                            "metal: pipeline archive {} not loaded ({}): kept as {}",
+                            path.display(),
+                            e.localizedDescription(),
+                            kept.display()
+                        );
+                    } else {
+                        let _ = std::fs::remove_file(&path);
+                        eprintln!(
+                            "metal: pipeline archive {} not loaded ({}): deleted",
+                            path.display(),
+                            e.localizedDescription()
+                        );
+                    }
+                }
                 make(false).ok()?
             }
         };
@@ -89,12 +135,19 @@ impl Archive {
     }
 
     /// Counts a pipeline `add` put in the archive.
-    fn add(&self, what: &str, add: impl FnOnce() -> bool) {
+    fn add(&self, what: &str, add: impl FnOnce() -> Result<(), String>) {
         let started = Instant::now();
         let _changing = self.changing.write().unwrap_or_else(|e| e.into_inner());
-        if add() {
-            self.added.fetch_add(1, Ordering::Relaxed);
-            ADDED.fetch_add(1, Ordering::Relaxed);
+        match add() {
+            Ok(()) => {
+                self.added.fetch_add(1, Ordering::Relaxed);
+                ADDED.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(e) => {
+                if logging() {
+                    eprintln!("metal: {what} refused: {e}");
+                }
+            }
         }
         note(started, what);
     }
@@ -138,7 +191,9 @@ impl Archive {
         d.setBinaryArchives(None);
         let p = compile_render(dev, d, crash_key)?;
         self.add("render pipeline added to the archive", || {
-            self.archive.addRenderPipelineFunctionsWithDescriptor_error(d).is_ok()
+            self.archive
+                .addRenderPipelineFunctionsWithDescriptor_error(d)
+                .map_err(|e| e.localizedDescription().to_string())
         });
         Ok(p)
     }
@@ -156,7 +211,9 @@ impl Archive {
         d.setBinaryArchives(None);
         let p = compile_mesh(dev, d, crash_key)?;
         self.add("mesh pipeline added to the archive", || {
-            self.archive.addMeshRenderPipelineFunctionsWithDescriptor_error(d).is_ok()
+            self.archive
+                .addMeshRenderPipelineFunctionsWithDescriptor_error(d)
+                .map_err(|e| e.localizedDescription().to_string())
         });
         Ok(p)
     }
@@ -196,7 +253,9 @@ impl Archive {
         d.setBinaryArchives(None);
         let p = compile_compute(dev, d, crash_key)?;
         self.add("compute pipeline added to the archive", || {
-            self.archive.addComputePipelineFunctionsWithDescriptor_error(d).is_ok()
+            self.archive
+                .addComputePipelineFunctionsWithDescriptor_error(d)
+                .map_err(|e| e.localizedDescription().to_string())
         });
         Ok(p)
     }
@@ -206,14 +265,34 @@ impl Archive {
         // One writer at a time: the temporary name is the process's.
         static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
-        if self.added.swap(0, Ordering::Relaxed) == 0 {
+        let pending = self.added.swap(0, Ordering::Relaxed);
+        if pending == 0 {
             return;
         }
         let started = Instant::now();
         let _reading = self.read();
         let tmp = self.path.with_extension(format!("{}.tmp", std::process::id()));
-        if self.archive.serializeToURL_error(&url(&tmp)).is_err() || std::fs::rename(&tmp, &self.path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
+        let written = self
+            .archive
+            .serializeToURL_error(&url(&tmp))
+            .map_err(|e| e.localizedDescription().to_string())
+            .and_then(|()| std::fs::rename(&tmp, &self.path).map_err(|e| e.to_string()));
+        match written {
+            Ok(()) => {
+                if logging() {
+                    let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+                    eprintln!("metal: pipeline archive written: {size} bytes");
+                }
+            }
+            Err(e) => {
+                // The pipelines are still in the archive in memory: counted again so the next
+                // save writes them, instead of their work being lost for good.
+                self.added.fetch_add(pending, Ordering::Relaxed);
+                if logging() {
+                    eprintln!("metal: pipeline archive not written ({e}): {pending} pipelines kept for the next save");
+                }
+                let _ = std::fs::remove_file(&tmp);
+            }
         }
         note(started, "pipeline archive written");
     }
@@ -423,6 +502,7 @@ mod tests {
     /// A mesh pipeline is compiled once: a later run finds it in the archive's file.
     #[test]
     fn a_mesh_pipeline_is_kept_in_the_archive() {
+
         let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
         let dir = tempfile::tempdir().unwrap();
         let first = Archive::open_in(&dev, dir.path()).unwrap();
@@ -435,6 +515,36 @@ mod tests {
         assert!(second.archived_mesh(&dev, &mesh_descriptor(&dev)).is_some());
     }
 
+    /// A file Metal will not load is kept beside the archive (`.rejected`) instead of deleted, so
+    /// a run that loses its archive leaves the file that explains why.
+    #[test]
+    fn a_file_metal_will_not_load_is_kept_aside() {
+        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let gpu = blake3::hash(dev.name().to_string().as_bytes()).to_hex();
+        let path = dir.path().join(format!("pipelines-{}.metalarchive", &gpu[..8]));
+        std::fs::write(&path, b"not an archive").unwrap();
+        let archive = Archive::open_in(&dev, dir.path()).unwrap();
+        assert!(!path.exists(), "the archive starts from the empty one");
+        assert!(path.with_extension("rejected").exists(), "and the file it could not read is kept");
+        assert_eq!(archive.added.load(Ordering::Relaxed), 0);
+    }
+
+    /// A write that fails keeps its pipelines counted, so the next save writes them instead of a
+    /// run's compiles being lost for good.
+    #[test]
+    fn a_write_that_fails_keeps_its_pipelines_for_the_next_save() {
+        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let archive = Archive::open_in(&dev, dir.path()).unwrap();
+        archive.added.store(3, Ordering::Relaxed);
+        // The temporary file is made in the archive's folder: with it gone, nothing can be written.
+        std::fs::remove_dir_all(dir.path()).unwrap();
+        archive.save();
+        assert_eq!(archive.added.load(Ordering::Relaxed), 3, "the failed write's pipelines stay counted");
+    }
+
+    /// A compute pipeline is found by a reloaded archive too, whatever URL its library came from.
     #[test]
     fn compute_archive_hits_after_flush_across_reloaded_libraries() {
         let Some(m) = crate::metal::Metal::new().ok() else { return };
