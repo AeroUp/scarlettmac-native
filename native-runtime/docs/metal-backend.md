@@ -914,6 +914,33 @@ logs at. `VICTORY_HEAP_ONLY_EVERY_SUBMISSION=1` restores the walk at every submi
   and could then take only the list's own lock. That shortens the title threads' waits more than the hold (`hold_record_ms`,
   `record_calls`).
 
+## GPU time by shader (`VICTORY_TRACE_GPU_TIME=1`, 29 November)
+
+Apple GPUs cannot time an encoder (`sampleCountersInBuffer` asserts; `docs/native-host.md`), only a
+whole command buffer (`GPUEndTime - GPUStartTime`). Split the submissions with
+`VICTORY_PASSES_PER_BUFFER=<n>` (1 is exact per pass) and set `VICTORY_TRACE_GPU_TIME=1`: each
+completed command buffer's time is shared over the pipelines it encoded (`victory-metal`,
+`gputime.rs`), and every 64 presents one line is logged:
+
+```
+gpu time frames=64 buffers=<n> per_buffer=<n> busy_ms=<ms> unattributed_ms=<ms> (<p>%) shaders=<n> top: <ms>ms x<count> <kind> <name> | ...
+```
+
+- `top`: the 15 pipelines with the most GPU time since the last line, longest first. `kind` is
+  `compute` (`name` is the shader hash; `count` its dispatches), `draw` (`name` the vertex and pixel
+  hashes; `count` its draws), `blit` (`count` its ops) or `other` (a render pass with no draws).
+- Weighting: a command buffer's time is split evenly over its encoders, then within an encoder by
+  thread groups (`x*y*z`, compute) or draws (render). An encoder with an indirect dispatch, whose
+  group count the CPU does not know, weighs each dispatch 1. With `per_buffer=0` (no split) a whole
+  submission's time is shared by passes, which is only a rough guide.
+- Overlap: pieces may overlap on the GPU (a piece's `GPUStartTime` can precede the previous piece's
+  end; its wait counts as GPU time), and so may other queues' buffers. Each buffer counts only
+  `end - max(start, prev_end)` (never below 0), `prev_end` being the latest end seen in completion
+  order, so `busy_ms` is the time the GPU was busy, not the sum of overlapping buffers.
+- `unattributed_ms`: buffers that encoded no pass (waits and signals only). The present's own
+  command buffers are not counted.
+- Off, nothing is recorded (one flag check per encoder).
+
 ## Ray tracing: findings and plan (29 November)
 
 Goal item [AeroUp/scarlettmac-native#11](https://github.com/AeroUp/scarlettmac-native/issues/11). What the

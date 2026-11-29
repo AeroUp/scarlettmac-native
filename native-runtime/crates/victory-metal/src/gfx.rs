@@ -1553,6 +1553,8 @@ impl Metal {
         // Each submission names only its own encoders. This was cleared only with
         // `VICTORY_TRACE_GPU_FAILS`, so with `VICTORY_TRACE_RT` alone the names piled up.
         self.trace_enc.borrow_mut().clear();
+        // `VICTORY_TRACE_GPU_TIME`: what a submission that returned before its commit encoded goes.
+        self.gpu_work.borrow_mut().clear();
         let mut cb = self.new_command_buffer(queue).map_err(SubmitFailure::uncommitted)?;
         // `VICTORY_METAL_RESIDENCY_SETS=cb`: the title memory this command buffer's encoders name,
         // and nothing else, is what it asks Metal to keep reachable. A blit cannot name its own
@@ -1754,6 +1756,7 @@ impl Metal {
             format!("{} passes", work.passes.len())
         };
         let frame = frame_commit(tracing, &encode_start, &enc);
+        let gpu_work = self.take_gpu_work();
         let failed = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             // The command buffer's residency set must outlive it: this block does, and drops it
@@ -1767,6 +1770,9 @@ impl Metal {
             GPU_NANOS.fetch_add((gpu * 1e9) as u64, std::sync::atomic::Ordering::Relaxed);
             GPU_BUFFERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             trace_done(serial, done);
+            if let Some(work) = &gpu_work {
+                crate::gputime::completed(done.GPUStartTime(), done.GPUEndTime(), work);
+            }
             if let Some(frame) = &frame {
                 frame.done(serial, queue_id, gpu);
             }
@@ -1875,6 +1881,8 @@ impl Metal {
         frame: Option<FrameCommit>,
     ) {
         let owed = std::sync::Arc::new(owed);
+        // `VICTORY_TRACE_GPU_TIME`: this piece's pipelines, so the next piece lists only its own.
+        let gpu_work = self.take_gpu_work();
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
         // Tests: a piece the GPU drops, as one it fails (its passes and its event signal not run).
@@ -1908,6 +1916,9 @@ impl Metal {
             GPU_NANOS.fetch_add((gpu * 1e9) as u64, std::sync::atomic::Ordering::Relaxed);
             GPU_BUFFERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             trace_done(serial, done);
+            if let Some(work) = &gpu_work {
+                crate::gputime::completed(done.GPUStartTime(), done.GPUEndTime(), work);
+            }
             if let Some(frame) = &frame {
                 frame.done(serial, queue_id, gpu);
             }
@@ -2581,6 +2592,10 @@ static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 std::thread_local! {
     /// Tests: the piece of this thread's split submissions that the GPU drops, as one it fails.
     static DROP_PIECE: Cell<Option<u64>> = const { Cell::new(None) };
+    /// Tests: what each commit line of this thread would say after its serial and queue.
+    static COMMITTED_LABELS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// Tests: the pipelines `VICTORY_TRACE_GPU_TIME` would get for each command buffer committed.
+    static COMMITTED_WORK: RefCell<Vec<Vec<crate::gputime::Encoder>>> = const { RefCell::new(Vec::new()) };
 }
 /// Tracing: command buffers committed and not yet completed, by serial: when, and what they carry.
 static IN_FLIGHT: std::sync::Mutex<std::collections::BTreeMap<u64, (std::time::Instant, String)>> =
@@ -2764,7 +2779,8 @@ impl Metal {
         let n = objc2_foundation::NSString::from_str(&capped);
         // Kept only for a trace that reads them. Kept always, they were never cleared unless
         // `VICTORY_TRACE_GPU_FAILS` was on: every encoder's label of the run stayed in memory.
-        if self.trace_fails || rt_tracing() || commits_traced() {
+        // Tests read them too (`COMMITTED_LABELS`).
+        if self.trace_fails || rt_tracing() || commits_traced() || cfg!(test) {
             self.trace_enc.borrow_mut().push(if commits_traced() { s } else { capped });
         }
         n
@@ -2773,9 +2789,28 @@ impl Metal {
     /// The commit line of [`commits_traced`]: this command buffer's encoders, which are then
     /// forgotten so the next piece lists only its own.
     fn trace_commit(&self, serial: u64, queue_id: usize, what: &str) {
+        #[cfg(test)]
+        COMMITTED_LABELS.with(|l| l.borrow_mut().push(format!("{what} | {}", self.trace_enc.borrow().join(" | "))));
         if commits_traced() {
             let enc = std::mem::take(&mut *self.trace_enc.borrow_mut()).join(" | ");
             tracing::warn!("cb commit #{serial} q{queue_id:x} t={:.3} {what} | {enc}", crate::metal::since_start());
+        }
+    }
+
+    /// `VICTORY_TRACE_GPU_TIME`: the pipelines of the command buffer about to commit.
+    fn take_gpu_work(&self) -> Option<Vec<crate::gputime::Encoder>> {
+        // Off, nothing was recorded and this takes an empty list.
+        let work = std::mem::take(&mut *self.gpu_work.borrow_mut());
+        // Tests see every command buffer's pipelines, with or without the switch.
+        #[cfg(test)]
+        COMMITTED_WORK.with(|w| w.borrow_mut().push(work.clone()));
+        crate::gputime::enabled().then_some(work)
+    }
+
+    /// `VICTORY_TRACE_GPU_TIME`: an encoder's pipelines, for the command buffer's GPU time.
+    pub(crate) fn gpu_encoder(&self, items: impl FnOnce() -> crate::gputime::Encoder) {
+        if crate::gputime::enabled() || cfg!(test) {
+            self.gpu_work.borrow_mut().push(items());
         }
     }
 
@@ -3053,6 +3088,14 @@ impl Metal {
             // Always labelled: a command buffer the GPU fails or hangs on names its encoders, and
             // an encoder's label has to exist when it is made (see `name_render_pipeline`).
             let fills = ops.iter().filter(|o| matches!(o, BlitOp::Fill { .. })).count();
+            self.gpu_encoder(|| {
+                vec![crate::gputime::Item {
+                    name: "blit".into(),
+                    kind: crate::gputime::Kind::Blit,
+                    count: ops.len() as u32,
+                    weight: Some(1.0),
+                }]
+            });
             e.setLabel(Some(&self.cap_label(format!("blit: {} ops ({fills} fills)", ops.len()))));
         }
         e.endEncoding();
@@ -3480,6 +3523,22 @@ impl Metal {
                     None => l.push_str(&format!(" {}x{}x{}; ", d.groups[0], d.groups[1], d.groups[2])),
                 }
             }
+            // Each dispatch weighs its thread groups; an indirect one's are not known here.
+            self.gpu_encoder(|| {
+                dispatches
+                    .iter()
+                    .filter(|d| runs(d))
+                    .map(|d| {
+                        let k = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
+                        crate::gputime::Item {
+                            name: names.get(&k).cloned().unwrap_or_else(|| format!("{k:#x}")),
+                            kind: crate::gputime::Kind::Compute,
+                            count: 1,
+                            weight: d.indirect.is_none().then(|| d.groups.iter().product::<usize>() as f64),
+                        }
+                    })
+                    .collect()
+            });
             e.setLabel(Some(&self.cap_label(l)));
         }
         e.endEncoding();
@@ -4050,12 +4109,31 @@ impl Metal {
                 }
             }
             let mut l = format!("render: {} draws", rp.draws.len());
-            for (k, n) in seen {
+            for &(k, n) in &seen {
                 match names.get(&k) {
                     Some(name) => l.push_str(&format!("; {name} x{n}")),
                     None => l.push_str(&format!("; {k:#x} x{n}")),
                 }
             }
+            // Each pipeline weighs its draws; a pass with none (a clear) is a pass of its own.
+            self.gpu_encoder(|| {
+                if seen.is_empty() {
+                    return vec![crate::gputime::Item {
+                        name: "render pass, no draws".into(),
+                        kind: crate::gputime::Kind::Other,
+                        count: 1,
+                        weight: Some(1.0),
+                    }];
+                }
+                seen.iter()
+                    .map(|&(k, n)| crate::gputime::Item {
+                        name: names.get(&k).cloned().unwrap_or_else(|| format!("{k:#x}")),
+                        kind: crate::gputime::Kind::Draw,
+                        count: n as u32,
+                        weight: Some(n as f64),
+                    })
+                    .collect()
+            });
             drop(names);
             e.setLabel(Some(&self.cap_label(l)));
         }
@@ -4446,6 +4524,36 @@ mod owed_tests {
         m.submit_passes(&q, &PassSubmission { waits: &[], passes: &passes, signals: &[(&fence, 2)] }).unwrap();
         assert_eq!(m.command_buffers() - before, 1);
         assert!(m.wait(&fence, 2, 5000));
+    }
+
+    /// Every piece of a split submission names its own encoders in its commit line, and hands
+    /// `VICTORY_TRACE_GPU_TIME` its own pipelines.
+    #[test]
+    fn each_piece_of_a_split_submission_names_its_own_encoders() {
+        let m = Metal::new().unwrap().with_passes_per_buffer(1);
+        let region = Region::new(page_size(), None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        // SAFETY: inside the region; the GPU is idle.
+        let at = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
+        let q = m.create_queue().unwrap();
+        let fence = m.create_fence(0).unwrap();
+        // Pass n holds n + 1 fills, so each piece's label is its own.
+        let passes: Vec<_> = (0..3usize)
+            .map(|n| Pass::Blit((0..=n).map(|k| BlitOp::Fill { dst: (&buf, at(k * 8)), len: 8, value: 1 }).collect()))
+            .collect();
+        COMMITTED_LABELS.with(|l| l.borrow_mut().clear());
+        COMMITTED_WORK.with(|w| w.borrow_mut().clear());
+        m.submit_passes(&q, &PassSubmission { waits: &[], passes: &passes, signals: &[(&fence, 1)] }).unwrap();
+        assert!(m.wait(&fence, 1, 5000));
+        let labels = COMMITTED_LABELS.with(|l| l.borrow().clone());
+        assert_eq!(labels.len(), 3, "{labels:?}");
+        assert_eq!(labels[0], "piece 1 | blit: 1 ops (1 fills)");
+        assert_eq!(labels[1], "piece 2 | blit: 2 ops (2 fills)");
+        assert!(labels[2].ends_with("| blit: 3 ops (3 fills)"), "{labels:?}");
+        let work = COMMITTED_WORK.with(|w| w.borrow().clone());
+        let counts: Vec<Vec<u32>> = work.iter().map(|b| b.iter().flatten().map(|i| i.count).collect()).collect();
+        assert_eq!(counts, vec![vec![1], vec![2], vec![3]]);
+        assert!(work.iter().flatten().flatten().all(|i| i.kind == crate::gputime::Kind::Blit));
     }
 
     /// A piece of a split submission that the GPU fails (here one the test drops: its passes and
