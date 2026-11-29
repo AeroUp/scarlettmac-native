@@ -2217,9 +2217,12 @@ Now: `Title::FENCE_VALVE` (`native/title.rs`, 4 s) and `Title::release_stalled_f
 top of `Title::pump` and so before its `held.is_empty()` early return. A fence signal the title
 queued that the GPU has not reached for 4 s is raised on the CPU, as `signal_cpu` raises one the
 title signals itself, logged with the value queued and the value the GPU had reached and counted
-in `Stats::fences_forced`. A signal that waits behind a held list segment is left to the 60 s
-`Title::VALVE`: there the title holding back is right, and running ahead would read what that
-segment writes. Guess, as with the other recoveries: a submission that legitimately runs past 4 s
+in `Stats::fences_forced`. The 4 s count from when the GPU is given the signal, not from when the
+title queued it (`the_fence_valve_counts_a_signal_from_when_the_gpu_is_given_it`): a signal that
+waits behind work the title itself holds has not started its deadline, and raising it there would
+put a fence under a submission still to come. A signal still behind a held list segment is not
+handed over at all, so it is left to the 60 s `Title::VALVE`: there the title holding back is
+right, and running ahead would read what that segment writes. Guess, as with the other recoveries: a submission that legitimately runs past 4 s
 has its frame's signal raised under it, and that frame can read memory it has not written yet
 (a world submission of 72 to 80 passes ran 6 to 21 s on an M4 Pro, "What a GPU time-out is").
 Against that: today the run ends. Tests:
