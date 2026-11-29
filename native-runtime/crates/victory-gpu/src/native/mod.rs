@@ -54,6 +54,8 @@ pub mod memory;
 pub(crate) mod rt;
 pub mod shaders;
 pub mod state;
+/// `VICTORY_TRACE_TEX_SYNC`: the bytes of texture memory submissions read, by why they read them.
+pub(crate) mod tex_sync_trace;
 pub mod textures;
 pub mod title;
 #[cfg(target_os = "macos")]

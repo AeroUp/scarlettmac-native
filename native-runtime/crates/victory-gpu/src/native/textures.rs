@@ -1497,6 +1497,7 @@ impl<B: PresentBackend> Title<B> {
         unsafe { std::ptr::copy_nonoverlapping(tiled.as_ptr(), at.cast_mut(), tiled.len()) };
         // What the host texture holds, so the scanner's sighting of this write uploads nothing.
         t.last = Some(hash);
+        super::tex_sync_trace::copied_back(key);
         if self.back.logged.insert(key) {
             tracing::info!(texture = key, ?described, layout = ?info.layout.desc, "a GPU-written texture is copied back into title memory");
         }
@@ -2118,6 +2119,10 @@ impl<B: PresentBackend> Title<B> {
             self.unloaded.insert(key);
         }
         if let Some(t) = self.textures.get_mut(&key) {
+            // Sampled and written straight in title memory: the GPU writes the title's pages.
+            if t.zero_copy {
+                super::tex_sync_trace::gpu_wrote(t.info.memory as u64, t.info.size as u64);
+            }
             t.gpu_written = true;
             t.last_frame = crate::queue::presented();
             t.last_used_at = std::time::Instant::now();
@@ -2706,6 +2711,8 @@ impl<B: PresentBackend> Title<B> {
         // What the scanner alone reported, before the probes add to `dirty` (`VICTORY_TRACE_FRAME`).
         #[cfg(target_os = "macos")]
         let scanner_dirty: HashSet<usize> = dirty.clone();
+        // The same for `VICTORY_TRACE_TEX_SYNC`, on every platform.
+        let from_scanner: Option<HashSet<usize>> = super::tex_sync_trace::enabled().then(|| dirty.clone());
         // Hot textures (a movie's planes, a glyph cache) are probed synchronously, round-robin within
         // a time budget so world streaming (thousands of blank textures) never stalls submissions;
         // the ones that changed lately first, then the blank ones.
@@ -2789,6 +2796,19 @@ impl<B: PresentBackend> Title<B> {
             }
             for (reason, count, bytes) in by {
                 super::hosttime::texture_why(reason, count, bytes);
+            }
+        }
+        if let Some(from_scanner) = &from_scanner {
+            for &k in &keys {
+                let Some(t) = self.textures.get(&k) else { continue };
+                let why = super::tex_sync_trace::classify(
+                    t.last.is_none(),
+                    unloaded.contains(&k),
+                    super::tex_sync_trace::was_copied_back(k),
+                    t.partial,
+                    from_scanner.contains(&k),
+                );
+                super::tex_sync_trace::listed(k, why);
             }
         }
         self.jobs(keys)
@@ -2956,6 +2976,27 @@ impl<B: PresentBackend> Title<B> {
                 continue;
             };
             let key = r.key;
+            if super::tex_sync_trace::enabled() {
+                let i = &t.info;
+                super::tex_sync_trace::read(
+                    super::tex_sync_trace::Read {
+                        key,
+                        memory: i.memory as usize,
+                        bytes: r.bytes as u64,
+                        format: i.format,
+                        dims: (i.width, i.height, i.depth_or_layers),
+                        mips: i.layout.mips.len(),
+                        tiled: i.layout.desc.swizzle != Swizzle::LINEAR,
+                        target: i.render_target(),
+                        uav: i.flags & UNORDERED_ACCESS != 0,
+                        changed: r.levels.is_some() && t.last != Some(r.hash),
+                        streamed: r.streamed,
+                        partial: r.unreadable,
+                        hash: u64::from_le_bytes(r.hash.as_bytes()[..8].try_into().unwrap_or([0; 8])),
+                    },
+                    crate::queue::presented(),
+                );
+            }
             t.partial = r.unreadable;
             t.skipped = 0;
             let entry = (t.info.memory as usize, t.info.size, t.info.render_target(), t.serial);
@@ -3069,11 +3110,48 @@ impl<B: PresentBackend> Title<B> {
                 self.note_release_due(key, serial, now);
             }
         }
+        if super::tex_sync_trace::enabled() {
+            self.log_tex_sync();
+        }
         cost.upload = started.elapsed();
         cost.publish();
         if env_set!("VICTORY_TRACE_TEXTURE_SYNC") {
             cost.log();
         }
+    }
+
+    /// `VICTORY_TRACE_TEX_SYNC`: once [`tex_sync_trace::EVERY`] presents have passed, the line with
+    /// the scanner's backlog and the copies over each top texture's memory.
+    ///
+    /// [`tex_sync_trace::EVERY`]: super::tex_sync_trace::EVERY
+    fn log_tex_sync(&self) {
+        let frame = crate::queue::presented();
+        if !super::tex_sync_trace::due(frame) {
+            return;
+        }
+        let dirty: Vec<usize> = watch(|w| w.dirty.iter().copied().collect());
+        let backlog = dirty
+            .iter()
+            .filter_map(|k| self.textures.get(k))
+            .fold((0u64, 0u64), |(n, b), t| (n + 1, b + t.info.size as u64));
+        let aliases: Vec<(usize, super::tex_sync_trace::Aliases)> = super::tex_sync_trace::top()
+            .into_iter()
+            .map(|(key, at, size)| {
+                let end = at.saturating_add(size as usize);
+                let mut a = super::tex_sync_trace::Aliases::default();
+                for (&k, t) in &self.textures {
+                    let (m, e) = (t.info.memory as usize, (t.info.memory as usize).saturating_add(t.info.size));
+                    if k == key || m >= end || e <= at {
+                        continue;
+                    }
+                    a.others += 1;
+                    a.gpu_written += usize::from(t.gpu_written);
+                    a.zero_copy += usize::from(t.zero_copy);
+                }
+                (key, a)
+            })
+            .collect();
+        super::tex_sync_trace::log(frame, backlog, &aliases);
     }
 }
 
