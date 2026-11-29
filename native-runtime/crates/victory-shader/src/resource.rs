@@ -186,6 +186,17 @@ fn collect_memory_inputs(t: &Tracer) -> Vec<u8> {
     v
 }
 
+/// Whether to say why a per-lane descriptor access stayed the console's
+/// waterfall loop, on stderr: `VICTORY_WATERFALL_REASONS=1`. The console's
+/// compiler writes such an access as a loop that retries until every lane has
+/// had a turn, and a loop the proof does not accept is emitted whole and
+/// silently, so the reason it was refused is otherwise nowhere. It changes no
+/// translation, so a cache of translations need not key on it.
+fn report_reasons() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WATERFALL_REASONS").is_some())
+}
+
 pub(crate) fn track_graphics(
     p: &Program,
     layout: &[RootParam],
@@ -227,12 +238,17 @@ pub(crate) fn track_graphics(
             let mut descriptor = |op: &Operand, role| -> Result<(), ShaderError> {
                 let source = t.descriptor(inst, op, b).map_err(fail)?;
                 first_lane.extend(t.first_lane_words(inst, op).unwrap_or_default());
+                let mut at_offset = false;
                 if let Source::Loaded { load, .. } = source
                     && let Some((_, a)) = out.scalar.iter().find(|s| s.0 == load)
                     && let Some(Term::Value(v)) = a.dynamic.map(|d| t.origin(d))
                     && t.first_lane_source(v).is_some()
                 {
                     offset.push((v, load));
+                    at_offset = true;
+                }
+                if !at_offset && report_reasons() {
+                    t.say_unproven(inst, &source, &out.scalar);
                 }
                 out.descriptors.push(Descriptor { site, role, source });
                 Ok(())
@@ -327,10 +343,26 @@ pub(crate) fn track_graphics(
     for (block, (accesses, mut reads, loads)) in offset_at {
         reads.sort_unstable();
         reads.dedup();
-        if let Ok(proof) = t.waterfall(block, &accesses, &reads) {
-            out.waterfall.compares.extend(proof.compares);
-            out.waterfall.reads.extend(proof.reads);
-            out.waterfall.loads.extend(loads);
+        match t.waterfall(block, &accesses, &reads) {
+            Ok(proof) => {
+                out.waterfall.compares.extend(proof.compares);
+                out.waterfall.reads.extend(proof.reads);
+                out.waterfall.loads.extend(loads);
+            }
+            Err(why) => {
+                // Only a block that branches back to itself is the console's
+                // waterfall loop; the others read such a descriptor once.
+                let retried = matches!(
+                    t.p.blocks[block].exit,
+                    Exit::Branch { taken, .. } if taken == block
+                );
+                if retried && report_reasons() {
+                    let at = t.inst((block, accesses[0])).machine.offset;
+                    eprintln!(
+                        "waterfall: the access at {at:#x} (block {block}) is left a loop: {why}"
+                    );
+                }
+            }
         }
     }
     out.memory_inputs = collect_memory_inputs(&t);
@@ -1816,9 +1848,40 @@ impl<'a> Tracer<'a> {
             .collect()
     }
 
+    /// Why the descriptor `source` of `inst` did not join the per-lane proof,
+    /// on stderr for [`report_reasons`]: its load's offset is per lane but not
+    /// a `v_readfirstlane_b32` result, so [`Self::waterfall`] never sees it. A
+    /// descriptor at a fixed offset is the same entry in every lane and needs
+    /// no proof, so it says nothing.
+    fn say_unproven(&self, inst: &Inst, source: &Source, scalar: &[(Site, Address)]) {
+        let Source::Loaded { load, .. } = *source else {
+            return;
+        };
+        let Some((_, a)) = scalar.iter().find(|s| s.0 == load) else {
+            return;
+        };
+        let Some(Term::Value(v)) = a.dynamic.map(|d| self.origin(d)) else {
+            return;
+        };
+        if self.first_lane_source(v).is_some() {
+            return;
+        }
+        let why = match self.def(v) {
+            Some(one) => format!(
+                "the offset of its descriptor load is a {}, not a v_readfirstlane_b32 result",
+                one.name()
+            ),
+            None => "the offset of its descriptor load is an input or a phi".to_string(),
+        };
+        eprintln!(
+            "waterfall: the access {} at {:#x} is left a loop: {why}",
+            inst.name(),
+            inst.machine.offset
+        );
+    }
+
     /// `t` through VGPR copies (of VGPRs or of scalars) and copies.
-    fn lane_term(&self, mut t: Term) -> Term {
-        for _ in 0..MAX_JOINS * 2 {
+    fn lane_term(&self, mut t: Term) -> Term {        for _ in 0..MAX_JOINS * 2 {
             let Term::Value(v) = t else { break };
             let next = self.vorigin(v);
             if next == t {
