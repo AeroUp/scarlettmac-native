@@ -135,13 +135,16 @@ impl Archive {
     }
 
     /// Counts a pipeline `add` put in the archive.
-    fn add(&self, what: &str, add: impl FnOnce() -> Result<(), String>) {
+    fn add(&self, what: &str, key: &str, add: impl FnOnce() -> Result<(), String>) {
         let started = Instant::now();
         let _changing = self.changing.write().unwrap_or_else(|e| e.into_inner());
         match add() {
             Ok(()) => {
                 self.added.fetch_add(1, Ordering::Relaxed);
                 ADDED.fetch_add(1, Ordering::Relaxed);
+                if logging() {
+                    added_this_run().lock().unwrap_or_else(|e| e.into_inner()).insert(key.to_owned());
+                }
             }
             Err(e) => {
                 if logging() {
@@ -160,9 +163,23 @@ impl Archive {
         }
     }
 
-    /// Counts a pipeline the archive did not have (it is compiled and added).
-    fn miss(&self) {
+    /// Counts a pipeline the archive did not have (it is compiled and added), and with
+    /// `VICTORY_ARCHIVE_LOG` says which one and why: the lookup's own error text, the pipeline's
+    /// key (the same in two runs for the same shaders) and the descriptor fields that decide the
+    /// key, so two runs' logs can be sorted and diffed.
+    fn miss(&self, kind: &str, key: &str, why: &str, fields: &str) {
         MISSES.fetch_add(1, Ordering::Relaxed);
+        if logging() {
+            let again = if added_this_run().lock().unwrap_or_else(|e| e.into_inner()).contains(key) {
+                " (added by this run)"
+            } else {
+                ""
+            };
+            eprintln!(
+                "metal: {kind} pipeline miss key={key}{again}: {} | {fields}",
+                one_line(why)
+            );
+        }
     }
 
     /// The pipeline of `d`: from the archive, else compiled and added.
@@ -175,22 +192,25 @@ impl Archive {
         let started = Instant::now();
         d.setBinaryArchives(Some(&self.list));
         let reading = self.read();
-        if let Ok(p) = dev.newRenderPipelineStateWithDescriptor_options_reflection_error(
+        let why = match dev.newRenderPipelineStateWithDescriptor_options_reflection_error(
             d,
             MTLPipelineOption::FailOnBinaryArchiveMiss,
             None,
         ) {
-            note(started, "render pipeline from the archive");
-            self.hit("render pipeline from the archive");
-            return Ok(p);
-        }
+            Ok(p) => {
+                note(started, "render pipeline from the archive");
+                self.hit("render pipeline from the archive");
+                return Ok(p);
+            }
+            Err(e) => e.localizedDescription().to_string(),
+        };
         drop(reading);
-        self.miss();
+        self.miss("render", crash_key, &why, &render_fields(d));
         // No archive to look in this time: the miss is known, and the compile would read the
         // archive without holding `changing`.
         d.setBinaryArchives(None);
         let p = compile_render(dev, d, crash_key)?;
-        self.add("render pipeline added to the archive", || {
+        self.add("render pipeline added to the archive", crash_key, || {
             self.archive
                 .addRenderPipelineFunctionsWithDescriptor_error(d)
                 .map_err(|e| e.localizedDescription().to_string())
@@ -202,15 +222,17 @@ impl Archive {
     /// again on the frame that first draws with it: seconds each at the first frame of the world.
     pub(crate) fn mesh(&self, dev: &Dev, d: &MTLMeshRenderPipelineDescriptor, crash_key: &str) -> Result<RenderPso, String> {
         let started = Instant::now();
-        if let Some(p) = self.archived_mesh(dev, d) {
-            note(started, "mesh pipeline from the archive");
-            self.hit("mesh pipeline from the archive");
-            return Ok(p);
+        match self.archived_mesh(dev, d) {
+            Ok(p) => {
+                note(started, "mesh pipeline from the archive");
+                self.hit("mesh pipeline from the archive");
+                return Ok(p);
+            }
+            Err(why) => self.miss("mesh", crash_key, &why, &mesh_fields(d)),
         }
-        self.miss();
         d.setBinaryArchives(None);
         let p = compile_mesh(dev, d, crash_key)?;
-        self.add("mesh pipeline added to the archive", || {
+        self.add("mesh pipeline added to the archive", crash_key, || {
             self.archive
                 .addMeshRenderPipelineFunctionsWithDescriptor_error(d)
                 .map_err(|e| e.localizedDescription().to_string())
@@ -218,7 +240,7 @@ impl Archive {
         Ok(p)
     }
 
-    fn archived_mesh(&self, dev: &Dev, d: &MTLMeshRenderPipelineDescriptor) -> Option<RenderPso> {
+    fn archived_mesh(&self, dev: &Dev, d: &MTLMeshRenderPipelineDescriptor) -> Result<RenderPso, String> {
         d.setBinaryArchives(Some(&self.list));
         let _reading = self.read();
         dev.newRenderPipelineStateWithMeshDescriptor_options_reflection_error(
@@ -226,7 +248,7 @@ impl Archive {
             MTLPipelineOption::FailOnBinaryArchiveMiss,
             None,
         )
-        .ok()
+        .map_err(|e| e.localizedDescription().to_string())
     }
 
     /// As [`Self::render`], for a compute function.
@@ -239,20 +261,23 @@ impl Archive {
         let started = Instant::now();
         d.setBinaryArchives(Some(&self.list));
         let reading = self.read();
-        if let Ok(p) = dev.newComputePipelineStateWithDescriptor_options_reflection_error(
+        let why = match dev.newComputePipelineStateWithDescriptor_options_reflection_error(
             d,
             MTLPipelineOption::FailOnBinaryArchiveMiss,
             None,
         ) {
-            note(started, "compute pipeline from the archive");
-            self.hit("compute pipeline from the archive");
-            return Ok(p);
-        }
+            Ok(p) => {
+                note(started, "compute pipeline from the archive");
+                self.hit("compute pipeline from the archive");
+                return Ok(p);
+            }
+            Err(e) => e.localizedDescription().to_string(),
+        };
         drop(reading);
-        self.miss();
+        self.miss("compute", crash_key, &why, &compute_fields(d));
         d.setBinaryArchives(None);
         let p = compile_compute(dev, d, crash_key)?;
-        self.add("compute pipeline added to the archive", || {
+        self.add("compute pipeline added to the archive", crash_key, || {
             self.archive
                 .addComputePipelineFunctionsWithDescriptor_error(d)
                 .map_err(|e| e.localizedDescription().to_string())
@@ -389,6 +414,110 @@ pub fn is_compiler_crash(error: &str) -> bool {
     error.contains("XPC_ERROR_CONNECTION_INTERRUPTED") || error.contains("Compiler encountered an internal error")
 }
 
+/// The pipelines this run put in the archive, by key, while `VICTORY_ARCHIVE_LOG` is on: a miss
+/// for one of them means the archive did not serve what it was given, not that the key differs.
+fn added_this_run() -> &'static std::sync::Mutex<std::collections::BTreeSet<String>> {
+    static KEYS: std::sync::Mutex<std::collections::BTreeSet<String>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    &KEYS
+}
+
+/// Metal's text on one line: its miss text is several lines, and carries the archive key it
+/// computed (the function's hash, the air-nt library's, the plugin's and the framework's), which
+/// is what two runs are compared on. One line per miss keeps both greppable and sortable.
+fn one_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A function's name, or `-` for a stage the descriptor leaves empty.
+fn fn_name(f: Option<&ProtocolObject<dyn MTLFunction>>) -> String {
+    f.map_or_else(|| "-".to_owned(), |f| f.name().to_string())
+}
+
+/// The colour attachments' formats, in order: what decides a render pipeline's key.
+fn color_formats(a: &MTLRenderPipelineColorAttachmentDescriptorArray) -> String {
+    let mut out = String::new();
+    for i in 0..8 {
+        if i > 0 {
+            out.push(',');
+        }
+        // SAFETY: 8 is the array's own count, as `gfx::color_attachments` sets them.
+        let at = unsafe { a.objectAtIndexedSubscript(i) };
+        out.push_str(&format!("{:?}", at.pixelFormat()));
+    }
+    out
+}
+
+/// [`MTLRenderPipelineDescriptor`] as the fields that decide the archive's key, as text: two runs
+/// building the same pipeline print the same line, and one that differs shows where.
+fn render_fields(d: &MTLRenderPipelineDescriptor) -> String {
+    let args = d.vertexDescriptor().map(|vd| {
+        let mut attrs = String::new();
+        // SAFETY: 31 slots, the count of a vertex descriptor's attributes; unused ones read
+        // `Invalid` (32 aborts the process: `vertex attribute index (31) must be < 31`).
+        for i in 0..31 {
+            let at = unsafe { vd.attributes().objectAtIndexedSubscript(i) };
+            if at.format() != MTLVertexFormat::Invalid {
+                attrs.push_str(&format!(
+                    "{}:{:?}:{}:{};",
+                    i,
+                    at.format(),
+                    at.offset(),
+                    at.bufferIndex()
+                ));
+            }
+        }
+        let mut layouts = String::new();
+        // SAFETY: as above, for the 31 buffer layouts a vertex descriptor has.
+        for i in 0..31 {
+            let l = unsafe { vd.layouts().objectAtIndexedSubscript(i) };
+            if l.stride() != 0 {
+                layouts.push_str(&format!("{}:{}:{:?};", i, l.stride(), l.stepFunction()));
+            }
+        }
+        format!("attrs={attrs} layouts={layouts}")
+    });
+    format!(
+        "vs={} ps={} color={} depth={:?} stencil={:?} samples={} topo={:?} {}",
+        fn_name(d.vertexFunction().as_deref()),
+        fn_name(d.fragmentFunction().as_deref()),
+        color_formats(&d.colorAttachments()),
+        d.depthAttachmentPixelFormat(),
+        d.stencilAttachmentPixelFormat(),
+        d.rasterSampleCount(),
+        d.inputPrimitiveTopology(),
+        args.unwrap_or_else(|| "attrs=-".into())
+    )
+}
+
+/// As [`render_fields`], for a mesh pipeline's descriptor.
+fn mesh_fields(d: &MTLMeshRenderPipelineDescriptor) -> String {
+    format!(
+        "object={} mesh={} ps={} color={} depth={:?} stencil={:?} payload={} max_object={} max_mesh={} groups={}",
+        fn_name(d.objectFunction().as_deref()),
+        fn_name(d.meshFunction().as_deref()),
+        fn_name(d.fragmentFunction().as_deref()),
+        color_formats(&d.colorAttachments()),
+        d.depthAttachmentPixelFormat(),
+        d.stencilAttachmentPixelFormat(),
+        d.payloadMemoryLength(),
+        d.maxTotalThreadsPerObjectThreadgroup(),
+        d.maxTotalThreadsPerMeshThreadgroup(),
+        d.maxTotalThreadgroupsPerMeshGrid()
+    )
+}
+
+/// As [`render_fields`], for a compute pipeline's descriptor.
+fn compute_fields(d: &MTLComputePipelineDescriptor) -> String {
+    format!(
+        "fn={} multiple_of_width={} max_threads={} indirect={}",
+        fn_name(d.computeFunction().as_deref()),
+        d.threadGroupSizeIsMultipleOfThreadExecutionWidth(),
+        d.maxTotalThreadsPerThreadgroup(),
+        d.supportIndirectCommandBuffers()
+    )
+}
+
 /// Logs slow pipeline work, as `msc` does a slow conversion: the frame's thread waits for it.
 fn note(started: Instant, what: &str) {
     let ms = started.elapsed().as_millis();
@@ -506,13 +635,13 @@ mod tests {
         let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
         let dir = tempfile::tempdir().unwrap();
         let first = Archive::open_in(&dev, dir.path()).unwrap();
-        assert!(first.archived_mesh(&dev, &mesh_descriptor(&dev)).is_none());
+        assert!(first.archived_mesh(&dev, &mesh_descriptor(&dev)).is_err());
         first.mesh(&dev, &mesh_descriptor(&dev), "mesh").unwrap();
         // Written here, not left to the drop: the writing thread may hold the archive just then.
         first.save();
         drop(first);
         let second = Archive::open_in(&dev, dir.path()).unwrap();
-        assert!(second.archived_mesh(&dev, &mesh_descriptor(&dev)).is_some());
+        assert!(second.archived_mesh(&dev, &mesh_descriptor(&dev)).is_ok());
     }
 
     /// A file Metal will not load is kept beside the archive (`.rejected`) instead of deleted, so
