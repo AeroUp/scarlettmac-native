@@ -10,6 +10,8 @@ mod ambient;
 #[cfg(target_os = "macos")]
 mod archive;
 #[cfg(target_os = "macos")]
+mod clearuav;
+#[cfg(target_os = "macos")]
 pub use archive::{counts as archive_counts, is_compiler_crash};
 pub mod disk;
 /// `VICTORY_TRACE_FRAME`: per-frame command buffer and per-pass GPU and CPU times (macOS only).

@@ -42,6 +42,8 @@ mod state_tests;
 mod texture_tests;
 #[path = "title_tests.rs"]
 mod title_tests;
+#[path = "uav_tests.rs"]
+mod uav_tests;
 
 fn host() -> Option<Host> {
     if !std::path::Path::new(victory_metal::msc::DEFAULT_DYLIB).exists()
@@ -448,6 +450,15 @@ fn a_buffer_copy_across_title_pages_copies_the_title_mapping() {
     l.copy_buffer_region(title.va + dst as u64, title.va + src as u64, 256);
     run(&h, &[&l]);
     assert_eq!(title.read::<u32>(dst, 64), (0..64).collect::<Vec<_>>());
+}
+
+/// A title on the Metal backend with a pool of `pages` pages the "title" sees at its alias: what a
+/// clear needs (no shader is translated, so this does not need the Metal Shader Converter).
+fn pool_title(pages: usize) -> Option<(crate::native::title::Title<Metal>, Pool)> {
+    let metal = Metal::new().ok()?;
+    let title = crate::native::title::Title::new(metal, Default::default());
+    let pool = Pool::new(&title.host, pages);
+    Some((title, pool))
 }
 
 fn run(h: &Host, lists: &[&NativeList<Metal>]) {

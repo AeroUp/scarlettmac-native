@@ -1044,3 +1044,45 @@ The fault itself is not attributed to reuse. A reused view is the object the old
 from the same parent texture or `Buffer`. The host hands out a `Buffer` (pool, wrap of title pages, page range
 over holes) only while it holds it as current, so every heap entry names the same memory as on the old path.
 The kept views only lengthen the life of view objects, inside their parent. World runs fault on `main` too.
+
+## Unordered access clears (`ClearUnorderedAccessViewUint` / `...Float`), 29 November
+
+Both calls were aliased to `ignored_state` on the native host: nothing was written, so the title's counters, indirect
+argument buffers, histograms, transient aliased views and its 1280x720 `RGBA16F` scene target (cleared through a UAV
+view, not `ClearRenderTargetView`) kept whatever the previous use left, 84 to 97% of the target's texels `NaN` or
+`Inf` in the pass trace (`aero-fence-r1`). They now run on the GPU, in order with the rest of the list.
+
+- **The view** is the one the title made at its CPU handle (`descriptor::view`, then
+  `native/descriptors.rs::uav_clear`): a buffer's address and element size (its structure stride, 4 bytes for a raw
+  view, else its format's) or a texture's resource, format, level and array layers (a 3D view's whole volume of the
+  level). The element's bytes come from `native/uav.rs`, which packs the four components into the format's own bytes
+  (32- and 16-bit floats, `UNORM`/`SNORM` of 8 and 16 bits, unsigned integers, `R10G10B10A2`, `R11G11B10`), or takes
+  them as 32-bit words for a raw or structured buffer.
+- **A buffer's clear** is Metal's own `fillBuffer` when all of the element's bytes are the same (every all-zero clear:
+  counters, histograms, the scene target), else a kernel of the host's (`victory-metal/src/clearuav.rs`) writes the
+  pattern a byte a thread, in dispatches of at most 16 MiB.
+- **A texture's clear** cannot be a render pass clear: the title's UAV textures are made without
+  `ALLOW_RENDER_TARGET` (`render_target=false, unordered_access=true`), and Metal's clear needs a renderable attachment.
+  The kernel (or the fill) writes one image of the value into a buffer of the host's, and the blit copies it into the
+  view's level, layers and rectangles (a 3D texture's depth planes through the copies' depth origin). That is also
+  what reaches a level other than 0 and a layer subset: the host makes a one-layer view in the descriptor's format when
+  the view names fewer layers than the texture has.
+- **Sync**: the clear is a pass of its own (`Pass::ClearUav`), between the passes recorded around it, so a dispatch that
+  reads the buffer afterwards runs after the clear. A texture it writes is the GPU's from the next submission on
+  (`trace_bump(key, 1)`, as a render target clear is), so title memory is not uploaded over it.
+
+Switches, both read once:
+
+- `VICTORY_NO_CLEAR_UAV=1`: clears are dropped again, as before this change (one build's A/B).
+- `VICTORY_TRACE_CLEAR_UAV=1` (off by default): `unordered access clear` for the first 64 distinct views cleared
+  (`at=` the resource or title address, `format`, `mip`, `images`, dimensions, `rects`, the value, and whether it was
+  the uint or the float call), and `an unordered access clear was not recorded` for the first 12 kinds of skip with
+  the reason (`why`).
+
+**Skipped, and why:** a placed (memory-only) UAV texture, a whole-resource view with no description, and formats the
+host's encoder does not know (`R9G9B9E5`, `B5G5R5A1`, `ABGR4`, block-compressed, depth) are left as they are and traced.
+A structured buffer whose element is wider than 16 bytes is not cleared either: the host's pattern is 16 bytes.
+
+Tests: `victory-gpu` `native::uav_tests` (a buffer of `R32_UINT`, a structured buffer, an `RGBA16F` and an
+`R11G11B10F` texture filled with `NaN`, a level and layer subset, rectangles, a 3D volume) and `native::uav` (the
+encoder); `victory-metal` `clearuav` (the kernel builds, the fill's byte, the rectangles of a clear).

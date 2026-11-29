@@ -2088,6 +2088,48 @@ impl<B: PresentBackend> Title<B> {
         None
     }
 
+    /// The host texture a clear of title texture `key` writes: the texture itself when the view is
+    /// the whole of it, else a view of `slices` in `format`. `None` when the host has neither.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn clear_view(
+        &mut self,
+        key: usize,
+        format: Option<Format>,
+        slices: Option<(usize, usize)>,
+    ) -> Option<Rc<B::Texture>> {
+        self.realize(key);
+        let key = self.owner_of(key);
+        let t = self.textures.get_mut(&key)?;
+        (t.used, t.last_frame) = (self.budget.serial, crate::queue::presented());
+        t.last_used_at = std::time::Instant::now();
+        let own = t.info.desc()?.format;
+        let format = format.unwrap_or(own);
+        if format == own && slices.is_none() {
+            return Some(t.texture.clone());
+        }
+        let view = ViewDesc {
+            format,
+            // The levels stay absolute: the clear names the view's level by its own number.
+            mips: (0, usize::MAX),
+            slices: slices.unwrap_or((0, usize::MAX)),
+        };
+        if let Some((_, texture)) = t.target_views.iter().find(|(cached, _)| *cached == view) {
+            return Some(texture.clone());
+        }
+        match self.host.backend.create_texture_view(&t.texture, &view) {
+            Ok(texture) => {
+                let texture = Rc::new(texture);
+                self.host.note_target_view(&texture, &t.texture);
+                t.target_views.push((view, texture.clone()));
+                Some(texture)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, ?view, "no host view for an unordered access clear");
+                None
+            }
+        }
+    }
+
     /// The GPU writes title texture `key` (made already): a copy, draw or clear recorded into it,
     /// or a prepared dispatch's unordered-access view of it. From now on the host texture is the
     /// GPU's and the CPU-side sync no longer fills it from title memory (which titles change under

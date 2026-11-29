@@ -56,6 +56,7 @@ pub mod shaders;
 pub mod state;
 pub mod textures;
 pub mod title;
+pub mod uav;
 #[cfg(target_os = "macos")]
 pub(crate) mod title_watch;
 
