@@ -1153,3 +1153,126 @@ fn a_mask_joins_number_left_unmade_is_not_read_from_the_cache() {
         "{r:?}"
     );
 }
+
+/// Lanes below 20 enter an arm an `s_cbranch_execz` skips when none does; before it `s[20:21]`
+/// (`s20` in 32 lanes) holds data, and the arm copies the mask of lanes below 8 there (`arm`
+/// swapped with `before`: the mask before the branch and data in the arm). After the join it is
+/// used as a mask (`s_and` with EXEC) and read as data (`s_bcnt1`).
+fn skip_join(wave64: bool, before: &[u32], arm: &[u32]) -> Vec<u32> {
+    let mut v = vec![0xD4C4_0008, 0x0002_0088]; // v_cmp_gt_u32_e64 s8 (s[8:9]), 8, v0
+    v.extend_from_slice(before);
+    v.push(0x7D88_0094); // v_cmp_gt_u32_e32 vcc, 20, v0
+    v.push(if wave64 { 0xBE84_246A } else { 0xBE84_3C6A }); // s_and_saveexec s4 (s[4:5]), vcc
+    v.push(0xBF88_0000 | arm.len() as u32); // s_cbranch_execz L1
+    v.extend_from_slice(arm);
+    v.extend_from_slice(&if wave64 {
+        [
+            0x88FE_047E, // L1: s_or_b64 exec, exec, s[4:5]
+            0x8796_7E14, // s_and_b64 s[22:23], s[20:21], exec (used as a mask)
+            0xBE98_1014, // s_bcnt1_i32_b64 s24, s[20:21] (read as data)
+        ]
+    } else {
+        [
+            0x887E_047E, // L1: s_or_b32 exec_lo, exec_lo, s4
+            0x8716_7E14, // s_and_b32 s22, s20, exec_lo (used as a mask)
+            0xBE98_0F14, // s_bcnt1_i32_b32 s24, s20 (read as data)
+        ]
+    });
+    v.push(0x7E02_0218); // v_mov_b32 v1, s24
+    v
+}
+
+/// `s_mov_b32 s20, 0x1234` (and `s_mov_b32 s21, 0` in 64 lanes): the data.
+fn data(wave64: bool) -> Vec<u32> {
+    let mut v = vec![0xBE94_03FF, 0x0000_1234];
+    if wave64 {
+        v.push(0xBE95_0380);
+    }
+    v
+}
+
+/// `s_mov_b64 s[20:21], s[8:9]` (`s_mov_b32 s20, s8` in 32 lanes): the mask.
+fn mask(wave64: bool) -> Vec<u32> {
+    vec![if wave64 { 0xBE94_0408 } else { 0xBE94_0308 }]
+}
+
+/// A register holding a mask on one edge of an EXEC skip's join and data on the other, read as
+/// data after it. The console's wave runs the arm whenever a lane enters it, so its register
+/// is then what the arm left, in the lanes that skipped too; a lane of the skip edge reads the
+/// arm's number from a lane that ran it (`Lower::wave_join_number`). Refused as "a register
+/// joining a lane mask and data, read as data" before: the join is per lane.
+#[test]
+fn a_mask_joined_with_data_at_an_exec_skip_is_what_the_wave_left() {
+    for wave64 in [false, true] {
+        for (before, arm) in [(data(wave64), mask(wave64)), (mask(wave64), data(wave64))] {
+            let body = skip_join(wave64, &before, &arm);
+            // On a 32-lane host a 64-lane wave's lane read goes through group-shared memory.
+            let runs: Vec<(Result<Lowered, crate::ShaderError>, bool)> = if wave64 {
+                vec![
+                    (lowered(&body, 64, false), true),
+                    (lowered(&body, 64, true), false),
+                ]
+            } else {
+                vec![(lowered32(&body, 32), true)]
+            };
+            for (r, read_lane) in runs {
+                let l = r.unwrap_or_else(|e| panic!("wave64 {wave64}: {e}"));
+                assert_eq!(
+                    !l.wave_read_lane_calls.is_empty(),
+                    read_lane,
+                    "wave64 {wave64}"
+                );
+            }
+        }
+    }
+}
+
+/// [`skip_join`] with the arm skipped on VCC (`s_cbranch_vccz`, EXEC left as it is) instead of
+/// on EXEC: whether the wave runs the arm is not whether a lane does, so it stays refused, and
+/// says why.
+#[test]
+fn a_mask_joined_with_data_past_a_vcc_skip_stays_refused() {
+    for wave64 in [false, true] {
+        let mut body = skip_join(wave64, &data(wave64), &mask(wave64));
+        let at = body.iter().position(|&w| w == 0xBF88_0001).unwrap();
+        body[at] = 0xBF86_0001; // s_cbranch_vccz L1
+        let r = if wave64 {
+            lowered(&body, 64, false)
+        } else {
+            lowered32(&body, 32)
+        };
+        let Err(crate::ShaderError::Unsupported { what, .. }) = r else {
+            panic!("wave64 {wave64}: a VCC skip's join translated");
+        };
+        assert!(
+            what.contains("not an EXEC skip's"),
+            "wave64 {wave64}: {what}"
+        );
+    }
+}
+
+/// [`skip_join`] whose arm copies the mask, leaves for the join on a value the same in every
+/// lane (`s_cmp_eq_u32 s6, 0; s_cbranch_scc1`, `s6` the first lane's `v0`), and else writes
+/// data: the join has an edge from the skip and two out of the region. The wave leaves the
+/// region by one of them, its lanes with it, so a lane of the skip reads what a lane from the
+/// region holds.
+#[test]
+fn a_mask_joined_with_data_at_an_exec_skip_with_an_early_exit_is_what_the_wave_left() {
+    for wave64 in [false, true] {
+        let mut before = vec![0x7E0C_0500]; // v_readfirstlane_b32 s6, v0
+        before.extend(data(wave64));
+        let mut arm = mask(wave64);
+        let rest = data(wave64);
+        arm.push(0xBF06_8006); // s_cmp_eq_u32 s6, 0
+        arm.push(0xBF85_0000 | rest.len() as u32); // s_cbranch_scc1 L1
+        arm.extend(rest);
+        let body = skip_join(wave64, &before, &arm);
+        let r = if wave64 {
+            lowered(&body, 64, false)
+        } else {
+            lowered32(&body, 32)
+        };
+        let l = r.unwrap_or_else(|e| panic!("wave64 {wave64}: {e}"));
+        assert!(!l.wave_read_lane_calls.is_empty(), "wave64 {wave64}");
+    }
+}

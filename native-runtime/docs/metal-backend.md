@@ -732,6 +732,46 @@ and raises fence values.
   scalar the host cannot make poisons its whole VGPR value, so a `v_readlane` of a *different* lane,
   whose value is known, refuses too. Per-lane values through the register's phis would let the
   descriptor dword be spilt and never read.
+- **A register joining a lane mask and data at an EXEC skip** (29 November; issues #5 and #11). The
+  199 kept programs refused as "a register joining a lane mask and data, read as data" were all
+  32-lane compute programs whose SGPR (often one of an 8-dword descriptor load's) holds a lane mask on
+  one edge of a join and data on the other, where the join follows an `s_cbranch_execz` over an arm:
+  the mask is a `v_cmp` (or an `s_andn2`/`s_or` of compares, or a mask join) copied into the register
+  by `s_mov_b32` in the arm or before the branch, the data an `s_load`/`s_buffer_load`, an `s_mul` of
+  loaded values, a constant or a `v_readlane`; the joined value is spilled (`v_writelane_b32`),
+  copied, swapped (`s_xor`), compared (`s_cmp_lg_i32`) or carried into later joins. On the console
+  the register is the wave's: the wave runs the arm whenever one of its lanes enters it, so after the
+  join every lane, the skipping ones too, holds what the arm left; only when no lane enters does it
+  hold what the skip brings. The per-lane join gave a skipping lane the skip's number, which a
+  `v_writelane` then spilled to the restoring lane. Now (`Lower::skip_join_edge`,
+  `Lower::wave_join_number`) such a join is the console's: a lane of the skip edge reads, at the top
+  of the join, the number of the first lane that came from the arm (a ballot of "came from the arm",
+  then `waveReadLaneAt`; through the exchange across the halves of a wave64 on a 32-lane host), or
+  its own where none did. It applies where the skip is `s_cbranch_execz`/`execnz` (the wave enters
+  the region exactly when a lane does), the region has no other way in and no end, and its only ways
+  out lead to the join: its fallthrough or branches on a value the same in every lane (the wave and
+  its lanes leave by the same edge; 9 of the programs have such an early exit). Elsewhere it stays
+  refused, with the reason saying which: "...: at a per-lane join that is not an EXEC skip's" (a
+  per-lane loop, a skip on VCC) or "...: without the console's lanes" (pixel and vertex programs).
+  A failed numbering leaves nothing a later read takes (its phis get zeros and the numbers cached on
+  the way are dropped), so a program that never needed the value is refused no more than before.
+  Sweep of the 31,597 kept containers: 38 newly translated (`424cd8ae96f3d6e5` among them), 0
+  regressions, and no program left with this reason: 81 move to "a lane mask holding lanes elsewhere
+  read as data: not written by a scalar ALU instruction" (`15120460b1c6f21f`), 33 to "a descriptor
+  read only as data" (`a45ddc5bf29fa1ed`), 29 to "a constant buffer's descriptor read as data", 14 to
+  "an image dimension (cube or MSAA)" (`34b2260aea58dc1f`), 7 to "a lane mask read as data" and 2 to
+  "a join whose incoming values were not all made" (behind which is the not-a-scalar-ALU class).
+  112 programs that translated change output: each read the join with a vector instruction (mostly a
+  `v_writelane_b32` spill) whose result was given up on and never needed, and now gets the number
+  (and the lane read that makes it). Tests: `mask_tests::a_mask_joined_with_data_at_an_exec_skip_*`
+  and `..._past_a_vcc_skip_stays_refused`, and on the GPU `victory-gpu` `mask_join_tests` (the wave
+  model of `guard_tests.rs` from #28, copied and given the register): 10,000 random programs in 32-
+  and 64-lane waves (`VICTORY_TEST_MASK_JOIN_PROGRAMS=5000`) match the console, 2,607 of which main
+  refuses. Seen there and not changed: a vector instruction whose value is given up on under a guard,
+  then written again under another guard, leaves the lanes outside both guards 0 instead of refusing
+  (`Lower::write_placed` takes the old value as 0); and the translation takes a join of two data
+  values per lane, which the console compiler never needs (it keeps such a value in a VGPR), so the
+  random programs avoid both.
 - **Title memory at computed addresses: the pool-offset contract** (`native/addr.rs`, compute shaders). A
   shader that reads or writes through a pointer it computes (`global_*`, `s_load` from a loaded address,
   atomics, BVH nodes) finds the memory through the translator's page table (`emit` "Title memory"): per
