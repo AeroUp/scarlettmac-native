@@ -16436,7 +16436,7 @@ pub(crate) const SPLIT_LDS: &str = "LDS shared in a wave the host splits, in div
 /// The refusal of a cross-lane operation between host waves in divergent code.
 /// A wave vote as a branch (`Structured::votes`) where no ballot gives the console's mask.
 pub(crate) const VOTE_STAGE: &str = "a branch on a wave vote in a mesh, hull or geometry program";
-pub(crate) const DIVERGENT_EXCHANGE: &str = "a cross-lane operation between host waves in divergent code";
+pub const DIVERGENT_EXCHANGE: &str = "a cross-lane operation between host waves in divergent code";
 
 /// Blocks each lane runs exactly once: no cycle through them, and on every
 /// path from the entry to an end. Group barriers go only there.
