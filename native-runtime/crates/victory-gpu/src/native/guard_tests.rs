@@ -69,9 +69,9 @@ enum Node {
     /// `dst = op(src0, v[src1])`.
     Valu(BinOp, u32, Src, u32),
     /// `vcc = src0 op v[src1]` in each lane on (off lanes get 0), then `v_cndmask_b32 dst, a,
-    /// v[b], vcc`. A compare is read where it is made: a lane that left a loop early holds 0 in
-    /// VCC after it on the console, and its own last compare in the translation
-    /// (`vcc_after_a_loop_holds_only_the_lanes_of_its_last_iteration`).
+    /// v[b], vcc`. ([`BinOp::Cndmask`] reads VCC wherever it is, such as after a loop, where a
+    /// lane that left early holds 0:
+    /// `vcc_after_a_loop_holds_only_the_lanes_of_its_last_iteration`.)
     Select((CmpOp, Src, u32), u32, Src, u32),
     /// A compare, `s_and_saveexec`, the arm, and for an else `s_andn2 exec, saved, exec` and its
     /// arm, then `s_or exec, exec, saved`; `skip`s are `s_cbranch_execz` over an arm.
@@ -366,15 +366,25 @@ impl Wave {
                     self.cmp(cmp);
                     self.run(&[Node::Valu(BinOp::Cndmask, dst, a, b)]);
                 }
-                Node::If { cmp, then, els, .. } => {
-                    // A skip over an arm with no lane on changes nothing these arms can do.
+                Node::If {
+                    cmp,
+                    skip,
+                    then,
+                    els,
+                } => {
+                    // An arm a branch skips with no lane on does not run: a compare in it would
+                    // write VCC.
                     self.cmp(*cmp);
                     let saved = self.exec;
                     self.exec = saved & self.vcc;
-                    self.run(then);
-                    if let Some((_, els)) = els {
+                    if !(*skip && self.exec == 0) {
+                        self.run(then);
+                    }
+                    if let Some((skip, els)) = els {
                         self.exec = saved & !self.exec;
-                        self.run(els);
+                        if !(*skip && self.exec == 0) {
+                            self.run(els);
+                        }
                     }
                     self.exec |= saved;
                 }
@@ -649,13 +659,12 @@ fn uneven_loop(k: u32) -> Node {
     }
 }
 
-// Not fixed: each lane leaves a loop on its own, and what runs after it relies on the host
-// compiler running the lanes together again, which Apple's does not always do. The fix (lanes
-// that leave a loop together, as on the console) is designed in `docs/metal-backend.md`, "Lane
-// reads in divergent code".
+// Each lane leaving a loop on its own, what runs after it relied on the host compiler running the
+// lanes together again, which Apple's does not always do. Where something after the loop reads
+// other lanes or VCC, the lanes now leave together, as on the console (`structure`,
+// `converged_loops`; `docs/metal-backend.md`, "Lane reads in divergent code").
 
 #[test]
-#[ignore = "lanes leave a divergent loop one by one (docs/metal-backend.md)"]
 fn a_lane_read_after_two_divergent_loops_waits_for_every_lane() {
     let Some(mut g) = Gpu::new() else { return };
     // Lane 30 leaves the first loop after 3 iterations, lanes 3, 7, ... after 4; those read
@@ -673,7 +682,6 @@ fn a_lane_read_after_two_divergent_loops_waits_for_every_lane() {
 }
 
 #[test]
-#[ignore = "lanes leave a divergent loop one by one (docs/metal-backend.md)"]
 fn vcc_after_a_loop_holds_only_the_lanes_of_its_last_iteration() {
     let Some(mut g) = Gpu::new() else { return };
     for wave64 in [false, true] {
@@ -684,6 +692,23 @@ fn vcc_after_a_loop_holds_only_the_lanes_of_its_last_iteration() {
         ];
         g.check(&p, wave64).unwrap();
     }
+    // Lanes 31 and up, each leaving after `1 + (lane + 1) % 4` iterations: in a 64-lane wave the
+    // lower half's one lane leaves after the first and the upper half goes on to the fourth, so
+    // both halves must go round until the whole wave has left. Lane 31 then holds 0.
+    let p = [Node::If {
+        cmp: (CmpOp::Lt, Src::K(30), 0),
+        skip: false,
+        then: vec![
+            Node::Loop {
+                k: 0,
+                add: 1,
+                body: vec![V1_PLUS_1],
+            },
+            Node::Valu(BinOp::Cndmask, 2, Src::V(3), 4),
+        ],
+        els: None,
+    }];
+    g.check(&p, true).unwrap();
 }
 
 // ---- random programs ----
@@ -729,6 +754,18 @@ struct Gen {
     lanes: u32,
     sites: u32,
     loops: u32,
+    /// VCC holds in each lane that runs here what the console's does: a compare's result, the
+    /// last compare of a loop, or an if's own compare. Not past an else arm that a branch skips
+    /// and that writes VCC: lanes of the first arm skip it one by one and keep their own compare,
+    /// where the console wave runs the arm and writes 0 for them.
+    vcc: bool,
+}
+
+/// Whether running `nodes` can write VCC.
+fn writes_vcc(nodes: &[Node]) -> bool {
+    nodes
+        .iter()
+        .any(|n| matches!(n, Node::Select(..) | Node::If { .. } | Node::Loop { .. }))
 }
 
 impl Gen {
@@ -746,8 +783,15 @@ impl Gen {
                 let cmp = r.cmp();
                 let skip = r.below(2) == 0;
                 let els = (r.below(2) == 0).then_some(r.below(2) == 0);
+                // Each arm starts with the if's compare in VCC, or 0 in the else arm's lanes.
+                self.vcc = true;
                 let then = self.body(depth + 1, converged && !skip);
+                let then_vcc = self.vcc;
+                self.vcc = true;
                 let els = els.map(|s| (s, self.body(depth + 1, converged && !s)));
+                self.vcc = then_vcc
+                    && (els.is_none() || self.vcc)
+                    && !matches!(&els, Some((true, arm)) if writes_vcc(arm));
                 Node::If {
                     cmp,
                     skip,
@@ -758,21 +802,19 @@ impl Gen {
             20..=27 if depth < 3 && self.loops < 2 => {
                 self.loops += 1;
                 let (k, add) = (self.loops - 1, r.below(4));
-                Node::Loop {
-                    k,
-                    add,
-                    body: self.body(depth + 1, false),
-                }
+                let body = self.body(depth + 1, false);
+                // The loop's last compare.
+                self.vcc = true;
+                Node::Loop { k, add, body }
             }
             28..=35 if self.sites < 20 => {
                 self.sites += 1;
                 Node::Store(r.data(), self.sites - 1)
             }
             36..=39 => Node::Atomic(r.data()),
-            // Not after a loop: lanes that left it early may run the read apart from those that
-            // left last, and then miss them (`a_lane_read_after_two_divergent_loops_waits_for_every_lane`,
-            // `docs/metal-backend.md`).
-            40..=47 if converged && self.loops == 0 => Node::ReadLane {
+            // After loops too: their lanes leave together where a read follows
+            // (`a_lane_read_after_two_divergent_loops_waits_for_every_lane`).
+            40..=47 if converged => Node::ReadLane {
                 src: r.data(),
                 lane: r.below(u64::from(self.lanes)),
                 dst: r.data(),
@@ -780,15 +822,17 @@ impl Gen {
             // Under guards with no branch too, where every thread runs the read and EXEC's first
             // lane is the ballot's; in a 64-lane wave both host waves read the console wave's.
             // Not where lanes branched away (the host's first lane in a 64-lane wave is each
-            // half's there) or after a loop (`docs/metal-backend.md`).
-            48..=51 if converged && self.loops == 0 => Node::ReadFirst {
+            // half's there).
+            48..=51 if converged => Node::ReadFirst {
                 src: r.data(),
                 dst: r.data(),
             },
             52..=63 => {
                 let cmp = r.cmp();
+                self.vcc = true;
                 Node::Select(cmp, r.data(), r.src(), r.data())
             }
+            64..=69 if self.vcc => Node::Valu(BinOp::Cndmask, r.data(), r.src(), r.data()),
             _ => {
                 let op = [
                     BinOp::Add,
@@ -813,9 +857,27 @@ fn random(seed: u64, wave64: bool) -> Vec<Node> {
         lanes: if wave64 { 64 } else { 32 },
         sites: 0,
         loops: 0,
+        vcc: false,
     };
     let n = 3 + g.rng.below(6);
     (0..n).map(|_| g.node(0, true)).collect()
+}
+
+/// Whether `nodes` read lanes or VCC after a loop (in program order, past the loop's body).
+fn reads_after_a_loop(nodes: &[Node], looped: &mut bool) -> bool {
+    nodes.iter().any(|n| match n {
+        Node::Loop { body, .. } => {
+            let inside = reads_after_a_loop(body, looped);
+            *looped = true;
+            inside
+        }
+        Node::If { then, els, .. } => {
+            reads_after_a_loop(then, looped)
+                || els.as_ref().is_some_and(|(_, e)| reads_after_a_loop(e, looped))
+        }
+        Node::ReadLane { .. } | Node::ReadFirst { .. } | Node::Valu(BinOp::Cndmask, ..) => *looped,
+        _ => false,
+    })
 }
 
 /// How many random programs of each wave size [`random_programs_match_the_console`] runs:
@@ -831,17 +893,18 @@ fn programs() -> u64 {
 fn random_programs_match_the_console() {
     let Some(mut g) = Gpu::new() else { return };
     let mut refused: BTreeMap<String, u32> = BTreeMap::new();
-    let mut ran = 0;
+    let (mut ran, mut after) = (0, 0);
     for wave64 in [false, true] {
         for seed in 0..programs() {
             let p = random(seed * 2 + u64::from(wave64), wave64);
+            after += u32::from(reads_after_a_loop(&p, &mut false));
             match g.check(&p, wave64) {
                 Ok(()) => ran += 1,
                 Err(why) => *refused.entry(why).or_default() += 1,
             }
         }
     }
-    eprintln!("ran {ran}, refused {refused:?}");
+    eprintln!("ran {ran} ({after} read lanes or VCC after a loop), refused {refused:?}");
     assert!(
         ran as u64 * 10 >= programs() * 2 * 9,
         "most translate: {refused:?}"

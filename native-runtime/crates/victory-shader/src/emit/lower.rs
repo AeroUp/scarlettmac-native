@@ -1234,7 +1234,12 @@ impl<'a> Lower<'a> {
             if host32 {
                 // Whole-wave sections are reductions over the console's
                 // 64 lanes (`halves.rs`).
-                let needs = console_lanes || super::wave::has_sections(p) || x.st.lockstep;
+                // A loop whose lanes leave together in a group of one console wave: both halves
+                // ask whether a lane of the wave is on (`Lower::any_lane`).
+                let needs = console_lanes
+                    || super::wave::has_sections(p)
+                    || x.st.lockstep
+                    || one_wave && !x.st.converged.is_empty();
                 // A first-lane read may read the other half's lane (`Lower::wide_first_lane`); a
                 // waterfall loop's reads each lane's own.
                 let first_lane = insts().any(|i| {
@@ -1260,14 +1265,14 @@ impl<'a> Lower<'a> {
                         // The console wave's own uniform branches count too
                         // (`wave_blocks`), and so do loops every lane of the
                         // wave runs the same number of times (`in_step`).
-                        let step = in_step(p, x.st);
+                        let step = in_step(p, x.st, true);
                         let mut blocks = wave_blocks(p, x.st);
                         for (b, s) in blocks.iter_mut().zip(step) {
                             *b |= s;
                         }
                         blocks
                     } else {
-                        in_step(p, x.st)
+                        in_step(p, x.st, false)
                     };
                     for (o, at_barrier) in once.iter_mut().zip(barrier_blocks(p, x.st)) {
                         *o |= at_barrier;
@@ -4725,7 +4730,28 @@ impl<'a> Lower<'a> {
             }
             Atom::Opaque(..) => Err("an opaque lane mask"),
             Atom::Constant(_) => Err("a constant lane mask"),
+            Atom::Any(m, b) => self.any_lane(m, b, at),
         }
+    }
+
+    /// [`Atom::Any`]: whether some lane of the console wave has its bit of `m` where IR block `b`
+    /// ends, in DXIL block `at` (the branch of a loop whose lanes leave together). Every lane of
+    /// the console wave that is in the loop runs this together. A host wave is a console wave,
+    /// or with `halves` both halves meet through the exchange where they arrive together
+    /// (`exchange_site`). Elsewhere each half asks its own lanes: its loop then goes round as
+    /// long as one of them is on, and the halves can leave at different iterations.
+    fn any_lane(&mut self, m: Bool, b: usize, at: usize) -> Result<V, Why> {
+        let care = self.x.st.reach[b];
+        let f = self.form(m, care);
+        let on = self.boolean(f, at)?;
+        let (lo, hi) = if self.halves && self.exchange_site(b).is_ok() {
+            self.wide_ballot(at, b, on)?
+        } else {
+            self.host_ballot(at, on)
+        };
+        let either = self.s.m.bin(at, Bin::Or, lo, hi);
+        let z = self.s.m.i32(0);
+        Ok(self.s.m.cmp(at, pred::NE, either, z))
     }
 
     /// The bit of lane `lane` in the mask `lo`, `hi`.
@@ -15767,6 +15793,7 @@ impl<'a> Lower<'a> {
                 }
                 Atom::Opaque(lo, hi) => tainted.contains(&lo) || tainted.contains(&hi),
                 Atom::Constant(_) => false,
+                Atom::Any(m, _) => self.touches(m, env, tainted),
             } {
                 return true;
             }
@@ -15774,7 +15801,7 @@ impl<'a> Lower<'a> {
                 Atom::Phi(v) => self.joined_mask(env, v),
                 Atom::Lane(v) | Atom::Uniform(v) | Atom::Quad(v) => self.compared(env, v),
                 Atom::Opaque(lo, hi) if lo == hi => self.compared(env, lo),
-                Atom::Opaque(..) | Atom::Constant(_) => None,
+                Atom::Opaque(..) | Atom::Constant(_) | Atom::Any(..) => None,
             };
             match known {
                 Some(true) => stack.push(hi),
@@ -15914,7 +15941,8 @@ impl<'a> Lower<'a> {
     fn uniform_atom(&self, a: Atom) -> bool {
         let st = &self.x.st;
         match a {
-            Atom::Uniform(_) => true,
+            // The same in every lane of a host wave at least (`Lower::any_lane`).
+            Atom::Uniform(_) | Atom::Any(..) => true,
             Atom::Lane(v) => self.def_inst(v).is_some_and(|i| {
                 i.reads.iter().all(|&(r, x)| match r {
                     Reg::V(_) => false,
@@ -16728,7 +16756,7 @@ pub(crate) fn once_blocks(p: &Program) -> Vec<bool> {
 /// Scalars are assumed alike until shown otherwise (a loop counter needs
 /// itself), and the regions and the scalars are narrowed together to a
 /// fixed point. With an indirect branch, the blocks each thread runs once.
-pub(crate) fn in_step(p: &Program, st: &Structured) -> Vec<bool> {
+pub(crate) fn in_step(p: &Program, st: &Structured, one_wave: bool) -> Vec<bool> {
     let Some(regions) = halves::branch_regions(st) else {
         return once_blocks(p);
     };
@@ -16775,11 +16803,14 @@ pub(crate) fn in_step(p: &Program, st: &Structured) -> Vec<bool> {
             let LaneExit::Branch { when, .. } = st.exits[*d] else {
                 continue;
             };
-            let together = st
-                .bools
-                .support(when)
-                .iter()
-                .all(|a| matches!(a, Atom::Uniform(v) if alike.contains(v)));
+            // A loop whose lanes leave together goes round as long as a lane of its console
+            // wave is on, which the group's other waves do not share; in a group of one console
+            // wave its halves ask together where they arrive together (`Lower::any_lane`).
+            let together = st.bools.support(when).iter().all(|a| match a {
+                Atom::Uniform(v) => alike.contains(v),
+                Atom::Any(..) => one_wave,
+                _ => false,
+            });
             if !together {
                 for (b, &r) in region.iter().enumerate() {
                     step[b] &= !r;

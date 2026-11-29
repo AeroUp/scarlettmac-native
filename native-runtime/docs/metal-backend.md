@@ -902,7 +902,7 @@ them matched the model with this change and on `main`; most translate differentl
 
 **Gaps the random programs found, older than this change**: `v_readfirstlane_b32` under a guard with no
 branch, the upper half of a 64-lane wave's `v_readfirstlane_b32`, a lane read after a loop whose lanes leave at
-different iterations, and VCC read after such a loop. See the next section.
+different iterations, and VCC read after such a loop. See the next section (all four fixed).
 
 ## Lane reads in divergent code (29 November)
 
@@ -935,51 +935,94 @@ still not taken as uniform across the halves (`split_scc`), though at an exchang
 those would let more programs place barriers (not done). Corpus: 234 outputs changed, all wave64 compute
 programs of more than 32 lanes with such a read (400 translate), and no regression.
 
-**A lane read after a loop whose lanes leave at different iterations, and VCC read after one** (not fixed;
-design below). The fast path makes the loop's `s_cbranch_execnz` a branch on the lane's own bit, so each lane
-leaves the loop on its own, and code after the loop relies on the host compiler running the lanes that left
-early together with those that left last. HLSL and DXIL do not promise that, and Apple's compiler does not
-always do it. The smallest program found by the random generator, in a 32-lane wave: a loop that lane `l`
-leaves after `1 + l % 4` iterations, `v_readlane_b32` of lane 30, a second loop with the same counts. The
-lanes that left the first loop last (3, 7, ...) read 0: they ran the lane read apart from lane 30. Probes of
-that shape (`guard_tests`, all on the GPU):
+**A lane read after a loop whose lanes leave at different iterations, and VCC read after one** (fixed:
+loops whose lanes leave together). The fast path made the loop's `s_cbranch_execnz` a branch on the lane's own
+bit, so each lane left the loop on its own, and code after the loop relied on the host compiler running the
+lanes that left early together with those that left last. HLSL and DXIL do not promise that, and Apple's
+compiler does not always do it. The smallest program found by the random generator, in a 32-lane wave: a loop
+that lane `l` leaves after `1 + l % 4` iterations, `v_readlane_b32` of lane 30, a second loop with the same
+counts. The lanes that left the first loop last (3, 7, ...) read 0: they ran the lane read apart from lane 30.
+Probes of that shape on the GPU: it depends on what the compiler can see (six of seven pairs of loop counts
+fail as the generator writes them, three when each limit adds a user SGPR); a store between the read and the
+second loop, or no second loop, hides it; declaring `waveReadLaneAt` `noduplicate` or `convergent` (attribute
+kind 43) changes nothing. VCC (bug 4) has the same cause: on the console a compare in a later iteration writes
+0 for a lane that has left (it is off), so after the loop only the lanes of the last iteration hold its
+compare; here a lane that left early held its own last compare, 1.
 
-- It depends on what the compiler can see. Of seven pairs of loop counts, six fail with the limits as the
-  generator writes them (`1 + (l + k) % 4`), three when each limit adds a user SGPR the compiler cannot know
-  is 0, and one when the read takes its lane from an SGPR. Two loops counted alike fail in all three.
-- A store between the read and the second loop, or no second loop, hides it.
-- Declaring `waveReadLaneAt` `noduplicate`, or `convergent` (attribute kind 43, which the converter accepts),
-  changes nothing.
-- In a 64-lane wave the same read goes through the exchange, whose group barriers every thread reaches, and
-  reads right.
+What changed (`structure.rs`, `emit/lower.rs`):
 
-So no attribute or operand of the read fixes it: the lanes have to leave the loop together, as on the
-console. VCC (bug 4) has the same cause: on the console a compare in a later iteration writes 0 for a lane
-that has left (it is off), so after the loop only the lanes of the last iteration hold its compare; on the
-host a lane that left early holds its own last compare, 1. Fixing it from the lane alone needs the iteration
-the whole wave left at, a cross-lane fact after the loop, which has the same problem.
+- **Which loops** (`structure::converged_loops`). The program is structured once as before. A natural loop
+  with a per-lane exit or back edge then has its lanes leave together where the blocks run after it (an outer
+  loop's included, its own not) read other lanes (`crosses_lanes`: `v_readlane` but not of a spilled scalar,
+  `v_readfirstlane` but not a waterfall loop's, DPP, `ds_swizzle`, permutes, `ds_append`/`ds_consume`, a
+  whole-wave section, a lane mask read as a number, such as `v_mbcnt` of EXEC), or read a lane mask the loop
+  wrote (`reads_loop_masks`: VCC from its compares, and what scalar code after it computes from such a mask,
+  read by a select, a carry-in, a branch, or an EXEC write). The masks EXEC is computed from in the loop (the
+  lanes done, the exit compare) rebuilding EXEC after it are no such read. A mask spilled to a VGPR lane
+  (`v_writelane_b32`) is each lane's own on the host. A waterfall loop (one block reading the first lane)
+  is left alone: its reads are each lane's own, so every lane leaves it after one pass. Every other loop
+  keeps per-lane exits, which need no guards in its body.
+- **How** (`Lanes::leave_together`). The program is structured again with each such branch (an EXEC, VCC or
+  mask-SCC test leaving the loop or going back to its header, so every exit of a loop with several) on a new
+  atom, `Atom::Any(mask, block)`: some lane of the console wave has the mask's bit, the same in every lane.
+  The edges also say that a lane with the bit goes the way of "some lane". Lanes whose EXEC bit is off then go
+  round with the others, as on the console, and the path-sensitive pass does the rest: the EXEC join at the
+  header no longer resolves to the lanes that entered, so the body's instructions are guarded by it (stores,
+  atomics and VGPR writes of lanes that left do nothing, and a lane that left keeps what it held), and a
+  compare's mask is ANDed with that EXEC, which gives VCC its console value after the loop. An
+  `s_cbranch_execz` skip inside the body stays per-lane: skipping is right for a lane that is off. If the
+  second structuring fails (conditions too large), the program keeps the first.
+- **Facts at the header** (`Lanes::loop_facts`). LLVM's loops gather the lanes done in a mask and restore EXEC
+  from it after the loop (`s_or_b64 exec, exec, done`). The diagrams cannot see that a lane that left stays
+  in `done`, so everything after the loop would be guarded by `exec | done`, which always holds. The header
+  assumes `!entry_exec | exec | y` for each mask `y` it joins, and keeps the facts every back edge keeps
+  (`Lanes::broken_facts`; dropped ones are not assumed again, Houdini-style), so what remains is an inductive
+  invariant. Code after such a loop is then unguarded as before.
+- **Lowering** (`Lower::any_lane`). `Atom::Any` is the OR of the ballot of the mask's lane condition, made in
+  the branch's block, where every lane of the console wave still in the loop arrives. Where a host wave is
+  the console wave (wave32) that is exact. A 64-lane wave on 32-lane hosts (`halves`) asks both halves
+  through the exchange (`wide_ballot`, two group barriers per iteration) where the loop's block is an
+  exchange site: in a group of one console wave, `in_step` now takes a branch on `Atom::Any` as alike in both
+  halves, so a loop entered in step stays in step, and `halves` is turned on for a one-wave wave64 group with
+  such a loop. Elsewhere (a group of several console waves, whose waves leave at different iterations and
+  cannot share group barriers; a loop inside a per-lane branch) each half asks its own lanes: reads within a
+  half after the loop are right, and a cross-half read there goes through the exchange as before, but VCC
+  after the loop can still be wrong in lanes of the half that left first (left as before: no case seen). In
+  pixel, vertex and mesh programs the host's wave is not the console's either: each host wave goes round
+  while one of its own lanes is on, which keeps the lanes DPP, quad and lane reads within it need. The loop's
+  iteration limit is unchanged.
+- **Barriers.** A title's `s_barrier` in such a loop is now reached by every lane of the console wave in every
+  iteration where the test is the console wave's (wave32, or both halves together), as on the console;
+  before, lanes that had left missed it. Where each half asks alone the halves can still differ, as before.
+- **Seeding.** The second structuring starts with the joins the first found wrong and the converged headers'
+  mask joins taken as atoms, which saves the rounds that would find them so one by one.
+- Not done: reads inside a loop's own body of lanes that left it early (a `v_readlane` of such a lane in a
+  later iteration), and VCC read after an else arm a branch skips (lanes of the first arm skip it one by one
+  and keep their own compare; the console writes 0 for them: a probe on the GPU, lanes under 5 with a
+  compare in each arm, reads it wrong). The random generator avoids both; neither is new.
 
-Design: **loops whose lanes leave together** (`structure` and `lower`), where a lane read follows.
-
-1. In `structure`, a loop latch's `s_cbranch_execnz` (or `execz` out of the loop) becomes a branch on a new
-   atom `Atom::Any(mask)`: some lane of the console wave has the mask's bit, the same in every lane, like an
-   SCC. Lanes whose EXEC bit is off then go round with the others, as on the console. The path-sensitive pass
-   already handles that: `reach` in the body no longer implies EXEC, so the body's instructions get the EXEC
-   guards they need, and a compare's mask is ANDed with EXEC, which gives VCC its console value after the loop
-   (bug 4) with no special case. Stores and atomics follow their guards.
-2. In `lower`, `Atom::Any` is `WaveActiveAnyTrue` of the bit over the host wave where a host wave is a console
-   wave. With `halves` it is a wide ballot through the exchange (two barriers per iteration), so only for a
-   loop whose entry is an exchange site; elsewhere each host wave's own any-true still makes the loop uniform
-   in each half, so reads within a half are right, and reads across the halves are refused there as now.
-3. Only for loops that need it: a loop from whose exits a cross-lane operation (a lane read, a ballot read as
-   data, DPP, `ds_swizzle`, a whole-wave section) or a read of a mask a compare in the loop wrote is reached
-   before the program ends. Other loops keep per-lane exits, which cost no guards. The cost where it applies:
-   guards on the body (`Guarded` runs remove most of their selects) and lanes idling through the last
-   iterations, as on the console.
-4. Checks: the two ignored tests in `guard_tests` (`a_lane_read_after_two_divergent_loops_waits_for_every_lane`,
-   `vcc_after_a_loop_holds_only_the_lanes_of_its_last_iteration`), then the random generator with lane reads
-   after loops and `v_cndmask_b32` reading VCC anywhere (its model must then skip an arm a branch skips with no
-   lane on, which today it runs with EXEC empty: a compare there would write VCC).
+**How it was checked.** The two reproducers pass and fail without the change
+(`a_lane_read_after_two_divergent_loops_waits_for_every_lane`,
+`vcc_after_a_loop_holds_only_the_lanes_of_its_last_iteration`, which now also has a 64-lane wave whose halves
+would leave at different iterations, and fails with each half asking alone). The random generator now puts lane
+reads and first-lane reads after loops, and `v_cndmask_b32` reads VCC wherever each lane that runs it holds the
+console's (after a compare, a loop, an if; not past a skipped else arm that writes VCC); its model skips an arm
+a branch skips with no lane on. 8,000 random programs (4,000 of each wave size; 3,537 read lanes or VCC after a
+loop) match the model, and without the change the first programs of that shape fail. Unit tests:
+`structure::tests::lanes_leave_a_loop_*`. Corpus (31,597 kept containers, against #29's branch): 3,709 outputs
+changed, no regression, none newly translated, no other refusal. Each changed program has such a loop (4,517
+of the corpus do, by `ir::build`; of the rest, 707 are refused either way and 101 wave64 compute programs keep
+their output): 2,880 pixel programs (2,114 of them wave64), 589 compute (80 wave64), 233 mesh, 7 vertex. What
+follows their loops (programs, any of their loops): DPP 1,866 (quad and row steps, derivatives), a mask the
+loop wrote 1,092, `v_readfirstlane` 660, a whole-wave section 421, a mask read as a number about 300,
+`v_readlane` 15. (A mask spilled to a VGPR lane counted at first, thousands of loops; it is each lane's own.)
+The masks may be over-counted: LLVM merges a boolean a loop defines and code after it reads into a mask that
+keeps each lane's bit from its last iteration, which is right per lane; telling those apart is not done.
+All 3,709 convert with `metal-shaderconverter`, one process each, on both branches, with no crash. Cost: metallib +1.1% in all (335.5 to 339.1 MB; median +0.6%, 99th
+percentile +11%, most +55%, a 49 KB library; the largest libraries +0 to 4%), the converter's time +0.5%
+(180.3 to 181.3 s); pipeline compile time, which follows metallib size (#20), was not measured. Translating the
+corpus takes 29% more CPU (734 to 949 s), all in programs with such loops (the structuring runs twice there,
+about 1.3 times as long the second time); others +2%.
 
 ## Where the host's lock goes (`VICTORY_TRACE_LOCK=1`, 29 November)
 
