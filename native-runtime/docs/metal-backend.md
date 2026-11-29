@@ -918,6 +918,24 @@ lockstep and a waterfall loop's reads. Corpus (31,597 kept containers, against #
 changed, every one a program with such a guarded read (214 mesh programs, 70 compute, 33 of those only
 once `ir::keep_lanes_to_end` keeps their lanes past an early exit), and no regression.
 
+**The upper half of a 64-lane wave's `v_readfirstlane_b32`** (fixed where both halves arrive together). On
+32-lane host waves each half read its own first lane, so the upper half read lane 32 (or its first lane on)
+even with lanes of the lower half on. Now, in a block every thread of the group runs together
+(`exchange_site`), the read goes through the exchange (`Lower::wide_first_lane`): each half reads its own
+first lane on; console lane 0 posts the lower half's value, lane 1 whether the lower half has a lane on, and
+lane 32 the upper half's value; every thread then takes the lower half's value if it has a lane on, else the
+upper half's. One round trip and two barriers. Such a read now turns on `halves` for a wave64 compute program
+of more than 32 lanes on a 32-lane host; a waterfall loop's reads do not. Where the halves do not arrive
+together (behind a per-lane branch, in a per-lane loop) each still reads its own half's first lane: the halves
+never meet there, so no exchange is possible, and the program is not refused for it. Where `halves` is on only
+for these reads (`exchange_optional`), another operation reaching across the halves where they do not arrive
+together (a lane mask read as data) keeps its host wave's result as before (`Lower::host_fallback`) instead of
+refusing the program; two programs of the corpus need that. A scalar branch on a first-lane read's result is
+still not taken as uniform across the halves (`split_scc`), though at an exchange site it now is; trusting
+those would let more programs place barriers (not done). Corpus: 234 outputs changed, all wave64 compute
+programs of more than 32 lanes with such a read (400 translate), and no regression.
+
+
 ## Where the host's lock goes (`VICTORY_TRACE_LOCK=1`, 29 November)
 
 Every title call that touches the native host's `Rc`s and Metal objects runs under one lock

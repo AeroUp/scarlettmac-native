@@ -496,6 +496,10 @@ struct Lower<'a> {
     /// cross-lane operations: lanes are `flat & 63`, and what reaches across
     /// the halves goes through group-shared memory (`lower/halves.rs`).
     halves: bool,
+    /// `halves` only for first-lane reads: other operations that would reach across the halves
+    /// where they do not arrive together keep their host wave's own result, as without `halves`,
+    /// rather than refuse the program ([`Lower::host_fallback`]).
+    exchange_optional: bool,
     /// With `halves`, blocks where every thread of the group arrives together,
     /// the same number of times: [`in_step`], and in a group of one wave
     /// [`wave_blocks`] too.
@@ -1158,6 +1162,7 @@ impl<'a> Lower<'a> {
             || (x.zero_copy_memory && x.native.stage != HwStage::Cs);
         let mut console_lanes = console;
         let (mut host32, mut halves, mut once, mut refuse) = (false, false, Vec::new(), None);
+        let mut exchange_optional = false;
         let mut split_barriers = Set::default();
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
@@ -1229,7 +1234,18 @@ impl<'a> Lower<'a> {
             if host32 {
                 // Whole-wave sections are reductions over the console's
                 // 64 lanes (`halves.rs`).
-                halves = lanes > 32 && (console_lanes || super::wave::has_sections(p) || x.st.lockstep);
+                let needs = console_lanes || super::wave::has_sections(p) || x.st.lockstep;
+                // A first-lane read may read the other half's lane (`Lower::wide_first_lane`); a
+                // waterfall loop's reads each lane's own.
+                let first_lane = insts().any(|i| {
+                    i.name() == "v_readfirstlane_b32"
+                        && !i
+                            .writes
+                            .first()
+                            .is_some_and(|w| x.res.waterfall.reads.contains(&w.1))
+                });
+                halves = lanes > 32 && (needs || first_lane);
+                exchange_optional = halves && !needs;
                 // No host wave is 64 lanes: LDS a wave shares unsynced
                 // cannot run.
                 if one_wave && lanes > 32 && s.lds_dwords > 0 && !synced {
@@ -1369,6 +1385,7 @@ impl<'a> Lower<'a> {
             host32,
             halves,
             once,
+            exchange_optional,
             console_flat: None,
             refuse,
             pops: matches!(x.native.io, StageIo::Ps { db_shader_control, .. }
@@ -5927,6 +5944,10 @@ impl<'a> Lower<'a> {
     fn first_lane(&mut self, x: V, on: Option<V>) -> Result<V, Why> {
         let c = self.cur;
         self.s.flags |= flags::WAVE_OPS;
+        // A console wave of two host waves: the first lane may be the other half's.
+        if self.halves && self.exchange_site(self.cur_ir).is_ok() {
+            return Ok(self.wide_first_lane(x, on));
+        }
         let Some(on) = on else {
             return Ok(self.s.op(
                 c,
