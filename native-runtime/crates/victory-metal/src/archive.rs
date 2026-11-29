@@ -16,7 +16,23 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+/// How often the archive is written back: every 5 s, the frame's work does not wait for it.
+/// `VICTORY_ARCHIVE_SAVE_MS` sets it instead (a run's archive is a file of compiled pipelines
+/// whose bodies Metal may let go of as they age: a shorter cadence writes each one sooner).
 const SAVE_EVERY: Duration = Duration::from_secs(5);
+
+/// How long the `pipeline-archive` thread sleeps between writes: [`SAVE_EVERY`], or
+/// `VICTORY_ARCHIVE_SAVE_MS` milliseconds.
+fn save_every() -> Duration {
+    static EVERY: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| {
+        std::env::var("VICTORY_ARCHIVE_SAVE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .map(Duration::from_millis)
+            .unwrap_or(SAVE_EVERY)
+    })
+}
 
 pub(crate) struct Archive {
     archive: Retained<ProtocolObject<dyn MTLBinaryArchive>>,
@@ -122,7 +138,7 @@ impl Archive {
         let weak = Arc::downgrade(&archive);
         let _ = std::thread::Builder::new().name("pipeline-archive".into()).spawn(move || {
             loop {
-                std::thread::sleep(SAVE_EVERY);
+                std::thread::sleep(save_every());
                 let Some(a) = weak.upgrade() else { return };
                 a.save();
             }
