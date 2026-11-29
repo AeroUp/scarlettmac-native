@@ -17,6 +17,13 @@ use victory_backend::resources::{
 /// `(record, pool_generation, resources_epoch)` of a heap entry whose mirror attempt has not completed yet.
 type PendingMirror = ([u8; 12], u64, u64);
 
+/// `VICTORY_NO_CLEAR_UAV=1`: unordered access clears are not recorded at all, as they were not
+/// before the host ran them (one build's A/B).
+fn no_clear_uav() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| crate::switch::on("VICTORY_NO_CLEAR_UAV"))
+}
+
 /// Per-entry bitsets of buffer views written by `NativeHost::mirror` that have not yet materialized
 /// a backend `texture_buffer` view (`typed`: all typed and 4-, 8-, or 16-byte structured views;
 /// `explicit`: `stride == 0` typed views). Two bits per entry (~10 KiB for a 40,000-entry heap).
@@ -1517,7 +1524,7 @@ impl<B: GraphicsBackend> NativeList<B> {
     /// `ClearUnorderedAccessViewUint` or `...Float`: `texel`'s `size` bytes over the view's
     /// elements or texels, on the GPU, in order with the rest of the list.
     pub fn clear_uav(&mut self, target: UavTarget<B>, texel: [u8; 16], size: usize) {
-        if size == 0 {
+        if size == 0 || no_clear_uav() {
             return;
         }
         self.cmds.push(Cmd::ClearUav {

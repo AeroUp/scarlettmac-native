@@ -1073,7 +1073,9 @@ view, not `ClearRenderTargetView`) kept whatever the previous use left, 84 to 97
 
 Switches, both read once:
 
-- `VICTORY_NO_CLEAR_UAV=1`: clears are dropped again, as before this change (one build's A/B).
+- `VICTORY_NO_CLEAR_UAV=1`: no clear is recorded at all, as before this change (one build's A/B). It is read where
+  the list records the clear (`native/list.rs`), so both calls and every test of them honour it; the trace below still
+  counts the calls the title made.
 - `VICTORY_TRACE_CLEAR_UAV=1` (off by default): `unordered access clear` for the first 64 distinct views cleared
   (`at=` the resource or title address, `format`, `mip`, `images`, dimensions, `rects`, the value, and whether it was
   the uint or the float call), and `an unordered access clear was not recorded` for the first 12 kinds of skip with

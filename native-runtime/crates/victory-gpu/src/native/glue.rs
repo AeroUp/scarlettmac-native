@@ -1393,13 +1393,6 @@ pub(crate) fn clear_rtv(this: This, handle: u64, color: [f32; 4], rects: &[crate
     });
 }
 
-/// `VICTORY_NO_CLEAR_UAV=1`: unordered access clears are dropped again, as they were before the
-/// host ran them (one build's A/B).
-pub(crate) fn no_clear_uav() -> bool {
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OFF.get_or_init(|| crate::switch::on("VICTORY_NO_CLEAR_UAV"))
-}
-
 /// `VICTORY_TRACE_CLEAR_UAV=1`: the views the host clears, and the ones it skips and why.
 pub(crate) fn trace_clear_uav() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1451,8 +1444,7 @@ pub(crate) fn clear_uav(
     with_list(this, |t, l| clear_uav_on(t, l, cpu, values, float, rects));
 }
 
-/// [`clear_uav`] on a title and list the caller holds (the tests take the lock themselves): the
-/// switch is read here, so `VICTORY_NO_CLEAR_UAV=1` drops the clear as the title-facing call does.
+/// [`clear_uav`] on a title and list the caller holds (the tests take the lock themselves).
 pub(crate) fn clear_uav_on(
     t: &mut MetalTitle,
     l: &mut MetalList,
@@ -1461,9 +1453,6 @@ pub(crate) fn clear_uav_on(
     float: bool,
     rects: &[crate::list::Rect],
 ) {
-    if no_clear_uav() {
-        return;
-    }
     let Some(view) = crate::descriptor::view(cpu) else {
         trace_uav_clear(None, Some("no view at the handle"));
         return;
