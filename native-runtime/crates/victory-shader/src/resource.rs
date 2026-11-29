@@ -1910,7 +1910,8 @@ impl<'a> Tracer<'a> {
     }
 
     /// `t` through VGPR copies (of VGPRs or of scalars) and copies.
-    fn lane_term(&self, mut t: Term) -> Term {        for _ in 0..MAX_JOINS * 2 {
+    fn lane_term(&self, mut t: Term) -> Term {
+        for _ in 0..MAX_JOINS * 2 {
             let Term::Value(v) = t else { break };
             let next = self.vorigin(v);
             if next == t {
