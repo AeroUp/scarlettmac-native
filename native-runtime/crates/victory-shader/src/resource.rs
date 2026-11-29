@@ -197,6 +197,14 @@ fn report_reasons() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WATERFALL_REASONS").is_some())
 }
 
+/// Whether the proof takes a descriptor table offset the console's compiler
+/// scaled from the first lane's index (`s_lshl_b32 s15, s15, 5`, the index
+/// times the entry's 32 bytes) as the same per-lane index, on by default:
+/// `VICTORY_NO_TABLEOFFSET_LOOP=1` refuses that form again.
+fn scaled_offset_loop() -> bool {
+    std::env::var_os("VICTORY_NO_TABLEOFFSET_LOOP").is_none()
+}
+
 pub(crate) fn track_graphics(
     p: &Program,
     layout: &[RootParam],
@@ -242,9 +250,9 @@ pub(crate) fn track_graphics(
                 if let Source::Loaded { load, .. } = source
                     && let Some((_, a)) = out.scalar.iter().find(|s| s.0 == load)
                     && let Some(Term::Value(v)) = a.dynamic.map(|d| t.origin(d))
-                    && t.first_lane_source(v).is_some()
+                    && let Some(read) = t.first_lane_read(v)
                 {
-                    offset.push((v, load));
+                    offset.push((read, load));
                     at_offset = true;
                 }
                 if !at_offset && report_reasons() {
@@ -1834,6 +1842,27 @@ impl<'a> Tracer<'a> {
         inst.read(Reg::V(reg))
     }
 
+    /// For a value a descriptor's table offset is made of: the
+    /// `v_readfirstlane_b32` result itself, or the one a left shift by a
+    /// constant scales -- the console's compiler turns a table index into its
+    /// entry's byte offset (`s_lshl_b32 s15, s15, 5`, 32 bytes an entry). Each
+    /// lane's own value goes through the same shift, so the entry each lane
+    /// reads is its own, which is what the proof of the unscaled form already
+    /// relies on.
+    fn first_lane_read(&self, v: Value) -> Option<Value> {
+        if self.first_lane_source(v).is_some() {
+            return Some(v);
+        }
+        if !scaled_offset_loop() {
+            return None;
+        }
+        let (_, [a, b]) = self.sop2(v, &["s_lshl_b32"])?;
+        let (Term::Value(x), Term::Const(_)) = (a, b) else {
+            return None;
+        };
+        self.first_lane_source(x).map(|_| x)
+    }
+
     /// The `v_readfirstlane_b32` results the descriptor operand `op` of
     /// `inst` is, when every dword is one.
     fn first_lane_words(&self, inst: &Inst, op: &Operand) -> Option<Vec<Value>> {
@@ -1863,7 +1892,7 @@ impl<'a> Tracer<'a> {
         let Some(Term::Value(v)) = a.dynamic.map(|d| self.origin(d)) else {
             return;
         };
-        if self.first_lane_source(v).is_some() {
+        if self.first_lane_read(v).is_some() {
             return;
         }
         let why = match self.def(v) {
@@ -4158,6 +4187,98 @@ pub(crate) mod tests {
         assert_eq!(r.waterfall.compares.len(), 1);
         assert_eq!(r.waterfall.reads.len(), 1);
         assert_eq!(r.waterfall.loads, [load]);
+    }
+
+    /// [`WATERFALL_INDEXED_WAVE32`] with the first lane's index scaled to its
+    /// entry's byte offset before the load, as the title's compiler writes
+    /// it: `s_lshl_b32 s20, s20, 5`.
+    fn indexed_waterfall_scaled() -> Vec<u32> {
+        let mut w = WATERFALL_INDEXED_WAVE32.to_vec();
+        let load = word_at(&w, 0xF40C_0302);
+        w.insert(load, 0x8F14_8514); // s_lshl_b32 s20, s20, 5
+        let branch = word_at(&w, 0xBF89_FFF6);
+        w[branch] = 0xBF89_FFF5; // the same back edge, one word further
+        w
+    }
+
+    #[test]
+    fn the_console_waterfall_over_a_scaled_first_lane_offset_is_one() {
+        let r = waterfall(&indexed_waterfall_scaled(), false).unwrap();
+        let image = r
+            .descriptors
+            .iter()
+            .find(|d| d.role == Role::Resource)
+            .unwrap();
+        let Source::Loaded { load, first: 0 } = image.source else {
+            panic!("{:?}", image.source)
+        };
+        // One compare, of the index before the shift, and one descriptor load
+        // at the offset it scales: the entry each lane's own index names.
+        assert_eq!(r.waterfall.compares.len(), 1);
+        assert_eq!(r.waterfall.reads.len(), 1);
+        assert_eq!(r.waterfall.loads, [load]);
+        // SAFETY: only this test reads the switch, and it takes the scaled
+        // table offset away again, which no other test relies on.
+        unsafe { std::env::set_var("VICTORY_NO_TABLEOFFSET_LOOP", "1") };
+        let kept = waterfall(&indexed_waterfall_scaled(), false).unwrap();
+        unsafe { std::env::remove_var("VICTORY_NO_TABLEOFFSET_LOOP") };
+        assert_eq!(kept.waterfall, Waterfall::default());
+    }
+
+    /// [`indexed_waterfall_scaled`] with `shifts` extra words before the
+    /// descriptor load, its back edge moved with them.
+    fn scaled_waterfall_with(shifts: &[u32]) -> Vec<u32> {
+        let mut w = WATERFALL_INDEXED_WAVE32.to_vec();
+        let load = word_at(&w, 0xF40C_0302);
+        w.splice(load..load, shifts.iter().copied());
+        let branch = word_at(&w, 0xBF89_FFF6);
+        // The back edge, one word further off per word spliced in.
+        w[branch] = 0xBF89_0000 | (0xFFF6u32.wrapping_sub(shifts.len() as u32) & 0xFFFF);
+        w
+    }
+
+    #[test]
+    fn a_scaled_offset_of_a_second_shift_is_no_waterfall() {
+        // (index << 5) << 1: the load's offset is another shift's result, not
+        // the first lane's index, so the proof stops where the accepted forms
+        // are.
+        let kept = waterfall(
+            &scaled_waterfall_with(&[
+                0x8F14_8514, // s_lshl_b32 s20, s20, 5
+                0x8F14_8114, // s_lshl_b32 s20, s20, 1
+            ]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(kept.waterfall, Waterfall::default());
+    }
+
+    #[test]
+    fn a_scaled_offset_from_a_register_is_no_waterfall() {
+        // s_lshl_b32 s20, s20, s21: the amount is no constant, so the lanes
+        // that share an index are not the ones the compare narrows to.
+        let kept = waterfall(
+            &scaled_waterfall_with(&[0x8F14_1514]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(kept.waterfall, Waterfall::default());
+    }
+
+    #[test]
+    fn a_scaled_offset_of_another_lanes_read_is_no_waterfall() {
+        // The load's offset is lane 0's v4 shifted, while the compare narrows
+        // to the lanes whose v7 matches lane 0's: the access would serve other
+        // lanes than the offset was read from.
+        let kept = waterfall(
+            &scaled_waterfall_with(&[
+                0x7E2C_0504, // v_readfirstlane_b32 s22, v4
+                0x8F14_8516, // s_lshl_b32 s20, s22, 5
+            ]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(kept.waterfall, Waterfall::default());
     }
 
     /// [`WATERFALL_JOINED_WAVE32`] with other sources on each path: lanes

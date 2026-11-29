@@ -573,6 +573,34 @@ execnz form), `a_wrexec_retry_of_other_lanes_than_those_waiting_is_no_waterfall`
 `a_wrexec_retry_whose_scc_is_overwritten_is_no_waterfall`; with a container a run kept,
 `hot_tests::a_hot_containers_loops_come_out_both_ways` (`victory-gpu`, Metal) translates it both ways and times both.
 
+Two of those three remaining loops fetch their descriptor from a table at the first lane's *scaled* index, which is the
+same per-lane entry the proof already accepts, one instruction further out:
+
+```
+000624: v_readfirstlane_b32 s15, v5        ; the first lane's entry index
+000628: v_cmpx_eq_i32 exec_lo, s15, v5     ; EXEC = the lanes sharing it
+00062c: s_lshl_b32 s15, s15, 5             ; the index times an entry's 32 bytes
+000630: s_load_dwordx4 s[28:31], s[22:23], s15
+00063c: buffer_store_format_xyzw ...       ; the access, for those lanes
+000644: s_andn2_wrexec_b32 s20, s20
+000648: s_cbranch_scc1 0x624
+```
+
+The proof looked for the descriptor load's offset to be the `v_readfirstlane_b32` result itself, so a scaled one fell
+back to the loop silently: `Tracer::first_lane_read` now also takes an `s_lshl_b32` of such a result by a constant
+(`resource.rs`, and `resource::tests` has one test for the accepted form and three near misses that stay refused: a
+second shift, a shift amount in a register, and a shift of a lane read other than the one the compare narrows to). The
+value registered as each lane's own is the read *before* the shift, so the emitted `s_lshl_b32` scales each lane's own
+index and the descriptor load's index is the lane's own entry — the same access the unscaled form gives. The rest of the
+proof is unchanged: the compare, the remaining lanes, the retry and the three retry checks all run as before, on the
+lane's own index. `VICTORY_NO_TABLEOFFSET_LOOP=1` refuses the scaled form again (in `TRANSLATION_SWITCHES`). Measured
+offline on `383aded38e260005`, the same harness: the DXIL goes from 28,148 to 28,112 bytes and the AIR's
+`air.simd_broadcast_first` calls from 3 to 1. The one loop left is refused for a different reason, not a near miss: it
+is a *scalar* access through the divergent descriptor (`s_buffer_load_dwordx4`, preceded by the same `s_add`/`s_load`
+of the descriptor), and a scalar memory instruction reads no EXEC -- the lanes that take its dwords are the ones where
+the following `v_mov_b32` runs, which is a check this proof does not make. `VICTORY_WATERFALL_REASONS=1` prints why each
+loop that stays a loop was refused, which is how those numbers were found; it changes no translation.
+
 ## Shader and pipeline cache on disk (native path)
 
 On by default; `VICTORY_NO_SHADER_CACHE=1` turns it off (an empty value or `0` leaves it on). Everything lives under the cache folder (`cache_subdir("native-shaders")`, for example `~/.cache/victory/native-shaders/<translator>/`), never in the repo, and is never sent anywhere. Three layers, each written to a temporary name and renamed:
