@@ -894,6 +894,34 @@ budget's trace prints, once a second (`HEAP_ONLY`). They are now worked out only
 logs at. `VICTORY_HEAP_ONLY_EVERY_SUBMISSION=1` restores the walk at every submission, to compare runs
 (`heap_shown_ms` in the lock line). Test: `texture_tests::the_heap_only_figures_are_not_worked_out_at_every_submission`.
 
+**What a mirror cost (29 November).** In world frames the lock line put `mirror` (one heap entry decoded
+and written) at 213-238 ms over 86,000-92,000 calls, about 2.5 µs each: some 63,500 of them the table
+remirrors' changed records (`records_changed`), the rest the title's descriptor writes
+(`hold_resource_ms`). A 40 s `sample` of a world (macOS's sampler works on the translated process) put
+half of `mirror`'s samples in `descriptor::texture_words`, the view-address words of a texture view: it
+called `resource::texture_info`, which lays the whole texture out (`texture_layout`, `Texture::new_for`)
+only to learn that its layout is known and where its memory starts. That is now worked out once per
+resource object (`Resource::layout_known`; a description never changes), by
+`resource::texture_words_source`. Another tenth was the second read of the entry's record (`safe_read`, a
+Mach call) to mark it mirrored. `mirror` now reads the record once (`descriptor::record_and_view`) and
+marks the record it decoded, so a record the title stores between two reads is no longer marked as
+mirrored while the entry shows the one before it. Same build pair, windowed Series S runs of 420 s,
+alternated (world frames: `gpu_cb` >= 20 after 120 s, the first 30 of each stretch left out; medians):
+
+| field | before (2 runs) | after (2 runs) |
+|---|---|---|
+| `mirror_ms` / `mirror_n` | 213 / 86,100; 238 / 91,900 | 78 / 89,900; 62 / 83,500 |
+| `remirror_ms` (`records_changed`) | 185 (64,500); 182 (63,500) | 96 (63,400); 96 (63,500) |
+| `hold_encode_ms` | 198; 287 | 143; 137 |
+| `hold_resource_ms` | 82; 90 | 31; 29 |
+| `lock_hold_ms` / `lock_wait_ms` | 614 / 3,372; 628 / 3,302 | 474 / 2,536; 419 / 2,351 |
+| `submit_ms` | 539; 643 | 502; 449 |
+| `gap_ms` | 753; 764 | 609; 553 |
+
+Tests: `descriptor::tests::a_texture_views_words_lay_its_texture_out_once` (one layout for 200 calls) and
+`native::host::tests::a_mirror_reads_its_record_once` (no `safe_read` in a mirror, one per table span in
+a remirror).
+
 **Next, by what the run suggests (each to be confirmed by the lock line).**
 
 - The texture budget churns. At 512 MiB against about 1 GiB of copies a world uses, 150 to 1,079 copies a

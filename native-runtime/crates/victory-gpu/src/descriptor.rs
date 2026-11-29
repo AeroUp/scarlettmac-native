@@ -683,7 +683,25 @@ pub(crate) fn view(handle: u64) -> Option<View> {
         return None;
     }
     // SAFETY: the handle is a descriptor slot the title passes back.
-    let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    view_of(unsafe { (handle as *const [u8; 12]).read_unaligned() })
+}
+
+/// The record at `handle` (its first 12 bytes) and the view it names, read once: what a mirror
+/// decodes is then what it marks as mirrored, without a second read of the slot.
+pub(crate) fn record_and_view(handle: u64) -> ([u8; 12], Option<View>) {
+    if handle == 0 {
+        return ([0; 12], None);
+    }
+    // SAFETY: the handle is a descriptor slot the title passes back.
+    let record = unsafe { (handle as *const [u8; 12]).read_unaligned() };
+    (record, view_of(record))
+}
+
+/// The view a descriptor record (its first 12 bytes, as [`view`] reads them at a handle) names,
+/// if it names one that is current.
+pub(crate) fn view_of(record: [u8; 12]) -> Option<View> {
+    let word = |i: usize| u32::from_le_bytes(record[4 * i..][..4].try_into().expect("4 bytes"));
+    let [tag, i, generation] = [word(0), word(1), word(2)];
     let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
     let (view, current) = views.list.get(i as usize)?;
     (tag == VIEW_TAG && *current == generation).then(|| view.clone())
@@ -994,14 +1012,12 @@ static FUNCTIONS: Table<24> = {
 pub(crate) fn texture_words(view: &View) -> Option<[u32; 4]> {
     let (resource, desc, unordered, address) = match view {
         View::Shader(r, desc) => {
-            let t = *r as crate::object::This;
-            let info = crate::resource::texture_info(t)?;
-            (crate::resource::texture_desc(t)?, *desc, false, info.memory as usize as u64)
+            let (words, memory) = crate::resource::texture_words_source(*r as crate::object::This)?;
+            (words, *desc, false, memory)
         }
         View::Unordered(r, _, desc) => {
-            let t = *r as crate::object::This;
-            let info = crate::resource::texture_info(t)?;
-            (crate::resource::texture_desc(t)?, *desc, true, info.memory as usize as u64)
+            let (words, memory) = crate::resource::texture_words_source(*r as crate::object::This)?;
+            (words, *desc, true, memory)
         }
         // A placed view names its memory in the view's own words 10 and 11.
         View::Placed(unordered, resource, desc) if resource[0] != 1 => {
@@ -1070,6 +1086,41 @@ pub(crate) fn image_words(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// A texture view's console descriptor words are the image words of its object's description
+    /// and memory, for a shader view as for an unordered one, and the object's layout is worked
+    /// out once however many times they are asked for: every heap entry mirror asks, and laying
+    /// the texture out at each one was about half of a mirror's time in a world frame.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_texture_views_words_lay_its_texture_out_once() {
+        use super::{View, image_words, texture_words};
+        use crate::resource::{LAYOUTS_ASKED, LAYOUTS_WORKED_OUT};
+        let memory = Box::leak(vec![0u8; 0x2_0000].into_boxed_slice());
+        let address = memory.as_ptr() as u64;
+        let res = crate::resource::test_texture_at(address, (64, 32), 4, 28, 0, 0);
+        let info = crate::resource::texture_info(res).expect("a known layout");
+        let desc = crate::resource::texture_desc(res).expect("a texture");
+        let mut srv = [0u32; 10];
+        (srv[0], srv[1], srv[4], srv[5]) = (28, 4, 1, 2);
+        let mut uav = [0u32; 10];
+        (uav[0], uav[1], uav[2]) = (28, 4, 3);
+        let shader = View::Shader(res as usize, Some(srv));
+        let unordered = View::Unordered(res as usize, 0, Some(uav));
+        let memory = info.memory as usize as u64;
+        let (srv_words, uav_words) =
+            (image_words(&desc, Some(&srv), false, memory), image_words(&desc, Some(&uav), true, memory));
+        assert_eq!(memory, address);
+        LAYOUTS_ASKED.with(|n| n.set(0));
+        LAYOUTS_WORKED_OUT.with(|n| n.set(0));
+        for _ in 0..100 {
+            assert_eq!(texture_words(&shader), Some(srv_words));
+            assert_eq!(texture_words(&unordered), Some(uav_words));
+        }
+        assert_eq!(texture_words(&View::Shader(0, Some(srv))), None, "no object: no words");
+        assert_eq!(LAYOUTS_ASKED.with(|n| n.get()), 200);
+        assert_eq!(LAYOUTS_WORKED_OUT.with(|n| n.get()), 1, "one layout for the object, not one a call");
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn native_rtv_preserves_base_3d_views_and_checks_explicit_shapes() {

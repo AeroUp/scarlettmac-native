@@ -83,9 +83,17 @@ pub fn host_phase() -> Option<(&'static str, f64, u64)> {
     hosttime::phase_now()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// [`safe_read`] calls on this thread (a system call each), for tests.
+    pub(crate) static SAFE_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Reads `out.len()` bytes at `at` from this process, false if they cannot be read (unmapped
 /// memory: the kernel checks, nothing faults).
 pub fn safe_read(at: *const u8, out: &mut [u8]) -> bool {
+    #[cfg(test)]
+    SAFE_READS.with(|n| n.set(n.get() + 1));
     #[cfg(target_os = "macos")]
     {
         unsafe extern "C" {

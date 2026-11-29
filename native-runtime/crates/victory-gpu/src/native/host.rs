@@ -1668,7 +1668,10 @@ impl<B: GraphicsBackend> NativeHost<B> {
         let Some((heap, index)) = found else {
             return Ok(false);
         };
-        let view = crate::descriptor::view(handle);
+        // One read of the record: the view decoded from it is what the entry is marked as
+        // mirrored from (a second read was a system call per mirror, and could see a record the
+        // title stored in between, which was then never mirrored).
+        let (record, view) = crate::descriptor::record_and_view(handle);
         if heap.kind == HeapKind::Resource
             && let Some(strides) = &*heap.strides.borrow()
         {
@@ -1873,7 +1876,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
                         heap.pending_mirror.borrow_mut().insert(
                             index,
                             (
-                                record_at(handle),
+                                record,
                                 pool_gen,
                                 res_gen,
                             ),
@@ -1950,7 +1953,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
         }
         drop(resources);
         heap.pending_mirror.borrow_mut().remove(&index);
-        heap.mirrored.borrow_mut().insert(index, record_at(handle));
+        heap.mirrored.borrow_mut().insert(index, record);
         for h in remirror {
             if h != handle {
                 let _ = self.mirror(h);
@@ -4161,6 +4164,45 @@ mod tests {
         let table_only = dispatch(false);
         assert!(h.shown_by_indexed_heaps(std::iter::once(&table_only)).is_empty());
         assert!(!h.resources_named(std::iter::once(&table_only)).contains(&key));
+    }
+
+    /// A mirror reads its entry's record once: the record it decodes is the one it marks as
+    /// mirrored, with no second read (a system call each, under the host's lock, for every
+    /// changed record of a world frame's tables). A table remirror reads its span in one call,
+    /// mirrors the record the title copied into its second entry, and then nothing until a
+    /// record changes again.
+    #[test]
+    fn a_mirror_reads_its_record_once() {
+        use super::super::SAFE_READS;
+        use super::super::vertex_tests::Capture;
+        let h = NativeHost::new(Capture::default());
+        let mut records = [0u32; 8 * 2];
+        let start = records.as_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, 2).unwrap();
+        let key = 0x1234usize;
+        h.register_texture(key, &Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 4, 4)));
+        // DXGI_FORMAT_R8G8B8A8_UNORM, TEXTURE2D, one mip: a view made at each mirror.
+        let mut srv = [0u32; 10];
+        (srv[0], srv[1], srv[5]) = (28, 4, 1);
+        crate::descriptor::create_srv(std::ptr::null(), key as _, &srv, start);
+        let reads = || SAFE_READS.with(|n| n.replace(0));
+        let views = || h.backend.views.borrow().len();
+        reads();
+        let made = views();
+        assert!(h.mirror(start).unwrap());
+        assert_eq!(reads(), 0, "the record is read once, not again to mark it");
+        assert_eq!(views(), made + 1);
+        assert!(h.is_mirrored(start) && !h.is_mirrored(start + 32));
+
+        // The title copies the record into entry 1 with plain stores.
+        records.copy_within(0..8, 8);
+        let root = [Some(Root::Table(heap.clone(), 0))];
+        h.remirror_tables(&root, None);
+        assert_eq!(reads(), 1, "one read for the table's span, none per mirrored record");
+        assert_eq!(views(), made + 2, "only the copied record is mirrored");
+        assert!(h.is_mirrored(start + 32));
+        h.remirror_tables(&root, None);
+        assert_eq!((reads(), views()), (1, made + 2), "unchanged records are not mirrored again");
     }
 
     #[test]
