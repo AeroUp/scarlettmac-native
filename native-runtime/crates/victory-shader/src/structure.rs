@@ -288,16 +288,19 @@ impl Bools {
     /// too large to finish.
     pub fn meet(&self, all: &[(Bool, bool)]) -> bool {
         let mut budget = MAX_MEET;
-        self.meet_in(all.to_vec(), &mut budget, &mut HashSet::new())
+        let mut all = all.to_vec();
+        self.meet_in(&mut all, &mut budget, &mut Set::default(), &mut Vec::new())
     }
 
     /// `refuted`: conditions no lane meets, so a split reaching them again
     /// stops at once (diagrams sharing most atoms reach the same ones often).
+    /// `spare`: lists for the splits below, reused rather than made for each.
     fn meet_in(
         &self,
-        mut all: Vec<(Bool, bool)>,
+        all: &mut Vec<(Bool, bool)>,
         budget: &mut usize,
-        refuted: &mut HashSet<Vec<(Bool, bool)>>,
+        refuted: &mut Set<Vec<(Bool, bool)>>,
+        spare: &mut Vec<Vec<(Bool, bool)>>,
     ) -> bool {
         let fails = |&(b, holds): &(Bool, bool)| b == if holds { Bool::FALSE } else { Bool::TRUE };
         if all.iter().any(fails) {
@@ -306,7 +309,7 @@ impl Bools {
         all.retain(|&(b, _)| b != Bool::FALSE && b != Bool::TRUE);
         all.sort_unstable();
         all.dedup();
-        if refuted.contains(&all) {
+        if refuted.contains(all.as_slice()) {
             return false;
         }
         if all.is_empty() || *budget == 0 {
@@ -315,18 +318,18 @@ impl Bools {
         *budget -= 1;
         let top = |b: Bool| self.nodes[b.0 as usize].0;
         let v = all.iter().map(|&(b, _)| top(b)).min().expect("not empty");
+        let mut next = spare.pop().unwrap_or_default();
         let met = [false, true].into_iter().any(|value| {
-            let next = all
-                .iter()
-                .map(|&(b, holds)| {
-                    let (lo, hi) = self.split(b, v);
-                    (if value { hi } else { lo }, holds)
-                })
-                .collect();
-            self.meet_in(next, budget, refuted)
+            next.clear();
+            next.extend(all.iter().map(|&(b, holds)| {
+                let (lo, hi) = self.split(b, v);
+                (if value { hi } else { lo }, holds)
+            }));
+            self.meet_in(&mut next, budget, refuted, spare)
         });
+        spare.push(next);
         if !met {
-            refuted.insert(all);
+            refuted.insert(all.clone());
         }
         met
     }
@@ -3381,6 +3384,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// [`Bools::meet`] (its splits reuse their lists) is exactly whether some assignment of the
+    /// atoms meets every condition, for lists of up to four conditions, constants and repeats
+    /// among them, asked one after another.
+    #[test]
+    fn meet_is_whether_some_assignment_meets_every_condition() {
+        let (mut b, xs) = atoms(10);
+        let mut fs = vec![Bool::FALSE, Bool::TRUE];
+        for seed in 0..24 {
+            fs.push(mixed(&mut b, &xs, seed, 1 + seed as usize % 12));
+        }
+        let (mut met, mut refuted) = (0, 0);
+        for seed in 0..400u64 {
+            let pick = |k: u64| seed.wrapping_mul(0x9e37_79b9).rotate_left(7 * k as u32);
+            let all: Vec<(Bool, bool)> = (0..1 + seed % 4)
+                .map(|k| (fs[pick(k) as usize % fs.len()], pick(k + 5) % 2 == 0))
+                .collect();
+            let some = (0..1u64 << 10).any(|bits| {
+                all.iter().all(|&(f, holds)| value_at(&b, f, bits) == holds)
+            });
+            assert_eq!(b.meet(&all), some, "seed {seed}: {all:?}");
+            if some { met += 1 } else { refuted += 1 }
+        }
+        assert!(met > 40 && refuted > 40, "{met} met, {refuted} refuted");
     }
 
     #[test]
