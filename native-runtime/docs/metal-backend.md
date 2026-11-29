@@ -1050,8 +1050,11 @@ The kept views only lengthen the life of view objects, inside their parent. Worl
 Every indirect dispatch, mesh dispatch and draw goes through the gate (`gfx.rs`), counted or not. The gate
 runs a garbage record as nothing and clamps only a product past a cap: a dispatch's or mesh dispatch's three
 group counts past 65,535 in any dimension run nothing, and within the dimensions a product past 2^18 (262,144)
-groups is clamped; a draw's vertex (or index) count past 4,194,304, or instance count past 65,536, runs
-nothing, and within both a product past 4,194,304 runs clamped. An indexed draw's record is also held inside
+groups is clamped; a draw's vertex (or index) count or its instance count past 4,194,304 runs nothing, and
+within both a product past 4,194,304 runs clamped. Both draw caps are 4,194,304 (30 November): a run logged
+a title draw of 4 vertices x 112,884 instances (`asked=[4, 112884, 0]`) that the 65,536 instance cap ran as
+nothing, where the clamp it replaced drew 42% fewer of its instances; the product cap bounds the work such a
+draw asks for. An indexed draw's record is also held inside
 its index buffer: `start index + count` past the indices the bound view holds (measured to the end of the
 wrapped title range, so a view the title sized without bytes is not cut short) runs nothing, where the GPU
 would read memory that is not there. A rectangle-list record is clamped the same way (four vertices a
@@ -1100,7 +1103,8 @@ refused whole ("an indirect execution of a signature the host does not run") ins
 offset; GTA VI's five signatures are single-argument (stride 16, 20, 12, 12, 12).
 
 Tests: `victory-backend` `a_dispatch_past_the_caps_is_clamped`, `a_draw_with_a_count_past_a_cap_runs_nothing`,
-`a_draw_within_both_caps_is_unchanged` and `a_draw_whose_product_is_past_the_cap_is_clamped`; `victory-metal`
+`a_titles_instance_heavy_draw_runs_in_full`, `a_draw_within_both_caps_is_unchanged` and
+`a_draw_whose_product_is_past_the_cap_is_clamped`; `victory-metal`
 `an_indirect_dispatch_past_a_dimension_runs_nothing`, `a_garbage_draw_record_runs_nothing` (a render pass, both
 reported records) and `gfx::gate_tests::` `the_gate_compiles_with_the_hosts_caps`,
 `the_gate_drops_a_garbage_record`, `a_draw_record_past_a_cap_runs_nothing`,
@@ -1112,7 +1116,7 @@ reported records) and `gfx::gate_tests::` `the_gate_compiles_with_the_hosts_caps
 ### The A/B, and how a run says it hit a cap
 
 `VICTORY_NO_DRAW_CAPS=1` puts the draw caps back the way runs had them before them: a vertex (or
-index) count past 4,194,304, or an instance count past 65,536, is clamped and drawn instead of
+index) count, or an instance count, past 4,194,304 is clamped and drawn instead of
 running nothing, on the host (`clamp_draw_counts`) and in the gate kernel (`DRAW_CAPS = false`,
 which clamps both before the product is cut). Dispatches are not affected. A run that loses part of a
 picture to a draw cap can thus be compared with the same run without it, and a draw that legitimately

@@ -5547,8 +5547,12 @@ mod gate_tests {
         // One count past its own cap is enough, either of them.
         let out = gate(&m, 0, 4, [1 << 22 | 1, 1, 0, 0, 0], false, 0, 0);
         assert_eq!(&out[..2], &[0, 0], "a vertex count past the cap");
-        let out = gate(&m, 0, 4, [36, 1 << 16 | 1, 0, 0, 0], false, 0, 0);
+        let out = gate(&m, 0, 4, [36, MAX_DRAW_INSTANCES as u32 + 1, 0, 0, 0], false, 0, 0);
         assert_eq!(&out[..2], &[0, 0], "an instance count past the cap");
+        // A title draw of 4 vertices x 112,884 instances (451,536 vertices) is not past a cap and
+        // runs in full, instance count and all.
+        let out = gate(&m, 0, 4, [4, 112_884, 0, 0, 0], false, 0, 0);
+        assert_eq!(&out[..2], &[4, 112_884], "an instance-heavy title draw runs as it asks");
         // Within both caps: as it asks.
         let out = gate(&m, 0, 4, [36, 1_024, 5, 0, 0], false, 0, 0);
         assert_eq!(&out[..2], &[36, 1_024], "a sane record runs as it asks");
@@ -5571,8 +5575,8 @@ mod gate_tests {
         // One count past its own cap, either of them.
         let out = gate_no_caps(&m, 0, 4, [MAX_DRAW_COUNTS as u32 + 1, 1, 0, 0, 0]);
         assert_eq!(&out[..2], &[MAX_DRAW_COUNTS as u32, 1]);
-        let out = gate_no_caps(&m, 0, 4, [36, MAX_DRAW_INSTANCES as u32 + 1, 0, 0, 0]);
-        assert_eq!(&out[..2], &[36, MAX_DRAW_INSTANCES as u32]);
+        let out = gate_no_caps(&m, 0, 4, [1, MAX_DRAW_INSTANCES as u32 + 1, 0, 0, 0]);
+        assert_eq!(&out[..2], &[1, MAX_DRAW_INSTANCES as u32]);
         // A record within both caps runs as it asks, as it does with them.
         let out = gate_no_caps(&m, 0, 4, [36, 1_024, 5, 0, 0]);
         assert_eq!(&out[..2], &[36, 1_024]);

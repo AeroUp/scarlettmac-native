@@ -106,10 +106,13 @@ pub const MAX_DISPATCH_GROUPS: u64 = 1 << 18;
 /// float, which are as many), and one past this runs nothing at all ([`clamp_draw_counts`]).
 pub const MAX_DRAW_COUNTS: u64 = 1 << 22;
 
-/// The most instances one draw may run. A full-screen draw with millions of instances is as
-/// unbounded as billions of vertices; the title's instanced draws are far below this, and a draw
-/// past it runs nothing ([`clamp_draw_counts`]).
-pub const MAX_DRAW_INSTANCES: u64 = 1 << 16;
+/// The most instances one draw may run: as many as it may run vertices, since the product below
+/// already bounds the work a draw asks for (4,194,304 vertices). A title draw measured on the
+/// native host asked for 4 vertices x 112,884 instances -- 451,536 vertices, not a count a title
+/// means to lose 42% of, which the 65,536 cap this had cut it to. A record read from garbage asks
+/// for billions of instances (a float's bits), and one past this runs nothing
+/// ([`clamp_draw_counts`]).
+pub const MAX_DRAW_INSTANCES: u64 = MAX_DRAW_COUNTS;
 
 /// The most groups one dimension of a dispatch may name (D3D12's `Dispatch` limit).
 pub const MAX_GROUPS_PER_DIMENSION: u64 = 65_535;
@@ -300,6 +303,15 @@ mod tests {
         assert_eq!(clamp_draw_counts(0, u32::MAX), (0, 0), "an empty draw runs nothing either way");
     }
 
+    /// A title draw two runs logged past the instance cap: a 4-vertex quad with 112,884 instances,
+    /// 451,536 vertices in all, a count a title means (the old 65,536 cap ran 42% of it). It now
+    /// runs in full, while the garbage record -- past both caps -- still runs nothing.
+    #[test]
+    fn a_titles_instance_heavy_draw_runs_in_full() {
+        assert_eq!(clamp_draw_counts_for(4, 112_884, true), (4, 112_884));
+        assert_eq!(clamp_draw_counts_for(3_220_697_921, 1_057_576_440, true), (0, 0));
+    }
+
     /// `VICTORY_NO_DRAW_CAPS=1` draws what the caps would have run as nothing, clamped as runs did
     /// before them -- the A/B a title draw lost to a cap needs -- and the draws a cap drops are
     /// counted, so a run without the switch says whether any of them reached one.
@@ -314,7 +326,8 @@ mod tests {
         );
         assert_eq!(
             clamp_draw_counts_for(36, MAX_DRAW_INSTANCES as u32 + 1, false),
-            (36, MAX_DRAW_INSTANCES as u32)
+            (36, (MAX_DRAW_COUNTS / 36) as u32),
+            "an instance count past its cap is clamped, then its product cut to the cap"
         );
         // The counter moves where a cap drops a draw (other tests drop draws at the same time, so
         // only "at least one" is the assertion).

@@ -1824,7 +1824,7 @@ mod tests {
         assert!(records.bytes() >= 41 * 13);
         assert!(records.bytes() < 41 * 40, "a third of what a map of the same entries costs");
     }
-    use victory_backend::backend::MAX_DRAW_COUNTS;
+    use victory_backend::backend::{MAX_DRAW_COUNTS, MAX_DRAW_INSTANCES};
     use victory_backend::resources::DrawCall;
 
     /// Dispatches counted in threads run in whole groups, rounded up, in each dimension.
@@ -1871,7 +1871,7 @@ mod tests {
         assert_eq!((index_count, instance_count), (0, 0));
         assert_eq!((first_index, base_vertex, first_instance, wide), (3, -2, 4, true));
         // One count past its own cap is enough, either of them.
-        for (vertices, instances) in [(MAX_DRAW_COUNTS as u32 + 1, 1), (36, 1 << 17)] {
+        for (vertices, instances) in [(MAX_DRAW_COUNTS as u32 + 1, 1), (36, MAX_DRAW_INSTANCES as u32 + 1)] {
             let DrawCall::Arrays { vertex_count, instance_count, .. } =
                 clamp_draw_call(DrawCall::Arrays {
                     vertex_count: vertices,
