@@ -1663,13 +1663,32 @@ impl Metal {
                 let piece = ((n + 1) / per) as u64;
                 cb.encodeSignalEvent_value(ProtocolObject::from_ref(&**event), piece);
                 let owed = Owed::of(vec![(event.clone(), piece)], &work.passes[first..=n], 0);
-                // The trace names what this piece holds, not the whole submission.
+                // The trace names what this piece holds, not the whole submission. The names are
+                // read once, before either use: the failure trace used to take them, which left
+                // the commit line (`VICTORY_TRACE_COMMITS`) and the frame line's label empty for
+                // every piece.
+                let enc = if self.trace_fails {
+                    self.trace_enc.borrow().join(" | ")
+                } else {
+                    String::new()
+                };
                 let tinfo = self.trace_fails.then(|| {
-                    let enc = std::mem::take(&mut *self.trace_enc.borrow_mut()).join(" | ");
-                    (format!("{label} piece {piece} | {enc}"), std::mem::take(&mut *self.trace_args.borrow_mut()))
+                    (
+                        format!("{label} piece {piece} | {enc}"),
+                        std::mem::take(&mut *self.trace_args.borrow_mut()),
+                    )
                 });
-                let enc = if self.trace_fails { self.trace_enc.borrow().join(" | ") } else { String::new() };
-                self.commit_piece(queue, &cb, owed, piece, tinfo, frame_commit(tracing, &encode_start, &enc));
+                self.commit_piece(
+                    queue,
+                    &cb,
+                    owed,
+                    piece,
+                    tinfo,
+                    frame_commit(tracing, &encode_start, &enc),
+                );
+                // The next piece lists only its own encoders (`commit_piece` takes these only
+                // when commits are traced).
+                self.trace_enc.borrow_mut().clear();
                 first = n + 1;
                 cb = match self.next_piece(queue, work.waits, &mut attached_heaps, Some((&**event, piece))) {
                     Ok(cb) => {
