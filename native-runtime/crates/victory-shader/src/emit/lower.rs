@@ -17389,9 +17389,10 @@ impl<'a> Lower<'a> {
                     // mask's registers to other values only where it no longer needs the mask,
                     // so no lane means what this edge brings as a lane mask. The host has the
                     // view, not the console's dwords (most have no DXIL form), so it reads as no
-                    // lane.
+                    // lane. `VICTORY_NO_DESCRIPTOR_JOINS=1` refuses these joins as before.
                     (None, Some(Val::I32(_) | Val::Missing(_)))
-                        if self.descriptor_dword(arg)
+                        if super::descriptor_joins()
+                            && self.descriptor_dword(arg)
                             && high.is_none_or(|h| self.descriptor_dword(h.args[n])) =>
                     {
                         self.s.m.bool(false)
