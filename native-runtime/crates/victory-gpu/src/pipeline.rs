@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
+use victory_shader::emit::PixelReads;
 
 const PIPELINE_IIDS: [Iid; 4] = [
     guid(
@@ -520,15 +521,22 @@ impl Shader {
     }
 
     /// Whether [`Self::translate_extra`] would find its translation on disk.
-    pub(crate) fn extra_cached(&self, rect: bool, extra: u32, copy: [u8; 32]) -> bool {
+    pub(crate) fn extra_cached(&self, rect: bool, extra: u32, copy: [u8; 32], reads: Option<PixelReads>) -> bool {
         let container = self.container.lock().unwrap_or_else(|e| e.into_inner());
-        crate::native::shaders::extra_cached(container.as_slice(), rect, extra, copy)
+        crate::native::shaders::extra_cached(container.as_slice(), rect, extra, copy, reads)
     }
 
-    /// A translation that also writes the `TEXCOORD` parameters in `extra` (not cached).
-    pub(crate) fn translate_extra(&self, rect: bool, extra: u32, copy: [u8; 32]) -> Result<Arc<victory_shader::emit::HostShader>, String> {
+    /// A translation that also writes the `TEXCOORD` parameters in `extra` and the pixel program's
+    /// rows in `reads` (not cached).
+    pub(crate) fn translate_extra(
+        &self,
+        rect: bool,
+        extra: u32,
+        copy: [u8; 32],
+        reads: Option<PixelReads>,
+    ) -> Result<Arc<victory_shader::emit::HostShader>, String> {
         let container = self.container.lock().unwrap_or_else(|e| e.into_inner());
-        crate::native::shaders::translate_extra(container.as_slice(), rect, extra, copy).map(Arc::new)
+        crate::native::shaders::translate_extra(container.as_slice(), rect, extra, copy, reads).map(Arc::new)
     }
 
     /// The translation for rectangle-list draws, made on first use.

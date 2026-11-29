@@ -18,7 +18,7 @@ use super::title::{Pipe, Title};
 use std::collections::HashMap;
 use std::rc::Rc;
 use victory_backend::resources::*;
-use victory_shader::emit::{HostShader, Options};
+use victory_shader::emit::{HostShader, Options, PixelReads};
 
 /// The translation settings of the native host.
 pub fn options() -> Options {
@@ -108,19 +108,34 @@ pub fn translate_rect(container: &[u8]) -> Result<HostShader, String> {
 }
 
 /// A guessed vertex shader's container translated for rectangle lists or not, writing the
-/// `TEXCOORD` parameters in `extra` (bit n) too: those its pixel shader reads and it does not write.
-pub fn translate_extra(container: &[u8], rect: bool, extra: u32, copy_params: [u8; 32]) -> Result<HostShader, String> {
-    translate_cached(container, Options { rect_list: rect, extra_params: extra, copy_params, ..options() })
+/// `TEXCOORD` parameters in `extra` (bit n) too: those its pixel shader reads and it does not write,
+/// and, for a mesh program, the rows in `reads` (`Options::pixel_reads`) its pixel shader reads:
+/// its own rows are limited to 32 KiB a group.
+pub fn translate_extra(
+    container: &[u8],
+    rect: bool,
+    extra: u32,
+    copy_params: [u8; 32],
+    reads: Option<PixelReads>,
+) -> Result<HostShader, String> {
+    let o = Options { rect_list: rect, extra_params: extra, copy_params, pixel_reads: reads, ..options() };
+    translate_cached(container, o)
 }
 
 /// Whether [`translate_extra`]'s translation is in the disk cache already.
-pub fn extra_cached(container: &[u8], rect: bool, extra: u32, copy_params: [u8; 32]) -> bool {
-    let o = Options { rect_list: rect, extra_params: extra, copy_params, ..options() };
+pub fn extra_cached(
+    container: &[u8],
+    rect: bool,
+    extra: u32,
+    copy_params: [u8; 32],
+    reads: Option<PixelReads>,
+) -> bool {
+    let o = Options { rect_list: rect, extra_params: extra, copy_params, pixel_reads: reads, ..options() };
     #[cfg(any(windows, target_os = "macos"))]
     return crate::shader_cache::native_present(container, &format!("{o:?}"));
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        let _ = (container, rect, extra, copy_params, o);
+        let _ = (container, rect, extra, copy_params, reads, o);
         false
     }
 }

@@ -231,6 +231,97 @@ fn packed_half_parameters_reach_the_pixel_program() {
     assert!(pixels(&t, &color).iter().all(|p| *p == [128, 255, 191, 64]), "{:?}", pixels(&t, &color));
 }
 
+/// Thirteen parameters on one mesh program are fourteen rows with the position, 224 of the 256
+/// bytes a vertex may take (a group of 128), and the pair of halves left fits one parameter: the
+/// halves of the eighth are written by nothing, and the converter refused the pipeline
+/// (`user(half16),user(half17)` not written by mesh shader: the title's shape, nine parameters
+/// with more than one parameter's halves). Translated with what its pixel program reads
+/// (`Options::pixel_reads`), the mesh stage writes them and the pixel program's 16-bit
+/// interpolation of the eighth parameter reaches mrt0.
+#[test]
+fn a_mesh_program_writes_the_halves_its_pixel_program_reads() {
+    let mut words = TRIANGLE.to_vec();
+    let at = words.iter().position(|&w| w == 0xF800_08CF).unwrap(); // before exp pos0
+    // A literal that is no normal f32 (as halves read), so every parameter may hold halves: the
+    // program is at the limit with two rows of them.
+    let mut exports = vec![
+        0x7E18_02FF, 0x3C00_3800, // v_mov_b32 v12, 0x3c003800 (1.0 high, 0.5 low)
+    ];
+    for n in 0..13u32 {
+        exports.extend([0xF800_020F | n << 4, 0x0C0C_0C0C]); // exp param<n> v12
+    }
+    words.splice(at..at, exports);
+    let ps_words = [
+        0xD742_0002, 0x0202_0008, // v_interp_p1ll_f16 v2, v0, attr8.x
+        0xD75A_0004, 0x040A_0208, // v_interp_p2_f16 v4, v1, attr8.x, v2
+        0xD742_0002, 0x0202_0108, // v_interp_p1ll_f16 v2, v0, attr8.x high
+        0xD75A_0005, 0x040A_0308, // v_interp_p2_f16 v5, v1, attr8.x high, v2
+        0x7E08_1704, // v_cvt_f32_f16 v4, v4
+        0x7E0A_1705, // v_cvt_f32_f16 v5, v5
+        0xF800_180F, 0x0404_0504, // exp mrt0 v4, v5, v4, v4 done vm
+        0xBF81_0000, // s_endpgm
+    ];
+    let mut meta = [0; 0x10];
+    meta[12] = 0x40;
+    let bytes: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let c = victory_shader::emit::graphics::container(HwStage::Vs, &bytes, &meta).unwrap();
+    let plain = shaders::translate(&c).unwrap();
+    let ps = translate(HwStage::Ps, &ps_words);
+    let Some(mut t) = title() else { return };
+    let state = Graphics::guess_base().for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
+    // The rows the pixel program reads are not in the mesh stage's: the converter refuses it.
+    assert!(
+        matches!(t.render_pipe(&plain, Some(&ps), &state, "mesh"), Pipe::Refused),
+        "the pipeline linked without the pixel program's rows"
+    );
+    let reads = crate::native::state::pixel_reads(&plain.dxil, &ps.dxil).expect("the rows it lacks");
+    let ms = shaders::translate_extra(&c, false, 0, [0; 32], Some(reads)).unwrap();
+    let Pipe::Render(pso, binding) = t.render_pipe(&ms, Some(&ps), &state, "mesh") else {
+        panic!("{:?}", t.shaders);
+    };
+    let (color, mut list) = list_into(&t, &pso, binding);
+    list.dispatch_mesh(1, 1, 1).unwrap();
+    super::run(&t.host, &[&list]);
+    // The low half of param8 (0.5) and its high half (1.0).
+    assert!(pixels(&t, &color).iter().all(|p| *p == [128, 255, 128, 128]), "{:?}", pixels(&t, &color));
+}
+
+/// The title's own containers, offline: `VICTORY_MESH_PAIRS=<dir>:<mesh>+<pixel>[,<mesh>+<pixel>]`
+/// (`<dir>` holds the containers the shader cache kept, by their hash). For each pair it checks
+/// that the plain translation lacks the rows its pixel program reads and that the translation with
+/// `Options::pixel_reads` writes them within Metal's limit, and reports whether the pair links on
+/// this device. Skips without the variable; never commits the containers.
+#[test]
+fn the_titles_half_rows_are_written_with_what_its_pixel_program_reads() {
+    let Ok(spec) = std::env::var("VICTORY_MESH_PAIRS") else { return };
+    let (dir, pairs) = spec.split_once(':').unwrap_or((".", spec.as_str()));
+    for pair in pairs.split(',').filter(|p| !p.is_empty()) {
+        let (mesh, pixel) = pair.split_once('+').expect("mesh+pixel");
+        let read = |name: &str| std::fs::read(std::path::Path::new(dir).join(name)).expect(name);
+        let (c, ps_c) = (read(mesh.trim()), read(pixel.trim()));
+        let plain = shaders::translate(&c).unwrap();
+        let ps = shaders::translate(&ps_c).unwrap();
+        let reads = crate::native::state::pixel_reads(&plain.dxil, &ps.dxil).expect("the rows it lacks");
+        let written = |dxil: &[u8], f: fn(&[u8]) -> u64, mask: u64| f(dxil) & mask == mask;
+        // The pixel program's rows are not in the plain translation, and are in the other.
+        let (dwords, halves) = (u64::from(reads.dwords), reads.halves);
+        assert!(!written(&plain.dxil, |d| crate::native::state::halves(d, victory_shader::FourCC::OSG1), halves));
+        let ms = shaders::translate_extra(&c, false, 0, [0; 32], Some(reads)).unwrap();
+        assert!(written(&ms.dxil, |d| crate::native::state::halves(d, victory_shader::FourCC::OSG1), halves));
+        assert!(
+            written(&ms.dxil, |d| u64::from(crate::native::state::texcoords(d, victory_shader::FourCC::OSG1)), dwords)
+                || dwords == 0
+        );
+        assert_eq!(victory_shader::emit::over_limit_mesh_output_bytes(&ms.dxil), None);
+        // On the device: the pipeline links. Not asserted here (the guessed state is not the
+        // title's: its target formats are), so a refusal is reported, not a failure.
+        let Some(mut t) = title() else { continue };
+        let state = Graphics::guess_base().for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
+        let linked = matches!(t.render_pipe(&ms, Some(&ps), &state, "pairs"), Pipe::Render(..));
+        eprintln!("{mesh}+{pixel}: mesh rows written, link on this device: {linked} {:?}", t.shaders);
+    }
+}
+
 /// The uniform-mask SCC rule on the GPU (`Lower::uniform_and_exec`): inside an EXEC region of
 /// lanes 0-2 (`v_cmpx`), the triangle program compares the root constant (s8) with 0, ANDs the
 /// mask with EXEC and keeps SCC in s20; only when it is set does it keep the triangle's size
