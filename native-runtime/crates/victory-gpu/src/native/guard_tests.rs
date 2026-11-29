@@ -604,9 +604,11 @@ const ABOVE_5: (CmpOp, Src, u32) = (CmpOp::Lt, Src::K(5), 0);
 fn a_first_lane_read_under_a_guard_reads_the_first_lane_on() {
     let Some(mut g) = Gpu::new() else { return };
     // No branch: every thread runs the read. Lane 6 is EXEC's first; with no lane on, the
-    // console reads lane 0. Lanes outside the guard read the SGPR after it too. (A 64-lane wave:
-    // `the_upper_half_of_a_wave64_reads_the_waves_first_lane`.)
-    for cmp in [ABOVE_5, (CmpOp::Gt, Src::K(0), 0)] {
+    // console reads lane 0. Lanes outside the guard read the SGPR after it too.
+    for (cmp, wave64) in [ABOVE_5, (CmpOp::Gt, Src::K(0), 0)]
+        .into_iter()
+        .flat_map(|c| [(c, false), (c, true)])
+    {
         let p = [
             Node::If {
                 cmp,
@@ -616,7 +618,25 @@ fn a_first_lane_read_under_a_guard_reads_the_first_lane_on() {
             },
             Node::ReadFirst { src: 1, dst: 3 },
         ];
-        g.check(&p, false).unwrap();
+        g.check(&p, wave64).unwrap();
+    }
+}
+
+#[test]
+fn the_upper_half_of_a_wave64_reads_the_waves_first_lane() {
+    let Some(mut g) = Gpu::new() else { return };
+    // Every lane on: lane 0 for both host waves. Then lanes 38 and up, under a guard with no
+    // branch: lane 38 for both, the lower half having none on.
+    for p in [
+        vec![V1_PLUS_1, Node::ReadFirst { src: 1, dst: 2 }],
+        vec![Node::If {
+            cmp: (CmpOp::Lt, Src::K(37), 0),
+            skip: false,
+            then: vec![V1_PLUS_1, Node::ReadFirst { src: 1, dst: 2 }],
+            els: None,
+        }],
+    ] {
+        g.check(&p, true).unwrap();
     }
 }
 
@@ -712,9 +732,10 @@ impl Gen {
                 dst: r.data(),
             },
             // Under guards with no branch too, where every thread runs the read and EXEC's first
-            // lane is the ballot's. Not in a 64-lane wave: its upper host wave reads its own
-            // first lane (`docs/metal-backend.md`).
-            48..=51 if converged && self.lanes == 32 && self.loops == 0 => Node::ReadFirst {
+            // lane is the ballot's; in a 64-lane wave both host waves read the console wave's.
+            // Not where lanes branched away (the host's first lane in a 64-lane wave is each
+            // half's there) or after a loop (`docs/metal-backend.md`).
+            48..=51 if converged && self.loops == 0 => Node::ReadFirst {
                 src: r.data(),
                 dst: r.data(),
             },
