@@ -16617,7 +16617,8 @@ impl<'a> Lower<'a> {
 
     /// Whether `v` is a dword a scalar load reads for a descriptor the program uses as one: an
     /// image's, a sampler's or a buffer's that some instruction reads through
-    /// ([`Source::Loaded`], directly or through a join or select of sources).
+    /// ([`Source::Loaded`], directly or through a join or select of sources), or an `s_mov`
+    /// copy of one.
     fn descriptor_dword(&self, v: Value) -> bool {
         fn names(s: &Source, site: Site) -> bool {
             match s {
@@ -16635,7 +16636,19 @@ impl<'a> Lower<'a> {
         let Some(i) = insts.iter().position(|i| i.writes.iter().any(|w| w.1 == v)) else {
             return false;
         };
-        matches!(insts[i].fields, Fields::Smem { .. })
+        let inst = &insts[i];
+        if matches!(inst.name(), "s_mov_b32" | "s_mov_b64") {
+            // A copy keeps every bit: the dword it copies, in the same place of the pair.
+            let k = inst.writes.iter().position(|w| w.1 == v);
+            let from = k.and_then(|k| {
+                inst.reads
+                    .iter()
+                    .filter(|r| matches!(r.0, Reg::S(_)))
+                    .nth(k)
+            });
+            return from.is_some_and(|&(_, x)| x != v && self.descriptor_dword(x));
+        }
+        matches!(inst.fields, Fields::Smem { .. })
             && self.descriptors.values().any(|s| names(s, (b, i)))
     }
 

@@ -3533,6 +3533,47 @@ fn mask_joined_with_a_descriptor(store_through_it: bool) -> Vec<u8> {
     crate::dxbc::build(&[(FourCC::ACCC, &part)])
 }
 
+/// [`mask_joined_with_a_descriptor`] with the mask in `s16` and the region copying the
+/// descriptor's dword 0 there (`s_mov_b32 s16, s12`): a copy keeps every bit, so the join's edge
+/// is the descriptor's dword still. Two of the title's compute programs (eac03f281a37af5f,
+/// bfc8cb07370a6ec3) join an `s_mov_b64` copy of a constant buffer's descriptor so.
+fn mask_joined_with_a_copied_descriptor() -> Vec<u8> {
+    use crate::native::tests::{fspx, fspx_resource};
+    let code = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+        0xD4C4_0010,
+        0x0002_0088, // v_cmp_gt_u32 s16, 8, v0
+        0x7D88_0090, // v_cmp_gt_u32 vcc_lo, 16, v0
+        0xBE87_3C6A, // s_and_saveexec_b32 s7, vcc_lo
+        0xBF88_0006, // s_cbranch_execz JOIN
+        0xF408_0302,
+        0xFA00_0000, // s_load_dwordx4 s[12:15], s[4:5], 0
+        0xBF8C_0000, // s_waitcnt 0
+        0xE070_0000,
+        0x8003_0000, // buffer_store_dword v0, off, s[12:15], 0
+        0xBE90_030C, // s_mov_b32 s16, s12
+        0xBEFE_0307, // JOIN: s_mov_b32 exec_lo, s7
+        0xD501_0001,
+        0x0041_0280, // v_cndmask_b32 v1, 0, 1, s16
+        0xBF8C_0000, // s_waitcnt 0
+        0xE070_0000,
+        0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
+        0xBF81_0000, // s_endpgm
+    ];
+    let table = [fspx_resource(3, 3, 0, 0, 4, 0)];
+    let part = fspx(&bytes_of(&code), 5 << 1, [32, 1, 1], true, &table);
+    crate::dxbc::build(&[(FourCC::ACCC, &part)])
+}
+
+#[test]
+fn a_mask_joined_with_a_copy_of_a_descriptor_reads_no_lane_on_that_edge() {
+    if let Err(e) = translate_with(&mask_joined_with_a_copied_descriptor(), Options::default()) {
+        panic!("{e}");
+    }
+}
+
 #[test]
 fn a_mask_joined_with_a_descriptor_the_region_loads_reads_no_lane_on_that_edge() {
     if let Err(e) = translate_with(&mask_joined_with_a_descriptor(true), Options::default()) {

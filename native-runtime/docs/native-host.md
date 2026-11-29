@@ -980,17 +980,19 @@ that translated before refuses now. New tests:
 `a_64_bit_swap_in_a_32_lane_program_numbers_each_dword`.
 
 A lane mask joined with the dwords of a descriptor that a region loads into the same registers
-(`s_load_dwordx4`/`x8`, used by the region as an image's, a sampler's or a buffer's descriptor)
-reads as no lane on that edge (`Lower::descriptor_dword`). The console's compiler gives a mask's
+(`s_load_dwordx4`/`x8`, used by the region as an image's, a sampler's or a buffer's descriptor),
+or an `s_mov` copy of them, reads as no lane on that edge (`Lower::descriptor_dword`). The console's compiler gives a mask's
 registers to another value only where it no longer needs the mask, so no lane means those dwords
 as a mask, and the host has the view, not the console's dwords (most have no DXIL form). The
 world's compute programs do this after an EXEC skip: `98c79b3877402560` (4,332 dispatches dropped
 in a 9-minute Series S run) joins `s90` with a sampler's dword 2 at 0xa178. All 7 programs of a
 2,590-container dump refused as "a lane-mask join of an untracked mask: a value the translation
-could not make" had such an edge. With this, 5 of them translate, 2 stop at a later join of the
-same kind, none regress and no other output changes. In wave64 the high dword's edge must be a
-descriptor dword too. Tests: `emit::gfx_refusal_tests::a_mask_joined_with_a_descriptor_the_region_loads_reads_no_lane_on_that_edge`
-(refused on `main`), `a_mask_joined_with_loaded_data_stays_refused`.
+could not make" had such an edge (in two of them, `eac03f281a37af5f` and `bfc8cb07370a6ec3`, an
+`s_mov_b64` copy of a constant buffer's descriptor). With this, all 7 translate, none regress and
+no other output changes. In wave64 the high dword's edge must be a descriptor dword too. Tests:
+`emit::gfx_refusal_tests::a_mask_joined_with_a_descriptor_the_region_loads_reads_no_lane_on_that_edge`
+and `a_mask_joined_with_a_copy_of_a_descriptor_reads_no_lane_on_that_edge` (both refused on
+`main`), `a_mask_joined_with_loaded_data_stays_refused`.
 
 ## Guarded writes: what a lane guard costs
 
