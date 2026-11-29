@@ -385,11 +385,16 @@ struct Lower<'a> {
     unneeded: std::cell::OnceCell<Set<(Value, usize)>>,
     /// [`Lower::load_use`], made at the first descriptor load read as data.
     load_uses: std::cell::OnceCell<Map<Site, (Site, u8)>>,
+    /// [`Lower::value_uses`].
+    value_uses: std::cell::OnceCell<ValueUses>,
     data_phis: Vec<(V, usize, usize)>,
     /// [`Lower::spill_slot`]: the phi made for lane `.1` of VGPR phi `.0`, and those whose
     /// incoming values are still to fill (block, phi index, lane).
     spill_phis: Map<(Value, u32), V>,
-    pending_spills: Vec<(V, usize, usize, u32)>,
+    pending_spills: Vec<(V, usize, usize, u32, u64)>,
+    /// Spill-slot joins made for a read that needs nothing from some edges
+    /// ([`Lower::spill_read_past_empty_exec`]), by joined VGPR and lane.
+    spill_skip_phis: Map<(Value, u32), V>,
     /// Phis that code reads. Left a std set: [`Lower::live_edges`] starts
     /// its walk in this set's iteration order, and few phis are read.
     read_phis: HashSet<Value>,
@@ -714,6 +719,10 @@ type UniformBit = (Bool, bool, Vec<(Atom, bool)>);
 
 /// What a value holding a lane mask read as a number stops with.
 const LANE_MASK: Why = "a lane mask read as data";
+/// A sampler descriptor's dwords the program needs as numbers (a sampler-heap load, spilled or
+/// joined with other data): no host table holds them (`Lower::view_addresses`).
+const SAMPLER_DWORDS: Why =
+    "a descriptor read only as data: a sampler's dwords, which no host table holds";
 
 /// An image descriptor's dwords 5 to 7, read as data. [`Lower::descriptor_data`] gives them at
 /// the load when lowering again after a phi could not be made from the values it had, and where
@@ -818,6 +827,23 @@ const SATURATING: [&str; 3] = ["v_add_nc_u32", "v_sub_nc_u32", "v_subrev_nc_u32"
 
 fn unsupported(offset: usize, what: Why) -> Stop {
     Stop::Fail(ShaderError::Unsupported { offset, what })
+}
+
+/// Where each value is read ([`Lower::value_uses`]): the instructions (block, index), and the
+/// values phis take.
+type ValueUses = (Map<Value, Vec<(usize, usize)>>, Set<Value>);
+
+/// What reading a joined mask keeps: `Some(true)` the lanes of EXEC (an AND, a NAND, or
+/// `s_orn2` by EXEC), `Some(false)` the others (`s_andn2` by EXEC), `None` anything else.
+fn keeps_exec_read(inst: &Inst) -> Option<bool> {
+    let by_exec = matches!(&inst.fields, Fields::Sop { src, .. }
+        if matches!(src.get(1), Some(Operand::Scalar { code: EXEC, .. })));
+    match inst.name() {
+        "s_and_b32" | "s_and_b64" | "s_nand_b32" | "s_nand_b64" => Some(true),
+        "s_orn2_b32" | "s_orn2_b64" if by_exec => Some(true),
+        "s_andn2_b32" | "s_andn2_b64" if by_exec => Some(false),
+        _ => None,
+    }
 }
 
 /// The scalar instruction defining an SSA value in this block and its operands.
@@ -1275,9 +1301,11 @@ impl<'a> Lower<'a> {
             pending_masks: Vec::new(),
             unneeded: std::cell::OnceCell::new(),
             load_uses: std::cell::OnceCell::new(),
+            value_uses: std::cell::OnceCell::new(),
             data_phis: Vec::new(),
             spill_phis: Map::default(),
             pending_spills: Vec::new(),
+            spill_skip_phis: Map::default(),
             read_phis: HashSet::new(),
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
             user_data: None,
@@ -2749,7 +2777,7 @@ impl<'a> Lower<'a> {
             let at = self.block[b].ok_or(NOT)?;
             let x = self.s.m.phi(at, self.s.t.i32);
             self.spill_phis.insert((v, lane), x);
-            self.pending_spills.push((x, b, i, lane));
+            self.pending_spills.push((x, b, i, lane, 0));
             return Ok(x);
         }
         let inst = self.def_inst(v).ok_or(NOT)?;
@@ -2779,6 +2807,148 @@ impl<'a> Lower<'a> {
             _ => return Err(NOT),
         };
         Ok(self.s.m.i32(c))
+    }
+
+    /// Whether a lane that goes from IR block `q` into `b` brings `exec` empty: the edge is the
+    /// one a `s_cbranch_execz` testing `exec` takes ([`Self::execz_empties`]), or `q` is a block
+    /// only that skip reaches, which jumps on to `b` (the skip's own block of copies, writing
+    /// spill lanes, say; `exec` is the same value, so `q` leaves EXEC as the skip found it).
+    fn edge_brings_empty_exec(&self, q: usize, b: usize, exec: Value) -> bool {
+        let p = self.x.p;
+        self.execz_empties(q, b, exec)
+            || q != b
+                && p.blocks[q].exit == Exit::Jump(b)
+                && matches!(p.blocks[q].preds[..], [s] if s != q && self.execz_empties(s, q, exec))
+    }
+
+    /// `v_readlane_b32` of a constant lane of a spill VGPR joined at the top of the read's own
+    /// block `b` (through `v_writelane_b32` of other lanes in `b`), whose result is read only in
+    /// `b`, each time ANDed or NANDed with EXEC (`keeps_exec_read`, SCC unread), where some edges
+    /// into `b` bring that EXEC empty ([`Self::edge_brings_empty_exec`]): the lane as the other
+    /// edges bring it, and 0 on those. `None` where the rule does not apply.
+    ///
+    /// The console compiler spills SGPRs to VGPR lanes and reuses a lane for another spill on
+    /// a path the restore does not need (a saved EXEC restored after an if whose skip edge
+    /// brought the lane's older content: a sampler descriptor's dword, say, which no host table
+    /// holds). On a skip edge no lane is in EXEC, so `x & exec` (and `~(x & exec)`) has no bit
+    /// that depends on `x` for the lanes of that edge, as for an SGPR join
+    /// ([`Self::unneeded_edges`]); 0 stands for what the edge brings.
+    fn spill_read_past_empty_exec(&mut self, inst: &Inst, b: usize) -> Option<Result<V, Why>> {
+        let p = self.x.p;
+        let Fields::Valu(v) = &inst.fields else { return None };
+        let [Operand::Vector { reg, .. }, at] = v.src[..] else { return None };
+        let lane = crate::resource::lane_of(at)?;
+        let result = inst.writes.first()?.1;
+        if self.x.st.restored.contains_key(&result) {
+            return None;
+        }
+        let block = &p.blocks[b];
+        let read_vgpr = inst.read(Reg::V(reg))?;
+        // Back to the join, past writes of other lanes in this block.
+        let mut x = read_vgpr;
+        let i = loop {
+            if let Some(&(pb, pi)) = self.phi_at.get(&x) {
+                if pb != b {
+                    return None;
+                }
+                break pi;
+            }
+            if self.def_block.get(&x) != Some(&b) {
+                return None;
+            }
+            let d = self.def_inst(x)?;
+            let Fields::Valu(w) = &d.fields else { return None };
+            let (Some(Operand::Vector { reg: wr, .. }), [_, wat]) = (w.dst, &w.src[..]) else {
+                return None;
+            };
+            if d.name() != "v_writelane_b32"
+                || w.sdwa.is_some()
+                || w.dpp.is_some()
+                || crate::resource::lane_of(*wat)? == lane
+            {
+                return None;
+            }
+            x = d.read(Reg::V(wr))?;
+        };
+        let phi_value = block.phis[i].value;
+        if let Some(&made) = self.spill_skip_phis.get(&(phi_value, lane)) {
+            return Some(Ok(made));
+        }
+        if block.preds.len() > 64 {
+            return None;
+        }
+        // Every read of the result: in this block, an AND or NAND with EXEC whose SCC nothing
+        // reads.
+        let (reads, joined) = self.value_uses();
+        if joined.contains(&result) {
+            return None;
+        }
+        let mut execs = Vec::new();
+        for &(bb, ii) in reads.get(&result).map_or(&[][..], Vec::as_slice) {
+            let j = &p.blocks[bb].insts[ii];
+            let scc_read = j
+                .write(Reg::Scc)
+                .is_some_and(|c| reads.contains_key(&c) || joined.contains(&c));
+            if bb != b || keeps_exec_read(j) != Some(true) || scc_read {
+                return None;
+            }
+            execs.push(j.read(Reg::S(EXEC))?);
+        }
+        if execs.is_empty() {
+            return None;
+        }
+        let mut unneeded = 0u64;
+        for (n, &q) in block.preds.iter().enumerate() {
+            let empty = execs.iter().all(|&e| {
+                let e = self
+                    .phi_at
+                    .get(&e)
+                    .filter(|&&(eb, _)| eb == b)
+                    .map_or(e, |&(_, ei)| block.phis[ei].args[n]);
+                self.edge_brings_empty_exec(q, b, e)
+            });
+            if empty {
+                unneeded |= 1 << n;
+            }
+        }
+        // One edge left, whose lanes the wave brings only along it (were it also to come by
+        // another, it would hold what that one left): where every edge brings a spill, the lane
+        // is that (`valu_op`).
+        let needed = !unneeded & ((1u64 << block.preds.len()) - 1);
+        if needed.count_ones() != 1 || self.spill_slot(read_vgpr, lane, &mut Vec::new(), false).is_ok() {
+            return None;
+        }
+        let args = block.phis[i].args.clone();
+        for (n, &a) in args.iter().enumerate() {
+            if unneeded >> n & 1 == 0 && self.spill_slot(a, lane, &mut Vec::new(), false).is_err() {
+                return None;
+            }
+        }
+        let Some(at) = self.block[b] else { return Some(Err("an unreachable join")) };
+        let made = self.s.m.phi(at, self.s.t.i32);
+        self.spill_skip_phis.insert((phi_value, lane), made);
+        self.pending_spills.push((made, b, i, lane, unneeded));
+        Some(Ok(made))
+    }
+
+    /// Where each value is read: the instructions (block, index) and the values a phi takes.
+    /// Made once, at the first look-up.
+    fn value_uses(&self) -> &ValueUses {
+        self.value_uses.get_or_init(|| {
+            let mut reads: Map<Value, Vec<(usize, usize)>> = Map::default();
+            let mut joined = Set::default();
+            for (b, blk) in self.x.p.blocks.iter().enumerate() {
+                for (i, inst) in blk.insts.iter().enumerate() {
+                    for r in &inst.reads {
+                        reads.entry(r.1).or_default().push((b, i));
+                    }
+                }
+                for phi in &blk.phis {
+                    joined.extend(phi.args.iter().copied());
+                }
+            }
+            (reads, joined)
+        })
     }
 
     /// Refuses a function with a join whose incoming values are not one per edge into its
@@ -8633,11 +8803,12 @@ impl<'a> Lower<'a> {
             .scalar
             .get(&site)
             .ok_or("a descriptor read only as data")?;
-        if !matches!(
-            self.x.native.layout.get(a.param).map(|p| p.root),
-            Some(RootType::Table | RootType::ResourceHeap)
-        ) {
-            return Err("a descriptor read only as data");
+        match self.x.native.layout.get(a.param).map(|p| p.root) {
+            Some(RootType::Table | RootType::ResourceHeap) => {}
+            // The view addresses are the resource heap's: the host keeps a sampler as its own
+            // sampler state, not as the console's four dwords.
+            Some(RootType::SamplerHeap) => return Err(SAMPLER_DWORDS),
+            _ => return Err("a descriptor read only as data"),
         }
         // The compiler loads image descriptors whole, buffer ones as four
         // dwords.
@@ -9921,6 +10092,12 @@ impl<'a> Lower<'a> {
                 }
             }
             return r;
+        }
+        if name == "v_readlane_b32"
+            && let Some(x) = self.spill_read_past_empty_exec(inst, b)
+        {
+            let x = x?;
+            return self.write_i(inst, x, None);
         }
         // A scalar result (`v_readlane`, `v_readfirstlane`) is written
         // whatever EXEC holds.
@@ -12672,6 +12849,41 @@ impl<'a> Lower<'a> {
         all
     }
 
+    /// Whether the edge from IR block `q` into `b` is the one a `s_cbranch_execz` takes
+    /// (`s_cmp_eq_u64 exec, 0` and `s_cbranch_scc1` in the IR) with `exec` the EXEC it tests:
+    /// that edge brings it empty.
+    fn execz_empties(&self, q: usize, b: usize, exec: Value) -> bool {
+        let p = self.x.p;
+        let insts = &p.blocks[q].insts;
+        if let Exit::Branch { taken, .. } = p.blocks[q].exit
+            && taken == b
+        {
+            // The branch as the title writes it (only lockstep rewrites it); a 32-lane
+            // program's EXEC is one dword, the value the read knows.
+            if !p.wave64
+                && let Some(branch) = insts.last()
+                && branch.name() == "s_cbranch_execz"
+                && branch.read(Reg::S(EXEC)) == Some(exec)
+            {
+                return true;
+            }
+            if let [.., cmp, branch] = &insts[..]
+                && branch.name() == "s_cbranch_scc1"
+                // In a wave64 program `s_cmp_eq_u32 exec_lo, 0` sees only the low
+                // half: the high lanes may still be in EXEC there.
+                && matches!((cmp.name(), p.wave64), ("s_cmp_eq_u64", _) | ("s_cmp_eq_u32", false))
+                && cmp.write(Reg::Scc).is_some()
+                && branch.read(Reg::Scc) == cmp.write(Reg::Scc)
+                && cmp.read(Reg::S(EXEC)) == Some(exec)
+                && matches!(&cmp.fields, Fields::Sop { src, .. }
+                    if src.get(1).copied().and_then(scalar_constant) == Some(0))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Every (join value, edge) whose incoming value no lane of that edge sees, as the greatest
     /// fixpoint: each instruction reading the join is an AND or NAND with EXEC (or an `s_orn2`
     /// by EXEC) with no lane of the edge in that EXEC as the edge brings it, or an `s_andn2` by
@@ -12701,51 +12913,7 @@ impl<'a> Lower<'a> {
             let mut on_cycle = |x: usize| -> bool {
                 *cycle_cache[x].get_or_insert_with(|| self.on_cycle(x))
             };
-            // What reading a joined mask keeps: `Some(true)` the lanes of EXEC (an AND, a NAND, or
-            // `s_orn2` by EXEC), `Some(false)` the others (`s_andn2` by EXEC), `None` anything else.
-            let keeps_exec_read = |inst: &Inst| -> Option<bool> {
-                let by_exec = matches!(&inst.fields, Fields::Sop { src, .. }
-                    if matches!(src.get(1), Some(Operand::Scalar { code: EXEC, .. })));
-                match inst.name() {
-                    "s_and_b32" | "s_and_b64" | "s_nand_b32" | "s_nand_b64" => Some(true),
-                    "s_orn2_b32" | "s_orn2_b64" if by_exec => Some(true),
-                    "s_andn2_b32" | "s_andn2_b64" if by_exec => Some(false),
-                    _ => None,
-                }
-            };
-            // Whether the edge from `q` into `b` is the one a `s_cbranch_execz` takes
-            // (`s_cmp_eq_u64 exec, 0` and `s_cbranch_scc1` in the IR) with `exec` the EXEC it
-            // tests: that edge brings it empty.
-            let execz_empties = |q: usize, b: usize, exec: Value| -> bool {
-                let insts = &p.blocks[q].insts;
-                if let Exit::Branch { taken, .. } = p.blocks[q].exit
-                    && taken == b
-                {
-                    // The branch as the title writes it (only lockstep rewrites it); a 32-lane
-                    // program's EXEC is one dword, the value the read knows.
-                    if !p.wave64
-                        && let Some(branch) = insts.last()
-                        && branch.name() == "s_cbranch_execz"
-                        && branch.read(Reg::S(EXEC)) == Some(exec)
-                    {
-                        return true;
-                    }
-                    if let [.., cmp, branch] = &insts[..]
-                        && branch.name() == "s_cbranch_scc1"
-                        // In a wave64 program `s_cmp_eq_u32 exec_lo, 0` sees only the low
-                        // half: the high lanes may still be in EXEC there.
-                        && matches!((cmp.name(), p.wave64), ("s_cmp_eq_u64", _) | ("s_cmp_eq_u32", false))
-                        && cmp.write(Reg::Scc).is_some()
-                        && branch.read(Reg::Scc) == cmp.write(Reg::Scc)
-                        && cmp.read(Reg::S(EXEC)) == Some(exec)
-                        && matches!(&cmp.fields, Fields::Sop { src, .. }
-                            if src.get(1).copied().and_then(scalar_constant) == Some(0))
-                    {
-                        return true;
-                    }
-                }
-                false
-            };
+            let execz_empties = |q: usize, b: usize, exec: Value| self.execz_empties(q, b, exec);
             let mut set = Set::default();
             let mut read_execs = Vec::new();
             for (b, blk) in p.blocks.iter().enumerate() {
@@ -16518,15 +16686,19 @@ impl<'a> Lower<'a> {
         if !retry.is_empty() {
             return Err(Stop::Retry(retry));
         }
-        while let Some((x, b, i, lane)) = self.pending_spills.pop() {
+        while let Some((x, b, i, lane, unneeded)) = self.pending_spills.pop() {
             let mut incoming = Vec::new();
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
                 let Some(qb) = self.tail[q] else { continue };
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                 let a = p.blocks[b].phis[i].args[n];
-                let y = self
-                    .spill_slot(a, lane, &mut Vec::new(), true)
-                    .map_err(|w| unsupported(p.blocks[b].offset, w))?;
+                // An edge the read needs nothing from (`spill_read_past_empty_exec`).
+                let y = if unneeded >> n & 1 != 0 {
+                    self.s.m.i32(0)
+                } else {
+                    self.spill_slot(a, lane, &mut Vec::new(), true)
+                        .map_err(|w| unsupported(p.blocks[b].offset, w))?
+                };
                 incoming.push((y, qb));
             }
             self.s.m.set_phi(x, incoming);

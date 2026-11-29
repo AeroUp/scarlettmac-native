@@ -1276,3 +1276,60 @@ fn a_mask_joined_with_data_at_an_exec_skip_with_an_early_exit_is_what_the_wave_l
         assert!(!l.wave_read_lane_calls.is_empty(), "wave64 {wave64}");
     }
 }
+
+/// `s_cselect_b32 s20, 1, 0` (SCC on entry: a dword with no number, as a sampler descriptor's
+/// dword from the sampler heap is), spilled to lane 0 of `v3`; an if over the lanes below 5,
+/// skipped by `s_cbranch_execz` when none is on, whose arm spills those lanes' mask as a number
+/// (`s_mov_b32 s19, 31`) to the same lane while the skip's own block writes lane 1;
+/// at the join lane 0 is restored and `reader`, then EXEC is restored and ANDed with it
+/// (`s_mov_b32 exec_lo, s18; s_and_b32 exec_lo, s20, exec_lo; s_cbranch_execz`), as the console
+/// compiler restores a mask spilled across an if. `skip` is the branch over the arm.
+fn spill_past_a_skip(skip: u32, reader: u32) -> Vec<u32> {
+    vec![
+        0x8514_8081, // s_cselect_b32 s20, 1, 0
+        0xD761_0003,
+        0x0001_0014, // v_writelane_b32 v3, s20, 0
+        0x7D88_0085, // v_cmp_gt_u32 vcc_lo, 5, v0
+        0xBE92_3C6A, // s_and_saveexec_b32 s18, vcc_lo
+        skip,        // s_cbranch_execz SKIP
+        0xBE93_039F, // s_mov_b32 s19, 31
+        0xD761_0003,
+        0x0001_0013, // v_writelane_b32 v3, s19, 0
+        0x7E02_0281, // v_mov_b32 v1, 1
+        0xBF82_0002, // s_branch JOIN
+        0xD761_0003,
+        0x0001_0280, // SKIP: v_writelane_b32 v3, 0, 1
+        0xD760_0014,
+        0x0001_0103, // JOIN: v_readlane_b32 s20, v3, 0
+        reader,      // s_nand_b32 s20, s20, exec_lo
+        0xBEFE_0312, // s_mov_b32 exec_lo, s18
+        0x877E_7E14, // s_and_b32 exec_lo, s20, exec_lo
+        0xBF88_0001, // s_cbranch_execz END
+        0x7E04_0281, // v_mov_b32 v2, 1
+        0xBEFE_0312, // END: s_mov_b32 exec_lo, s18
+    ]
+}
+
+/// A spill lane restored after an EXEC skip's join and read only ANDed (here NANDed) with the
+/// EXEC the skip found empty needs nothing from the skip's edge: on that edge no lane is in
+/// EXEC, so no bit of the result depends on the lane's content there
+/// (`Lower::spill_read_past_empty_exec`). Refused before as the stale dword's "SCC on entry".
+/// Read any other way, or past a skip that is not EXEC's, the stale dword still stops it.
+#[test]
+fn a_spill_lane_read_only_with_exec_needs_nothing_from_an_exec_skip() {
+    const EXECZ: u32 = 0xBF88_0005; // s_cbranch_execz SKIP
+    const NAND: u32 = 0x8C14_7E14; // s_nand_b32 s20, s20, exec_lo
+    lowered32(&spill_past_a_skip(EXECZ, NAND), 32).unwrap();
+    for (skip, reader) in [
+        (EXECZ, 0x8814_7E14),     // s_or_b32 s20, s20, exec_lo
+        (0xBF86_0005, NAND),      // s_cbranch_vccz SKIP
+    ] {
+        let Err(crate::ShaderError::Unsupported { what, .. }) =
+            lowered32(&spill_past_a_skip(skip, reader), 32)
+        else {
+            panic!("{skip:#x} {reader:#x}: translated");
+        };
+        assert_eq!(what, "SCC on entry", "{skip:#x} {reader:#x}");
+    }
+}
+

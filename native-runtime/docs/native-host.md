@@ -3164,6 +3164,49 @@ at a lane mask, 51 at an image's base address, 16 at a buffer's dword 1 and one 
 joined with data. Test:
 `resource::tests::spilled_descriptor_dwords_whose_copies_agree_reach_their_load`.
 
+**"A descriptor read only as data" is a sampler's dwords in a reused register (29 November).**
+All 64 programs of the kept store (31,597 containers) refused for this reason are 32-lane compute
+or pixel programs, and in every one the load is an `s_load_dwordx4` from the **sampler heap**
+(a constant offset), used by `image_sample`/`image_gather4` as their sampler. No program reads a
+sampler field as a number: the dwords reach a branch through a register the console compiler
+reused, and `Lower::load_use` (which looks only at resource uses) sends the load to
+`view_addresses`, whose table is the resource heap's. Two shapes, each ending at a branch:
+- 40 compute programs (`a45ddc5bf29fa1ed`, a writer of an input of the ray-traced lighting pass,
+  among them): a VGPR lane used as an SGPR spill slot holds a mask on some paths and the
+  sampler's dword on others; the lane is restored after an if that `s_cbranch_execz` skips (its
+  skip edge going through a block of its own that writes other spill lanes) and read only as
+  `s_nand_b32 s, s, exec_lo`, then `s_mov_b32 exec_lo, saved; s_and_b32 exec_lo, s, exec_lo`. On
+  the skip's edge EXEC is the one the skip found empty, so no bit the program uses depends on the
+  lane there, as for an SGPR join (`Lower::unneeded_edges`). `Lower::spill_read_past_empty_exec`
+  now gives such a read the lane as its one other edge brings it (0 on the empty-EXEC edges):
+  a `v_readlane_b32` of a constant lane of a VGPR joined in its own block (through writes of
+  other lanes there), whose result is read only there, each time ANDed or NANDed with EXEC with
+  SCC unread, and where exactly one edge is needed (the wave reaches the join along it whenever a
+  lane does, so the per-lane phi is the wave's). It applies only where the general spill path
+  (`spill_slot`) cannot make the lane.
+- 24 pixel programs: a VGPR joined from the sampler's dword (copied from an SGPR loop phi whose
+  entry edge is the stale register) and data, compared and branched on. Not lowered; refused as
+  "a descriptor read only as data: a sampler's dwords, which no host table holds" (the host
+  keeps a sampler as its own sampler state, not as the console's four dwords).
+
+Measured offline (the kept store, #40's branch against this change, `-j 3`): 10 more translate
+(`a45ddc5bf29fa1ed`, `2375342f1be4fb58`, `6892ac09a116c10b`, `c2655bab01191a91` and
+`d1e54d70e3d6fdc1` from this reason; `36a75e8c04d00955`, `406078ccd8eff235`, `5023cfeeadeee622`,
+`7d9a1441e1e8cc78` and `d104bcdf5764caf2` from "a lane mask holding lanes elsewhere read as
+data", whose restore had the same shape), 0 regressions, 6 change output (a restore the general
+path made as a cross-lane read of the VGPR, now the lane's own join; `424cd8ae96f3d6e5` among
+them), 53 refuse with the sampler sub-reason, 6 at a lane mask held as data and 3 more stop at
+other existing reasons. Metal Shader Converter made all 16 new or changed programs, one process
+each. Of the remaining 29 compute programs, the lane's other edges hold spilled lane masks, which
+`spill_slot` takes only as numbers in `vals`; making those from the number the `v_writelane_b32`
+wrote moves them on to "a lane-mask join of an untracked mask", but a per-lane spill phi at a
+divergent join is the lane's, not the wave's, so that is left for a change of its own. Tests:
+`mask_tests::a_spill_lane_read_only_with_exec_needs_nothing_from_an_exec_skip` (refused before
+as the stale dword's "SCC on entry"; a read by `s_or_b32` or past a VCC skip stays refused),
+`gfx_refusal_tests::a_sampler_heap_descriptor_read_as_data_is_refused_naming_it`, and on Metal
+`spill_lane_tests::a_spill_lane_read_only_with_an_empty_exec_needs_nothing_from_the_skip`
+(arms of 0, 5, 20 and 32 lanes checked lane by lane against the console).
+
 ## The device's own memory ceiling, logged at native host startup (issue #8)
 
 16 GB Macs still run the title out of GPU memory past the menus (`kIOGPUCommandBufferCallbackErrorOutOfMemory`),

@@ -1009,6 +1009,42 @@ fn view_address_fields_the_table_gives_as_0_are_refused() {
     }
 }
 
+/// A sampler descriptor from the sampler heap whose dwords the program needs as numbers is
+/// refused naming them: the view addresses are the resource heap's, and the host keeps a sampler
+/// as its own sampler state, not as the console's four dwords.
+#[test]
+fn a_sampler_heap_descriptor_read_as_data_is_refused_naming_it() {
+    use crate::native::tests::{fspx, fspx_resource};
+    let code = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+        0xF40C_0402,
+        0xFA00_0020, // s_load_dwordx8 s[16:23], s[4:5], 0x20
+        0xBE87_0380, // s_mov_b32 s7, 0
+        0xF408_0303,
+        0xFA00_0000, // s_load_dwordx4 s[12:15], s[6:7], 0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xF080_1F08,
+        0x0064_0200, // image_sample v[2:5], v[0:1], s[16:23], s[12:15] dmask:0xf dim:2D unorm
+        0x7E02_020C, // v_mov_b32 v1, s12
+        0xE070_0000,
+        0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
+        0xBF81_0000, // s_endpgm
+    ];
+    // A raw UAV at table dword 0 and the sampled image at dword 8 (s4); the sampler heap's
+    // address in s6, which no record names (the host infers the heap from the sampler use).
+    let resources = [fspx_resource(3, 3, 0, 0, 4, 0), fspx_resource(0, 3, 8, 0, 4, 0)];
+    let part = fspx(&bytes_of(&code), 7 << 1, [32, 1, 1], true, &resources);
+    let container = crate::dxbc::build(&[(FourCC::ACCC, &part)]);
+    let err = translate_with(&container, Options::default()).err();
+    assert!(
+        matches!(err, Some(ShaderError::Unsupported { what, .. })
+            if what == "a descriptor read only as data: a sampler's dwords, which no host table holds"),
+        "{err:?}"
+    );
+}
+
 #[test]
 fn refusal2_pixel_system_inputs_lower_when_declared() {
     // Reads v0..v6 = Position.xyzw, FrontFace, Ancillary, SampleCoverage
