@@ -438,6 +438,8 @@ struct Lower<'a> {
     inputs_at: Option<usize>,
     /// With `pair_sync`, the IR blocks in a loop: no pair barrier goes there ([`PAIR_LOOP`]).
     pair_loops: Vec<bool>,
+    /// The pair barriers made ([`Lower::pair_barrier`]): each thread passes each at most once.
+    pairs: u32,
     /// Why the program cannot run on a 32-lane host.
     refuse: Option<Why>,
     /// The group's lane in console order, made in the entry block.
@@ -1313,6 +1315,7 @@ impl<'a> Lower<'a> {
             pair_sync,
             inputs_at: None,
             pair_loops: if pair_sync { in_loops(p) } else { Vec::new() },
+            pairs: 0,
             console_flat: None,
             refuse,
             pops: matches!(x.native.io, StageIo::Ps { db_shader_control, .. }
@@ -2091,6 +2094,9 @@ impl<'a> Lower<'a> {
             self.fill_phis()?;
         }
         self.unfilled_phis()?;
+        if self.pairs > PAIR_BUDGET {
+            return Err(unsupported(0, PAIR_MANY));
+        }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -16488,6 +16494,20 @@ const PAIR_SPINS: u32 = 1 << 20;
 /// the program's length.
 pub(crate) const PAIR_LOOP: &str =
     "a cross-lane operation between host waves in a loop of a group of several console waves";
+
+/// The most pair barriers ([`Lower::pair_barrier`]) a program may have. Outside loops a thread
+/// passes each at most once, but each still costs: 2,000 groups of 256 threads took about 0.9 ms
+/// with 16 of them, 1.2 ms with 64, 1.5 ms with 256 and 4.5 ms with 1,024 (M4 Max, an exchange of
+/// a lane read for every two), where one console wave a group, with group barriers, took 0.3 to
+/// 0.9 ms. 32 keeps a dispatch of 2,000 groups near 1 ms. Guess: the game's slow command buffers
+/// held programs with 48 (`eee76bf6265f33bb`), 132 (`6b9a7a8c152de2d7`) and 344
+/// (`e2a55bc9fd02a4ef`) and cost seconds there, far more than these measurements say, so the
+/// budget leaves out every one of them (`docs/metal-backend.md`).
+const PAIR_BUDGET: u32 = 32;
+
+/// The refusal of a program with more than [`PAIR_BUDGET`] pair barriers.
+pub(crate) const PAIR_MANY: &str =
+    "cross-lane operations between host waves in divergent code of a group of several console waves, more than lockstep's budget of pair barriers";
 
 /// Per IR block of `p`: whether it is in a loop (it reaches itself).
 fn in_loops(p: &Program) -> Vec<bool> {

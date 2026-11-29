@@ -15,7 +15,8 @@
 //! operation and on a first-lane read's bit, `v_cmpx`, loops left on SCC and whole-wave reads.
 //! Every run reads back the pair barriers' probe (`Options::pair_spin_probe`) and wants no thread
 //! that gave up waiting for its partner. Loops with exchanges in groups of several console waves
-//! are refused (`PAIR_LOOP`). Skipped without the Metal Shader Converter.
+//! are refused (`PAIR_LOOP`), and so are programs past the pair barrier budget (`PAIR_MANY`).
+//! Skipped without the Metal Shader Converter.
 
 use super::addr_tests::{CANARY, Fixture, VA_A, halves, title, try_translate_wave};
 use crate::native::list::NativeList;
@@ -712,6 +713,33 @@ fn console_waves_of_a_group_going_round_a_loop_with_lane_reads_are_refused() {
 
 /// `victory_shader`'s `PAIR_LOOP`.
 const PAIR_LOOP: &str = "a cross-lane operation between host waves in a loop of a group of several console waves";
+/// `victory_shader`'s `PAIR_MANY`.
+const PAIR_MANY: &str = "more than lockstep's budget of pair barriers";
+
+/// Whether `why` is lockstep's refusal of `p`, a program of a group of several console waves:
+/// a loop with exchanges in it, or more pair barriers than the budget.
+fn refused_for_cost(why: &str, p: &[Node], threads: u32) -> bool {
+    threads > 64 && (why.contains(PAIR_LOOP) && looped(p) || why.contains(PAIR_MANY))
+}
+
+#[test]
+fn a_program_past_the_pair_barrier_budget_is_refused() {
+    // Lane reads in an arm every thread takes (but the fast path cannot know it), two pair
+    // barriers each, with the EXEC skip's two: 8 reads run in a group of four console waves and
+    // match, 24 are past the budget (`PAIR_BUDGET`, 32), as the game's slow command buffers'
+    // programs were (48 to 354). One console wave runs both, with group barriers.
+    let Some(mut g) = Gpu::new() else { return };
+    let reads = |n: u32| -> Vec<Node> {
+        let chain = (0..n).map(|k| Node::ReadLane { src: 1 + k % 3, lane: (k * 7) % 64, dst: 4 + k % 3 });
+        vec![skip_if(below(1000), chain.collect())]
+    };
+    g.check(&reads(8), 256).unwrap();
+    let [missed, passed, _] = g.probe(&reads(8), 256, 2000).unwrap();
+    assert_eq!((missed, passed), (0, 2000 * 256 * 18));
+    let why = g.run(&reads(24), 256).expect_err("refused");
+    assert!(why.contains(PAIR_MANY), "{why}");
+    g.check(&reads(24), 64).unwrap();
+}
 
 #[test]
 fn a_scalar_loop_of_exchanges_in_a_group_of_waves_is_refused_not_run_for_seconds() {
@@ -761,7 +789,7 @@ fn pair_barriers_never_give_up_waiting_over_many_groups() {
                 assert_eq!(missed, 0, "seed {seed}: {passed} passes");
                 ran += 1;
             }
-            Err(why) => assert!(why.contains(PAIR_LOOP) && looped(&p), "seed {seed}: {why}"),
+            Err(why) => assert!(refused_for_cost(&why, &p, threads), "seed {seed}: {why}"),
         }
     }
     assert!(ran > 0);
@@ -952,8 +980,9 @@ fn random_programs_with_scc_branches_vcmpx_and_whole_wave_reads_match_the_consol
 }
 
 /// [`random_with`] programs (with `more`, its other nodes too) against the console's waves:
-/// every one translates but those with a loop in a group of several console waves, which
-/// lockstep refuses for the exchanges in it (`PAIR_LOOP`).
+/// every one translates but those of a group of several console waves that lockstep refuses
+/// for cost: a loop with exchanges in it (`PAIR_LOOP`), or past its pair barrier budget
+/// (`PAIR_MANY`).
 fn random_programs(more: bool) {
     let Some(mut g) = Gpu::new() else { return };
     let (mut ran, mut refused) = (0, 0);
@@ -963,14 +992,13 @@ fn random_programs(more: bool) {
         match g.check(&p, threads) {
             Ok(()) => ran += 1,
             Err(why) => {
-                assert!(why.contains(PAIR_LOOP) && looped(&p) && threads > 64, "seed {seed}: {why}");
+                assert!(refused_for_cost(&why, &p, threads), "seed {seed}: {why}");
                 refused += 1;
             }
         }
     }
-    eprintln!("ran {ran}, refused {refused} (a loop in a group of several console waves)");
-    // About a third have a loop in a group of several waves.
-    assert!(ran as u64 * 3 >= programs(), "most translate");
+    eprintln!("ran {ran}, refused {refused} (a loop or past the budget, in a group of several console waves)");
+    assert!(ran as u64 * 4 >= programs(), "many translate");
 }
 
 /// Whether `nodes` hold a loop.
