@@ -1122,6 +1122,24 @@ separate processes, print the same `Function hash` (`106FD271...13`, `56E6D1DE..
 render path round-trip with this logging on (a fresh cache: `0 from the archive, 1 added`, then
 `1 from the archive, 0 added`).
 
+### One archive file per run (29 November, third pass)
+
+The archive used to be one file per GPU that **every** run rewrote, from the picture it took at
+start-up. A run that is still going rewrites that file every 5 s, so it overwrites everything a
+second run wrote after it started — two runs on one cache (a game and a warm, or two titles) delete
+each other's pipelines every few seconds. Watched on a live cache, the file went 12.9 → 59.8 → 32.2
+→ 41.0 → 23.1 MB between writes, and a pipeline that was in it at 12.9 MB was gone at 59.8 MB.
+
+Now each run writes its own `pipelines-<gpu>-<pid>-<n>.metalarchive`, every file of that GPU in the
+folder is looked in (the old single `pipelines-<gpu>.metalarchive` too), and the newest
+`LAYERS = 4` files are kept. `VICTORY_NO_ARCHIVE_LAYERS=1` restores the single rewritten file.
+
+Test: `archive::tests::a_run_that_started_first_does_not_drop_a_run_that_wrote_first` — two runs
+that open the folder, the first writing before the second has added anything — fails with
+`VICTORY_NO_ARCHIVE_LAYERS=1` ("the first run's pipeline survives") and passes with layers. Offline
+with the real binary: run 1 adds two pipelines (one file), run 2 finds both and adds a third (its
+own file), run 3 finds all three (`3 pipelines from the archive, 0 added`).
+
 **Not verified:** why a game run finds so few of its own pipelines. The offline runs rule out the keying, the writes
 and the loads as far as a warm can exercise them, but a game run is the only place that mixes 1,500 pipelines, mesh and
 render states, and a 300 s lifetime, and it cannot be run here. The line to read first is the one above:
