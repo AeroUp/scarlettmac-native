@@ -237,6 +237,8 @@ mod early_depth_tests;
 #[cfg(test)]
 mod gfx_refusal_tests;
 #[cfg(test)]
+mod guard_tests;
+#[cfg(test)]
 mod mask_tests;
 #[cfg(all(test, windows))]
 mod memory_tests;

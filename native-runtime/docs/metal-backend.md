@@ -849,6 +849,64 @@ Verified: unit tests with synthetic programs (`emit/wave32_tests.rs`); the lower
 not console shaders; re-translate with the option to count). Not run on the GPU: the compute backend has no
 descriptor heaps or root signatures for translator output yet.
 
+## Lane conditions and guarded runs: smaller pipelines (#20, 29 November)
+
+Metal's pipeline compile time tracks the metallib's size (#20). In the large wave32 compute family
+(`9155c0be0cbc67fd` and its siblings) 40% of the DXIL instructions were `select`s. Counted by the code that
+makes them, about 42,000 of 9155c0be's 48,945 came from writing lane conditions (`Lower::boolean`, a select
+for each decision-diagram node whose two branches are both non-constant), and about 500 from guarded VGPR writes. Of the
+lane conditions, 22,000 were the masks a join's phi takes on each edge (`fill_phis`), 7,500 branch conditions, 6,000 masks
+balloted as data, and the rest instruction guards and the masks `v_cndmask` and carry-ins read. Each was
+written as the whole function of every atom it tested.
+
+What changed, all in `victory-shader`:
+
+- **Lane conditions are written only as large as the lanes that compute them need** (`Bools::within`,
+  Coudert and Madre's restrict). A value made in a block is only computed by the lanes that run that block,
+  and every one of those meets `Structured::reach` there, the same fact that already drops guards. So a
+  guard, a branch condition, a mask a `v_cndmask` or carry-in reads, or a mask balloted in its defining
+  block is written as the smallest function that agrees with it wherever `reach` holds (`Lower::lane_bool`,
+  `Lower::form`). A join's phi takes on each edge the mask as simple as the lanes taking that edge allow
+  (`Structured::joined`: `reach` of the predecessor and the branch towards the join). The result tests only
+  atoms the original tests, so it is defined wherever the original was. It is used only if it has fewer
+  nodes, and only after a walk of both diagrams with the care set (`Bools::agree`) proves they agree there.
+  Only functions written with a select are restricted. Not in lockstep, where every lane runs every block.
+- **Guarded runs** (`Guarded` in `emit/lower.rs`, where the invariant is written down): a lane-local VALU
+  instruction under the same guard as a VGPR write reads the written value, not its select, and a write
+  over a guarded value under the same guard keeps that value's old value for the lanes outside. Anything else
+  (a store, an atomic, a load, a phi, a cross-lane operation, another guard) reads the select, and the bitcode
+  writer drops the selects left unread.
+
+| | metallib KB | DXIL insts | selects | cold compile ms, alone | 6 at once |
+|---|---|---|---|---|---|
+| 9155c0be0cbc67fd | 820 to 461 | 120,999 to 71,407 | 48,945 to 7,311 | 3,370 to 1,500 | 4,830 to 1,730 |
+| 828f77a3a9ad0bb8 | 833 to 390 | 125,541 to 65,348 | 59,053 to 6,806 | 2,910 to 1,060 | 4,530 to 1,330 |
+| 6962fe252045c29a | 1,170 to 1,122 | 43,761 to 36,417 | 7,181 to 424 | 9,140 to 8,760 | 9,920 to 9,260 |
+
+(09d594eb, 699291be, 17a4df8a track 9155c0be. Cold: the metallib's `HASH` tag changed so the OS cache
+misses; medians of three on an M4 Max with other work running.) The int8 dot-product kernels such as
+6962fe25 stay slow: their time is the one huge block (#20). Translating takes 5-7% longer (two corpus samples
+timed against `main`), the converter less (0.7 to 0.2 s for 9155c0be); both are cached on disk.
+
+**How it was checked.** A corpus sweep of 31,597 containers against `main`: no regression, 19,065 outputs
+changed, and 8 more translate (an atom the simplified condition no longer tests had no form). Every
+changed program converts with `metal-shaderconverter`, one process each, with no crash (two fail as on
+`main`). Unit tests: `Bools::within` against every assignment of random functions
+(`structure::tests::within_*`), and selects per guarded run (`emit/guard_tests.rs`). On the GPU
+(`victory-gpu`, `native/guard_tests.rs`): programs of our own with part of the wave off, checked lane by lane
+against a model of the console's wave (one PC, EXEC): what lanes outside a run keep after it, `v_readlane` of
+an off lane in a run, stores and atomics in a run, and random programs of guarded runs, branches that skip on
+EXEC, else arms, loops whose lanes leave at different iterations, compares with `v_cndmask`, lane reads,
+stores and atomics, in 32- and 64-lane waves (`VICTORY_TEST_GUARD_PROGRAMS`, 40 of each by default). 4,000 of
+them matched the model with this change and on `main`; most translate differently with it.
+
+**Gaps the random programs found, older than this change** (left out of the random programs; not fixed):
+`v_readfirstlane_b32` under a guard with no branch reads the host wave's first thread, not the first lane
+EXEC holds; in a 64-lane wave on 32-lane host waves the upper half reads its own first lane; a lane read
+after a loop whose lanes left at different iterations can miss the lanes still looping (the host does not
+reconverge them first); and VCC read after a loop holds, in a lane that left early, its own last compare,
+not 0.
+
 ## Where the host's lock goes (`VICTORY_TRACE_LOCK=1`, 29 November)
 
 Every title call that touches the native host's `Rc`s and Metal objects runs under one lock
