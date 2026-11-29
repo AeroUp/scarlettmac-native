@@ -1018,6 +1018,55 @@ about the extra build cost per frame make sense.
 **Not planned:** building acceleration structures for the *presentation* path, or a DXR compatibility
 layer. The title has no D3D12 AS objects, so there is nothing to translate one-to-one.
 
+### Zero indirect ray records: what `ray_zero` counts (29 November)
+
+A windowed Series S world run of `main` 8d57c02 logged `ray_indirect=15 ray_records=15 ray_zero=11
+ray_groups=4267` on its one sampled `rt:` line (frame 5376), read as "11 of 15 ray passes launch empty".
+That line could not say so, for two reasons.
+
+**How an indirect record is executed.** Nothing on the CPU decides what an indirect dispatch runs.
+`ExecuteIndirect` records `Cmd::Dispatch { indirect: Some(address) }` (`native/list.rs`,
+`dispatch_indirect`); at submit the host only resolves the address to a buffer and offset
+(`native/host.rs`, `Cmd::Dispatch`); at encode `victory-metal` puts a one-thread **gate** kernel in the
+same compute encoder, after a buffer barrier, which reads the record (and a count buffer's count) from
+the title's pool **on the GPU**, applies the caps and the one-dimensional rule, and writes three words to
+a host-owned buffer, then a second barrier and `dispatchThreadgroupsWithIndirectBuffer` from that buffer
+(`gfx.rs`, `encode_gate` and `encode_compute`). Passes in different encoders are ordered by the
+submission's fence (residency sets) or by Metal's tracking of the buffers each encoder names. So a record a pass earlier in the same submission writes is the one that runs
+(`native::tests::an_indirect_dispatch_reads_a_record_written_earlier_on_the_gpu`, a copy writer, and
+`an_indirect_dispatch_runs_the_record_a_compute_pass_wrote_before_it`, a compute writer in the same pass
+with a `[groups, 0, 0]` record that the CPU sees as zeros until the GPU runs). The CPU reads the record
+only for logs: `rt.rs`'s counters (`glue.rs`, `Command::Dispatch`, at **record** time, before any of the
+frame has run on the GPU) and `note_clamped_record`'s garbage and one-dimensional lines (at encode, also
+before the GPU). Those lines show stale memory: the run's "past the cap" records
+(`[4294902804, 4294902805, 4294902806]`, a run of addresses) and `[730250171, 1065353215, 0]` were what
+title memory held at encode, not what ran.
+
+**What `ray_zero` counted.** (1) The record-time bytes, i.e. whatever the record's last use left there,
+not what the frame's writer puts there. (2) Any zero word: `record.contains(&0)`. The title's ray records
+are `[groups, 0, 0]` (see "A one-dimensional dispatch record" in `native-host.md`: `0af6bb55602abf70`
+read `[1796, 0, 0]`, `52f01bcb9deb1536` `[1351, 0, 0]`), which the gate runs as `groups x 1 x 1`. Both
+`0af6...` and `52f0...` are among the run's zero records. So `ray_zero=11` mixes stale records,
+one-dimensional ones that ran, and any truly empty ones, and the run had no `VICTORY_TRACE_RT` to tell
+them apart.
+
+**The change.** `ray_zero` and `ray_groups` now apply the gate's own rule
+(`victory_metal::gfx::dispatch_record_runs`, tested against the gate on the GPU), and `ray_x_only` counts
+the `[x, 0, 0]` records. Under `VICTORY_TRACE_RT` the line also has **`gpu_records`, `gpu_zero` and
+`gpu_groups`**: each landed ray dispatch's gate output read back on completion (a command buffer that
+failed is not counted), per program in `shaders`. These are what the GPU ran, and lag the frame by the
+command buffers still in flight. Before this, `VICTORY_TRACE_RT` without `VICTORY_TRACE_GPU_FAILS` made
+the gate buffers private and the readback read a private buffer's (null) contents; the gate buffers are
+now shared under either switch, and a split submission's pieces are read back too. Tests:
+`gfx::gate_tests::the_cpu_rule_runs_what_the_gate_runs`,
+`a_one_dimensional_record_runs_its_x_groups_under_the_rule`, `native::rt::tests::*`.
+
+**Still open: real zeros.** A `gpu_zero` above zero is a pass that really ran empty. Its writer is then
+the question: `VICTORY_TRACE_RECORD_WRITERS=<ray hashes>` names, each present, the compute programs whose
+tables hold the records' buffers for unordered access, run or dropped. The 28 November note that
+`eee76bf6265f33bb` (refused in this run too: a cross-lane operation in divergent code) writes `[0, 1, 1]`
+into 32-byte records is a candidate.
+
 A view is the same `MTLTexture` whichever entry shows it: an entry holds its own reference, so another entry's
 rewrite does not free it. With the change, under Rosetta, the benchmark's calls took 241 ns (buffer view), 423 ns
 (texture view), 83 ns (sampler) and 342 ns (typed buffer view). `VICTORY_MIRROR_REUSE=0` restores the old path

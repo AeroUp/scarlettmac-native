@@ -1664,7 +1664,9 @@ impl Metal {
                 cb.encodeSignalEvent_value(ProtocolObject::from_ref(&**event), piece);
                 let owed = Owed::of(vec![(event.clone(), piece)], &work.passes[first..=n], 0);
                 // The trace names what this piece holds, not the whole submission.
-                let tinfo = self.trace_fails.then(|| {
+                // `VICTORY_TRACE_RT` reads each piece's gates back when that piece lands: its gate
+                // buffers live only as long as it does.
+                let tinfo = (self.trace_fails || rt_tracing()).then(|| {
                     let enc = std::mem::take(&mut *self.trace_enc.borrow_mut()).join(" | ");
                     (format!("{label} piece {piece} | {enc}"), std::mem::take(&mut *self.trace_args.borrow_mut()))
                 });
@@ -1748,7 +1750,7 @@ impl Metal {
             landed(serial, queue_id, done.error().is_some());
             if let Some((s, l, enc)) = &tinfo {
                 let started = IN_FLIGHT.lock().unwrap().remove(s).map(|(t, _)| t);
-                let args = gated_args(*s, true);
+                let args = gated_args(*s, true, done.error().is_none());
                 if rt_tracing() && !args.is_empty() {
                     tracing::info!("metal: the GPU read{args}");
                 }
@@ -1893,7 +1895,7 @@ impl Metal {
             if let Some(d) = &tinfo {
                 let started = IN_FLIGHT.lock().unwrap().remove(&serial).map(|(t, _)| t);
                 let secs = started.map_or(0.0, |t| t.elapsed().as_secs_f64());
-                let args = gated_args(serial, true);
+                let args = gated_args(serial, true, !dropped && error.is_none());
                 if rt_tracing() && !args.is_empty() {
                     tracing::info!("metal: the GPU read{args}");
                 }
@@ -2586,16 +2588,47 @@ fn rt_wanted(name: &str) -> bool {
 static GATED: std::sync::Mutex<std::collections::BTreeMap<u64, Vec<(String, usize, usize)>>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// `VICTORY_TRACE_RT`: what the gates of landed command buffers ran, by pipeline name: records,
+/// records that ran no groups, and groups run. Taken by `victory_gpu`'s per-frame `rt:` line.
+static GPU_READS: std::sync::Mutex<std::collections::BTreeMap<String, [u64; 3]>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Counts one landed indirect dispatch whose gate ran `ran` (bounded: a run names a few hundred
+/// pipelines, and the map is emptied at each present that takes it).
+fn tally_gpu_read(name: &str, ran: [u32; 3]) {
+    let mut reads = GPU_READS.lock().unwrap_or_else(|e| e.into_inner());
+    if reads.len() >= 4096 && !reads.contains_key(name) {
+        return;
+    }
+    let n = reads.entry(name.to_owned()).or_default();
+    let groups: u64 = ran.iter().map(|&g| u64::from(g)).product();
+    n[0] += 1;
+    n[1] += u64::from(groups == 0);
+    n[2] += groups;
+}
+
+/// `VICTORY_TRACE_RT`: the indirect dispatches the GPU ran since the last call, by pipeline name
+/// (`compute <hash>`): `[records, records that ran no groups, groups run]`, as their gates wrote
+/// them on the GPU. A command buffer counts once it has landed, so this lags the title's frame.
+pub fn take_gpu_dispatch_reads() -> std::collections::BTreeMap<String, [u64; 3]> {
+    std::mem::take(&mut *GPU_READS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// The group counts the GPU gave command buffer `serial`'s indirect dispatches, as its gates
-/// wrote them (zeros for a gate that has not run); `forget` when the command buffer has landed.
-fn gated_args(serial: u64, forget: bool) -> String {
+/// wrote them (zeros for a gate that has not run); `forget` when the command buffer has landed,
+/// and `tally` (`VICTORY_TRACE_RT`'s GPU counts) when it also completed without an error.
+fn gated_args(serial: u64, forget: bool, tally: bool) -> String {
     let mut gated = GATED.lock().unwrap();
     let args = if forget { gated.remove(&serial) } else { gated.get(&serial).cloned() };
+    drop(gated);
     let mut out = String::new();
     for (name, at, words) in args.unwrap_or_default() {
         // SAFETY: a shared buffer of `words` words, alive while its command buffer is in flight; a
         // landed one is read in its completion handler, before Metal releases it.
         let w: Vec<u32> = (0..words).map(|k| unsafe { (at as *const u32).add(k).read_unaligned() }).collect();
+        if tally && words == 6 && rt_tracing() {
+            tally_gpu_read(&name, [w[0], w[1], w[2]]);
+        }
         // A dispatch's gate holds what it runs, then what the record asked for.
         let asked = if words == 6 { &w[3..] } else { &w[..] };
         out.push_str(&format!(" | gpu read {name} {asked:?}"));
@@ -2645,7 +2678,7 @@ pub fn report_in_flight() -> usize {
         if REPORTED.lock().unwrap().insert(s)
             && FLIGHT_LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 100
         {
-            tracing::warn!("metal: command buffer in flight for {secs:.1}s: {d}{}", gated_args(s, false));
+            tracing::warn!("metal: command buffer in flight for {secs:.1}s: {d}{}", gated_args(s, false, false));
         }
     }
     count
@@ -3078,6 +3111,26 @@ fn rt_zero_is_one() -> bool {
     *ON.get_or_init(|| !std::env::var("VICTORY_RT_ZERO_IS_ONE").is_ok_and(|v| v.trim() == "0"))
 }
 
+/// The groups the gate runs for an indirect dispatch record holding `record`: the gate's rule
+/// ([`gate_source`]) on the CPU, for counters that read a record from title memory. Only the GPU's
+/// read decides what runs; a CPU read is earlier than it and may be stale.
+pub fn dispatch_record_runs(record: [u32; 3]) -> [u32; 3] {
+    dispatch_record_runs_for(record, rt_zero_is_one())
+}
+
+/// [`dispatch_record_runs`] with the zero-dimension rule on or off, for tests.
+fn dispatch_record_runs_for(record: [u32; 3], zero_one: bool) -> [u32; 3] {
+    let mut g = record;
+    if zero_one && g[0] > 0 {
+        g[1] = g[1].max(1);
+        g[2] = g[2].max(1);
+    }
+    if g.iter().any(|&n| u64::from(n) > MAX_GROUPS_PER_DIMENSION) {
+        return [0; 3];
+    }
+    clamp_dispatch_groups(g.map(|n| n as usize)).map(|n| n as u32)
+}
+
 fn gate_source() -> String {
     gate_source_for(rt_zero_is_one())
 }
@@ -3231,7 +3284,7 @@ impl Metal {
                 // The gate's rule: a record with a count past D3D12's per-dimension limit is
                 // garbage and runs nothing; a larger product within it runs clamped.
                 let sane = asked.iter().all(|&g| g as u64 <= MAX_GROUPS_PER_DIMENSION);
-                let ran = if sane { clamp_dispatch_groups(asked) } else { [0; 3] };
+                let ran = dispatch_record_runs([w[0], w[1], w[2]]).map(|n| n as usize);
                 (
                     "indirect dispatch",
                     asked.map(|n| n as u64),
@@ -3296,8 +3349,13 @@ impl Metal {
             .newBufferWithLength_options(
                 // A dispatch's gate also keeps what the record asked for.
                 if kind == 2 { 24 } else { words as usize * 4 },
-                // Tracing reads the record the GPU used back (`GATED`).
-                if self.trace_fails { MTLResourceOptions::StorageModeShared } else { MTLResourceOptions::StorageModePrivate },
+                // Tracing reads the record the GPU used back (`GATED`), under either switch: a
+                // private buffer has no contents to read.
+                if self.trace_fails || rt_tracing() {
+                    MTLResourceOptions::StorageModeShared
+                } else {
+                    MTLResourceOptions::StorageModePrivate
+                },
             )
             .ok_or("no buffer for a gated indirect record")?;
         let counted = u32::from(count.is_some());
@@ -5410,6 +5468,37 @@ mod gate_tests {
         assert_eq!(out[2], 9, "the first index is not a count");
         let out = gate(&m, 2, 3, [4, 1, 1, 0, 0], true, 1, 1);
         assert_eq!(&out[..3], &[0, 0, 0], "record 1 is not below a count of 1");
+    }
+
+    /// The CPU's copy of the gate's dispatch rule (`dispatch_record_runs`, which the `rt:` counters
+    /// apply to a record read from title memory) runs what the gate on the GPU runs.
+    #[test]
+    fn the_cpu_rule_runs_what_the_gate_runs() {
+        let m = Metal::new().unwrap();
+        let records = [
+            [5u32, 0, 0],
+            [0, 1, 1],
+            [0, 0, 0],
+            [1, 2, 0],
+            [3, 4, 5],
+            [65_535, 65_535, 1],
+            [32, 1_048_576, 1],
+            [4_294_902_804, 4_294_902_805, 4_294_902_806],
+        ];
+        for r in records {
+            let out = gate(&m, 2, 3, [r[0], r[1], r[2], 0, 0], false, 0, 0);
+            assert_eq!(super::dispatch_record_runs(r), [out[0], out[1], out[2]], "record {r:?}");
+        }
+    }
+
+    /// A record with groups in x and a zero in y or z runs its x groups under the zero-dimension
+    /// rule and nothing without it; a zero x runs nothing either way.
+    #[test]
+    fn a_one_dimensional_record_runs_its_x_groups_under_the_rule() {
+        assert_eq!(super::dispatch_record_runs_for([5, 0, 0], true), [5, 1, 1]);
+        assert_eq!(super::dispatch_record_runs_for([5, 0, 0], false), [5, 0, 0]);
+        assert_eq!(super::dispatch_record_runs_for([0, 1, 1], true), [0, 1, 1]);
+        assert_eq!(super::dispatch_record_runs_for([32, 1_048_576, 1], true), [0, 0, 0]);
     }
 }
 

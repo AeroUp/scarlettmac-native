@@ -1330,6 +1330,47 @@ fn an_indirect_dispatch_reads_a_record_written_earlier_on_the_gpu() {
     assert!(out[N / 2..].iter().all(|v| *v == 0), "only the record's groups ran");
 }
 
+/// `ExecuteIndirect` of a dispatch whose record a **compute** pass writes just before it, in the same
+/// compute pass (the ray-traced passes' shape: a classification dispatch writes the record through
+/// a UAV, the walk runs from it). Title memory holds zeros when both are recorded and submitted, so
+/// any read of the record on the CPU (at record, submit or encode) would run nothing; the gate reads
+/// it on the GPU after the writer, so the written count runs. The record is `[groups, 0, 0]`, as
+/// the title's ray records are, and runs its x groups.
+#[test]
+fn an_indirect_dispatch_runs_the_record_a_compute_pass_wrote_before_it() {
+    let Some(h) = host() else { return };
+    let pool = Pool::new(&h, 4);
+    let (src, dst, staged, record) = (0, 16384, 32768, 33792);
+    pool.write(src, &(0..N as u32).collect::<Vec<_>>());
+    pool.write(dst, &[0u32; N]);
+    // The writer's source: the record's words, then the rest of its one 64-thread group.
+    let mut words = vec![0u32; 64];
+    words[0] = (N / 128) as u32;
+    pool.write(staged, &words);
+    pool.write(record, &[0u32; 64]);
+    let pso = h.compute_pipeline(&fixture_affine(), [64, 1, 1]).unwrap();
+
+    let mut l = NativeList::default();
+    l.set_compute_pipeline(&pso);
+    // The writer: record[i] = staged[i] * 1 + 0, one group.
+    l.set_compute_root_constants(0, &[1, 0]);
+    l.set_compute_root_view(1, pool.va(staged));
+    l.set_compute_root_view(2, pool.va(record));
+    l.dispatch(1, 1, 1).unwrap();
+    // The reader, from the record the writer left.
+    l.set_compute_root_constants(0, &[5, 7]);
+    l.set_compute_root_view(1, pool.va(src));
+    l.set_compute_root_view(2, pool.va(dst));
+    l.dispatch_indirect(pool.va(record)).unwrap();
+    assert_eq!(pool.read::<u32>(record, 3), [0, 0, 0], "the CPU sees no groups before the GPU runs");
+    run(&h, &[&l]);
+
+    assert_eq!(pool.read::<u32>(record, 3), [(N / 128) as u32, 0, 0], "the writer ran");
+    let out: Vec<u32> = pool.read(dst, N);
+    assert!(out[..N / 2].iter().enumerate().all(|(i, v)| *v == i as u32 * 5 + 7), "{:?}", &out[..8]);
+    assert!(out[N / 2..].iter().all(|v| *v == 0), "only the record's groups ran");
+}
+
 /// A command that names title memory outside every mapped pool is not encoded (no GPU fault) and
 /// is dropped by itself: the value writes, and the dispatch, recorded around it still run.
 #[test]
