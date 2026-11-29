@@ -3871,8 +3871,8 @@ traced run of 3 world frames, `VICTORY_TRACE_PASSES`, Series S, M5 Pro):
   above, through the page table rather than the stage-in fetcher. So did a skinned vertex's bone
   matrix (a 16-byte read), a half-float vertex position (two dwords), and an instance transform.
   Each access now looks up the page of its last dword as well, and takes each dword that lies on it
-  through that page's own view (`Lower::memory_tail`, `tail_pick`); a store writes each dword once,
-  through the page that holds it, and sends it out of bounds of the other (`Lower::tail_store`), so
+  through that page's own view (`Lower::memory_tail`, `page_words`); a store writes each dword once,
+  through the page that holds it (`Lower::tail_store`; costs: `metal-backend.md`), so
   nothing lands in the pool past the first page. Loads covered: raw and typed-format buffer loads
   through root views, global loads, scalar loads from memory and through root views, and constant
   buffer rows read per lane. Stores covered: global stores and raw buffer stores through root

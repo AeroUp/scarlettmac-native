@@ -874,49 +874,70 @@ fn split_pages(t: &Title<Metal>, f: &Fixture) {
     t.host.memory().mapped(SPLIT as usize + 0x1_0000, 0x1_0000, &f.info, 0x8_0000);
 }
 
-/// `cs` run once, `s[0:1]` = `VA_A`, `s[2:3]` = `STRADDLE` and, with a root view, that view at
-/// `STRADDLE`.
-fn run_straddling(t: &mut Title<Metal>, cs: &HostShader, view: bool) {
+/// The pool offsets of the 4 dwords of an access at `STRADDLE + 8 - 4 * m` (`m` of them on the
+/// first page, the others on the next): every split, and an access wholly on either page.
+fn straddle_pool(m: usize) -> [usize; 4] {
+    std::array::from_fn(|k| if k < m { 0x5_0000 - 4 * (m - k) } else { 0x8_0000 + 4 * (k - m) })
+}
+
+/// `cs` run once, `s[0:1]` = `VA_A`, `s[2:3]` = `at` and, with a root view, that view at `at`.
+fn run_straddling(t: &mut Title<Metal>, cs: &HostShader, view: bool, at: u64) {
     let Pipe::Compute(pso) = t.compute_pipe(cs, "straddle") else {
         panic!("not made: {:?}", t.shaders)
     };
     let [a, b] = halves(VA_A);
-    let [c, d] = halves(STRADDLE);
+    let [c, d] = halves(at);
     let mut l = NativeList::default();
     l.set_compute_pipeline(&pso);
     l.set_compute_root_constants(0, &[a, b, c, d]);
     if view {
-        l.set_compute_root_view(1, STRADDLE);
+        l.set_compute_root_view(1, at);
     }
     l.dispatch(1, 1, 1).unwrap();
     super::run(&t.host, &[&l]);
     assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
 }
 
-/// A load of `FOUR` straddling the pages, stored by every lane at `VA_A + 16 * lane`.
+/// A load of `FOUR` straddling the pages (at every split: 0 to 4 dwords on the first), stored by
+/// every lane at `VA_A + 16 * lane`.
 fn check_straddling_load(cs: &HostShader, view: bool) {
     let Some(mut t) = title() else { return };
     let f = Fixture::new(&t);
     split_pages(&t, &f);
-    f.put(0x4_FFF8, &FOUR[..2]);
-    f.put(0x8_0000, &FOUR[2..]);
-    run_straddling(&mut t, cs, view);
-    let want: Vec<u32> = FOUR.map(f32::to_bits).repeat(64);
-    // Before, the last two read the pool after the first page: the canary.
-    assert_eq!(f.get(0x2_0000, 256), want);
+    for m in 0..=4 {
+        f.put(0, &[CANARY; POOL / 4]);
+        for (k, at) in straddle_pool(m).into_iter().enumerate() {
+            f.put(at, &FOUR[k..k + 1]);
+        }
+        run_straddling(&mut t, cs, view, STRADDLE + 8 - 4 * m as u64);
+        let want: Vec<u32> = FOUR.map(f32::to_bits).repeat(64);
+        // Before, the dwords on the next page read the pool after the first page: the canary.
+        assert_eq!(f.get(0x2_0000, 256), want, "{m} dwords on the first page");
+    }
 }
 
-/// A store of `FOUR` straddling the pages: 2 dwords at the end of the first, 2 at the start of the
-/// next, and nothing in the pool after the first page (another title page, or none).
+/// A store of `FOUR` straddling the pages (at every split: 0 to 4 dwords on the first): each dword
+/// where the title has it, and nothing in the pool after the first page (another title page, or
+/// none) or before the next.
 fn check_straddling_store(cs: &HostShader, view: bool) {
     let Some(mut t) = title() else { return };
     let f = Fixture::new(&t);
     split_pages(&t, &f);
-    run_straddling(&mut t, cs, view);
-    let [a, b, c, d] = FOUR.map(f32::to_bits);
-    assert_eq!(f.get(0x4_FFF0, 4), [CANARY, CANARY, a, b]);
-    assert_eq!(f.get(0x8_0000, 3), [c, d, CANARY]);
-    assert_eq!(f.get(0x5_0000, 2), [CANARY; 2], "written past the first page in the pool");
+    for m in 0..=4 {
+        f.put(0, &[CANARY; POOL / 4]);
+        run_straddling(&mut t, cs, view, STRADDLE + 8 - 4 * m as u64);
+        let mut want = vec![CANARY; POOL / 4];
+        for (k, at) in straddle_pool(m).into_iter().enumerate() {
+            want[at / 4] = FOUR[k].to_bits();
+        }
+        // The program's own `VA_A` store, if any, is the only other write.
+        let got = f.get(0, POOL / 4);
+        for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
+            if !(0x2_0000..0x2_0400).contains(&(4 * i)) {
+                assert_eq!(g, w, "pool 0x{:x}, {m} dwords on the first page", 4 * i);
+            }
+        }
+    }
 }
 
 /// The two programs of the vertex-fetch tests: a triangle whose three positions are read with one
@@ -1576,4 +1597,147 @@ fn a_descriptor_with_its_stride_cleared_reads_the_view_raw_on_the_gpu() {
     super::run(&t.host, &[&l]);
     assert_eq!(f.get(0x2_2000, 32), src[..32]);
     assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+}
+
+/// How the title shows two title pages `pa` and `pa + 64 KiB` (pool offsets of each; `None`: no
+/// pool shows it) in the wide-access tests: apart, the next or the first not shown, one after the
+/// other, the first ending the pool and the next starting it (each page at an end of its view),
+/// and pages across a 256 MiB region (another level-1 entry, or a region with no pages at all),
+/// across 4 GiB (a carry into the address's high dword) and to the end of 40-bit addresses.
+const PAGE_PAIRS: [(u64, Option<usize>, Option<usize>); 10] = [
+    (0x7100_0000, Some(0x4_0000), Some(0x8_0000)),
+    (0x7100_0000, Some(0x4_0000), None),
+    (0x7100_0000, None, Some(0x8_0000)),
+    (0x7100_0000, Some(0x4_0000), Some(0x5_0000)),
+    (0x7100_0000, Some(POOL - 0x1_0000), Some(0)),
+    (0x7100_0000, Some(0x8_0000), Some(0x4_0000)),
+    (0x7FFF_0000, Some(0x4_0000), Some(0x8_0000)),
+    (0x7FFF_0000, Some(0x4_0000), None),
+    (0x1_FFFF_0000, Some(0x4_0000), Some(0x8_0000)),
+    (0xFF_FFFF_0000, Some(0x4_0000), None),
+];
+
+/// The pool offset title address `x` of page `pa` or the next is at, under [`PAGE_PAIRS`]' `a`, `b`.
+fn pair_pool(x: u64, (pa, a, b): (u64, Option<usize>, Option<usize>)) -> Option<usize> {
+    let page = if x < pa + 0x1_0000 { a } else { b };
+    page.map(|p| p + (x & 0xFFFF) as usize)
+}
+
+/// Maps [`PAGE_PAIRS`] entry `pair` (and unmaps the last one's).
+fn map_pair(t: &Title<Metal>, f: &Fixture, pair: (u64, Option<usize>, Option<usize>), last: Option<u64>) {
+    if let Some(pa) = last {
+        t.host.memory().unmapped(pa as usize, 0x2_0000);
+    }
+    let (pa, a, b) = pair;
+    for (at, page) in [(pa, a), (pa + 0x1_0000, b)] {
+        if let Some(p) = page {
+            t.host.memory().mapped(at as usize, 0x1_0000, &f.info, p);
+        }
+    }
+}
+
+/// `global_load_dword{x2,x3,x4}` (`n` dwords) word 0, and the store of as many.
+fn global_ops(n: u32) -> (u32, u32) {
+    match n {
+        2 => (0xDC34_8000, 0xDC74_8000),
+        3 => (0xDC3C_8000, 0xDC7C_8000),
+        _ => (0xDC38_8000, 0xDC78_8000),
+    }
+}
+
+/// Every lane loads `n` dwords at `s[2:3] + 4 * lane` with one `global_load_dword{x2,x3,x4}` and
+/// stores them at `s[0:1] + 16 * lane`: with `s[2:3]` 128 bytes before a page's end, the lanes'
+/// accesses start at every dword of the 256 bytes around it, so they are wholly on either page
+/// or split after each of their dwords.
+#[test]
+fn wide_global_loads_across_two_title_pages_read_each_dword_where_the_title_has_it() {
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let pattern = |at: usize| 0xA000_0000 | (at / 4) as u32;
+    for n in 2..=4u32 {
+        let (load, store) = global_ops(n);
+        let program = [
+            0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+            0x340C_0084, // v_lshlrev_b32 v6, 4, v0
+            load, 0x0202_0001, // global_load_dword{xn} v[2:], v1, s[2:3]
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            store, 0x0000_0206, // global_store_dword{xn} v6, v[2:], s[0:1]
+            0xBF81_0000, // s_endpgm
+        ];
+        let cs = shader(&program, 4);
+        let mut last = None;
+        for pair in PAGE_PAIRS {
+            map_pair(&t, &f, pair, last);
+            last = Some(pair.0);
+            let pool: Vec<u32> = (0..POOL / 4).map(|i| pattern(4 * i)).collect();
+            f.put(0, &pool);
+            let src = pair.0 + 0x1_0000 - 128;
+            let [a, b] = halves(VA_A);
+            let [c, d] = halves(src);
+            dispatch(&mut t, &cs, &[a, b, c, d], false);
+            let got = f.get(0x2_0000, 256);
+            for lane in 0..64u64 {
+                for k in 0..u64::from(n) {
+                    let want = pair_pool(src + 4 * lane + 4 * k, pair).map_or(0, pattern);
+                    assert_eq!(
+                        got[(4 * lane + k) as usize], want,
+                        "x{n}, pages {pair:x?}, lane {lane} dword {k}"
+                    );
+                }
+            }
+            assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+        }
+    }
+}
+
+/// Every lane stores `n` dwords (lane-tagged) at `s[2:3] + 20 * lane` with one
+/// `global_store_dword{x2,x3,x4}`: lanes' accesses apart, at each dword alignment in 16 bytes,
+/// and with `s[2:3]` moved a dword at a time, one lane's access split after each of its dwords.
+/// Each dword lands where the title has it, a page no pool shows drops it, and nothing else in
+/// the pool changes.
+#[test]
+fn wide_global_stores_across_two_title_pages_write_each_dword_where_the_title_has_it() {
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let tags = [0x1100_0000u32, 0x2200_0000, 0x3300_0000, 0x4400_0000];
+    for n in 2..=4u32 {
+        let (_, store) = global_ops(n);
+        let program = [
+            0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+            0x340C_0084, // v_lshlrev_b32 v6, 4, v0
+            0x4A0C_0306, // v_add_nc_u32 v6, v6, v1 (20 * lane)
+            0x4A04_00FF, tags[0], // v_add_nc_u32 v2, tag 0, v0
+            0x4A06_00FF, tags[1], // v_add_nc_u32 v3, tag 1, v0
+            0x4A08_00FF, tags[2], // v_add_nc_u32 v4, tag 2, v0
+            0x4A0A_00FF, tags[3], // v_add_nc_u32 v5, tag 3, v0
+            store, 0x0002_0206, // global_store_dword{xn} v6, v[2:], s[2:3]
+            0xBF81_0000, // s_endpgm
+        ];
+        let cs = shader(&program, 4);
+        let mut last = None;
+        for pair in PAGE_PAIRS {
+            map_pair(&t, &f, pair, last);
+            last = Some(pair.0);
+            for shift in 0..5u64 {
+                f.put(0, &[CANARY; POOL / 4]);
+                let dst = pair.0 + 0x1_0000 - 20 * 32 + 4 * shift;
+                let [a, b] = halves(VA_A);
+                let [c, d] = halves(dst);
+                dispatch(&mut t, &cs, &[a, b, c, d], false);
+                let mut want = vec![CANARY; POOL / 4];
+                for lane in 0..64u64 {
+                    for k in 0..u64::from(n) {
+                        if let Some(at) = pair_pool(dst + 20 * lane + 4 * k, pair) {
+                            want[at / 4] = tags[k as usize] + lane as u32;
+                        }
+                    }
+                }
+                let got = f.get(0, POOL / 4);
+                for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
+                    assert_eq!(g, w, "x{n}, pages {pair:x?}, shift {shift}: pool 0x{:x}", 4 * i);
+                }
+                assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+            }
+        }
+    }
 }

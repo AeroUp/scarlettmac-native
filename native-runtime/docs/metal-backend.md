@@ -762,6 +762,55 @@ and raises fence values.
   A global load and store (SGPR base and VGPR-pair address), a scalar load through a pointer loaded from
   memory, and an atomic add run on the GPU at title addresses no CPU pointer is at, with remaps, a title
   heap and the host's own, and misses (`native/addr_tests.rs`).
+- **The cost of a page-table access** (29 November; `emit/lower.rs` `page_words`, `tail_store`,
+  `level1`). Every access at a computed address is a chain of four dependent reads: the level-1
+  dword, the level-2 entry (view and start), the heap descriptor of the view, then the data. An
+  access of more than one dword also looks up the page of its last dword. It used to read every
+  dword through both pages and pick one (a `dwordx4` load: 8 scalar loads), and store every dword
+  twice, once through each page with the other sent out of bounds (a `dwordx4` store: 8 stores).
+  The world's hot compute programs that use the table are latency-bound (the copy loop of
+  `c42a31951201f9a0`: 239 DXIL instructions for 12 console ones), so the translation now spends
+  fewer memory operations per access, with no branch:
+  - **Loads**: per four dwords, one vector load through each page's view, placed inside its page:
+    the first page's ends at the access's last dword on that page, the next page's starts at its
+    first dword there. Selects then pick each dword. No load straddles the end of a view (a page
+    that ends its pool, a page at its view's start), so what the converter's bounds check does with
+    a partly out-of-bounds vector does not matter. An access that stays in one page reads the bytes
+    it read before.
+  - **Stores**: the whole access in one store where it stays in one page; where it crosses, the
+    dwords on each page as a pair and a single dword (first page: dwords 0-1 and dword j-1, next
+    page: the last two and dword j, for j dwords on the first page). Each store that is not this
+    lane's is sent out of bounds of its view. That is at most 5 stores for 4 dwords, not 8.
+  - **Lookups**: the level-2 view and start come in one 2-dword load. One 2-dword level-1 load (this
+    256 MiB region's block and the next) serves both lookups of an access, since an access crosses
+    at most into the next region. A root view's title address is computed once per view and offset
+    in a block, so both lookups see the same values, and its user-data dwords are read once.
+  Exact: `addr_tests::wide_global_loads_…` and `wide_global_stores_…` (x2, x3 and x4 at every
+  dword offset around a page boundary, with pages apart, contiguous, unmapped on either side, at
+  a pool's end and start, across 256 MiB, 4 GiB and 2^40) and the straddling tests, now at every
+  split, pass before and after. A sweep of the same cases at byte offsets 1-3 gives bit-identical
+  results before and after.
+  Not done, and why. A select-based "last page" cache carried across loop iterations cannot
+  shorten the chain: a select waits for both of its inputs, so the lookup's loads are still
+  waited on. Skipping the lookup takes a branch, and the branchy tail (gpucost experiment) made
+  the c42a loop 9% slower, because the branch splits the block and the store's lookup no longer
+  overlaps the load's. The table and the view are already loaded once per program and do not
+  depend on the address. The descriptor fetch depends on the address and cannot be hoisted. The
+  chain's depth (four reads) is unchanged; shortening it needs a different contract (a level-2
+  entry that says its next page continues in the same view, or the arena/offset contract).
+  Measured with the GPU-cost harness on the real pipelines, synthetic buffers, M4 Max (median µs
+  per dispatch, 512 groups; DXIL memory operations from `dx.op` counts):
+
+  | program | DXIL insts | raw loads | raw stores | metallib bytes | serial µs | concurrent µs |
+  |---|---|---|---|---|---|---|
+  | `c42a31951201f9a0` (copy loop) | 564 → 498 | 33 → 17 (loop 17 → 8) | 20 → 15 (loop 8 → 5) | 8,864 → 8,624 | 5,338 → 4,677 (-12%) | 105.5 → 93.6 (-11%) |
+  | `5062bc7a48e842f8` (thread counts) | 26,050 → 25,809 | 1,682 → 903 | 24 → 20 | 219,092 → 215,444 | 17.6 → 17.0 (exits early) | 12.4 → 12.6 |
+  | `5279ae36796c31fc` | 24,984 → 24,195 | 736 → 354 | 121 → 101 | 134,256 → 128,800 | 11.3 → 10.5 (exits early) | 2.7 → 2.8 |
+  | `3b90165a77d95cdf` | 145 → 130 | 6 → 3 | 8 → 5 | 5,488 → 5,440 | 1.8 → 1.9 | 1.4 → 1.4 |
+
+  Only c42a runs its real loop on synthetic data. The others exit within microseconds whatever
+  the inputs, so their times say nothing about the title's data. Their memory operations fall by
+  about half.
 - **Textures** (`native/textures.rs`): a title texture object gets a host texture when a view, render target
   or clear first names it; its tiled memory (`victory_formats::texture`, the addressable modes: linear, the S
   and D modes, and the XOR modes `_X` and `_T`, below) is detiled on the CPU, mip by mip, when a hash of the memory changed at a

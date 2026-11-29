@@ -397,6 +397,12 @@ struct Lower<'a> {
     /// Handles of descriptors chosen by control flow, made in their join
     /// block, by the choice (its `Debug` text), sampler heap and properties.
     join_handles: Map<(String, bool, u32), V>,
+    /// [`Lower::level1`] of an address in a block.
+    level1_words: HashMap<(V, V, usize), [V; 4]>,
+    /// [`Lower::root_address`] of a root parameter.
+    root_addresses: HashMap<usize, (V, V)>,
+    /// [`Lower::view_address`] of a root address's low dword and an offset in a block.
+    view_title_addresses: HashMap<(V, V, usize), (V, V)>,
     /// Blocks splitting the edge from one IR block to another.
     edges: Map<(usize, usize), usize>,
     /// Per IR block: a `done` export is behind every lane entering it.
@@ -1274,6 +1280,9 @@ impl<'a> Lower<'a> {
             handles: Map::default(),
             entry_handles: Map::default(),
             join_handles: Map::default(),
+            level1_words: HashMap::new(),
+            root_addresses: HashMap::new(),
+            view_title_addresses: HashMap::new(),
             edges: Map::default(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
@@ -1479,14 +1488,21 @@ impl<'a> Lower<'a> {
                 }
             }
         };
+        // An access that can cross a page: both pages' dwords, picked per dword.
+        let words = match (tail, h, sub) {
+            (Some(t), Some(h), None) => Some(self.page_words(h, off, n, t)),
+            _ => None,
+        };
         for k in 0..n {
             let x = match sub {
-                None => {
-                    let four = self.s.m.i32(4 * k);
-                    let at = self.s.m.bin(c, Bin::Add, off, four);
-                    let x = dword(self, at)?;
-                    self.tail_pick(tail, k, x)
-                }
+                None => match &words {
+                    Some(ws) => ws[k as usize],
+                    None => {
+                        let four = self.s.m.i32(4 * k);
+                        let at = self.s.m.bin(c, Bin::Add, off, four);
+                        dword(self, at)?
+                    }
+                },
                 Some((width, signed)) => {
                     // shortcut: the field is taken not to cross a dword.
                     let (not3, three) = (self.s.m.i32(!3), self.s.m.i32(3));
@@ -1605,13 +1621,9 @@ impl<'a> Lower<'a> {
                 bits: 0,
                 words: [0, 0],
             };
-            match self.root_address(&src) {
-                Some((lo, hi)) => {
-                    // As `raw_view`, looked up inside the guard below.
-                    let (lo, hi) = self.add64(lo, hi, off, false);
-                    let mask = self.s.m.i32(0xFFFF);
-                    (Some((lo, self.s.m.bin(self.cur, Bin::And, hi, mask))), None)
-                }
+            match self.view_address(&src, off) {
+                // As `raw_view`, looked up inside the guard below.
+                Some(a) => (Some(a), None),
                 None => {
                     let h = self.handle((b, i), &src, false, (11 | 0x1000, 0))?;
                     let off = match self.root_view_offset(&src) {
@@ -3003,10 +3015,32 @@ impl<'a> Lower<'a> {
         if !self.root_memory || rp.root != RootType::Descriptor || cbv {
             return None;
         }
+        if let Some(&a) = self.root_addresses.get(&address.param) {
+            return Some(a);
+        }
         let lo = self.user_dword(address.param, 0);
         let hi = self.user_dword(address.param, 1);
         let mask = self.s.m.i32(0xFFFF);
-        Some((lo, self.s.m.bin(self.s.entry, Bin::And, hi, mask)))
+        let a = (lo, self.s.m.bin(self.s.entry, Bin::And, hi, mask));
+        self.root_addresses.insert(address.param, a);
+        Some(a)
+    }
+
+    /// The title address of byte `off` of root view `src` ([`Self::root_address`] plus the
+    /// offset, `hi` cut to bits 32-47), the same values for the same view and offset in a block
+    /// (so an access's lookups share their level-1 load, [`Self::level1`]).
+    fn view_address(&mut self, src: &Source, off: V) -> Option<(V, V)> {
+        let (lo, hi) = self.root_address(src)?;
+        let key = (lo, off, self.cur);
+        if let Some(&a) = self.view_title_addresses.get(&key) {
+            return Some(a);
+        }
+        // The hardware adds the 32-bit offset to the 48-bit base.
+        let (lo, hi) = self.add64(lo, hi, off, false);
+        let mask = self.s.m.i32(0xFFFF);
+        let a = (lo, self.s.m.bin(self.cur, Bin::And, hi, mask));
+        self.view_title_addresses.insert(key, a);
+        Some(a)
     }
 
     /// A raw view `src` at byte offset `off` (`props` as [`Self::handle`]
@@ -3026,7 +3060,7 @@ impl<'a> Lower<'a> {
         write: bool,
         active: Option<V>,
     ) -> Result<(V, V), Why> {
-        let Some((lo, hi)) = self.root_address(src) else {
+        let Some((lo, hi)) = self.view_address(src, off) else {
             let h = self.handle(site, src, false, props)?;
             let off = match self.root_view_offset(src) {
                 Some(at) => self.s.m.bin(self.cur, Bin::Add, off, at),
@@ -3034,10 +3068,6 @@ impl<'a> Lower<'a> {
             };
             return Ok((h, off));
         };
-        // The hardware adds the 32-bit offset to the 48-bit base.
-        let (lo, hi) = self.add64(lo, hi, off, false);
-        let mask = self.s.m.i32(0xFFFF);
-        let hi = self.s.m.bin(self.cur, Bin::And, hi, mask);
         Ok(self.memory(lo, hi, bytes, write, active))
     }
 
@@ -7356,6 +7386,12 @@ impl<'a> Lower<'a> {
         if srv || root_uav {
             let tail = self.raw_view_tail(src, addr, 4 * count, false);
             let (h, addr) = self.raw_view(site, src, addr, 4 * count, (11, 0), false, None)?;
+            if let Some(t) = tail {
+                for (k, x) in self.page_words(h, addr, count, t).into_iter().enumerate() {
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                }
+                return Ok(());
+            }
             let c = self.cur;
             for k in 0..count {
                 let off = self.s.m.i32(4 * k);
@@ -7372,7 +7408,6 @@ impl<'a> Lower<'a> {
                 );
                 let x = self.s.m.extract(c, r, 0);
                 let x = self.as_int(x);
-                let x = self.tail_pick(tail, k, x);
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
             return Ok(());
@@ -7751,11 +7786,16 @@ impl<'a> Lower<'a> {
         }
         let tail = self.memory_tail(lo, hi, 4 * count, false);
         let (h, off) = self.memory(lo, hi, 4 * count, false, None);
+        if let Some(t) = tail {
+            for (k, x) in self.page_words(h, off, count, t).into_iter().enumerate() {
+                self.write(inst, Reg::S(code + k as u8), x, None);
+            }
+            return Ok(());
+        }
         for k in 0..count {
             let four = self.s.m.i32(4 * k);
             let at = self.s.m.bin(self.cur, Bin::Add, off, four);
             let x = self.raw_dword(h, at);
-            let x = self.tail_pick(tail, k, x);
             self.write(inst, Reg::S(code + k as u8), x, None);
         }
         Ok(())
@@ -8102,7 +8142,7 @@ impl<'a> Lower<'a> {
     // memory (any access within a 64 KiB page does). An access of more than one
     // dword can cross a page, and the title maps its next page anywhere in the
     // pool: it takes the page of its last dword too and reads the dwords that
-    // lie on it through that page's own view ([`Self::tail_pick`]), and writes
+    // lie on it through that page's own view ([`Self::page_words`]), and writes
     // them through it ([`Self::tail_store`]). Single dwords, the bytes and
     // halves inside one, and atomics (aligned to their size) cannot cross.
     pub(crate) fn memory(
@@ -8113,7 +8153,7 @@ impl<'a> Lower<'a> {
         write: bool,
         active: Option<V>,
     ) -> (V, V) {
-        let e = self.memory_entry(lo, hi, write);
+        let e = self.memory_entry(lo, hi, write, None);
         if self.x.zero_copy_memory {
             return (e.handle, e.offset);
         }
@@ -8167,22 +8207,60 @@ impl<'a> Lower<'a> {
         (e.handle, e.offset)
     }
 
-    /// [`Self::memory`]'s lookup in the page table.
-    fn memory_entry(&mut self, lo: V, hi: V, write: bool) -> MemoryEntry {
+    /// The level-1 index of title address `(hi:lo)` (`hi` bits 32-47): address bits 28-39, 0
+    /// at or above 2^40 (whether it is below: `inside`).
+    fn level1_index(&mut self, lo: V, hi: V) -> (V, V) {
         let c = self.cur;
-        let map = self.s.memory_handle();
-        let k = |l: &mut Self, x: u32| l.s.m.i32(x);
-        // Level 1: (hi:lo) >> 28, 4096 entries for 40-bit addresses.
-        let (k4, k28, k256) = (k(self, 4), k(self, 28), k(self, 256));
+        let (k4, k28) = (self.s.m.i32(4), self.s.m.i32(28));
+        let (k256, zero) = (self.s.m.i32(256), self.s.m.i32(0));
         let top = self.s.m.bin(c, Bin::Shl, hi, k4);
         let low = self.s.m.bin(c, Bin::LShr, lo, k28);
         let l1 = self.s.m.bin(c, Bin::Or, top, low);
         let inside = self.s.m.cmp(c, pred::IULT, hi, k256);
+        (self.s.m.select(c, inside, l1, zero), inside)
+    }
+
+    /// Level 1 of the page table at title address `(hi:lo)`: its index and whether it is
+    /// inside 40 bits ([`Self::level1_index`]), and the level-2 block numbers of its 256 MiB
+    /// region and the next, in one load that the lookups of an access's first byte and of its
+    /// last dword share in a block (an access crosses at most into the next region). Dword
+    /// 4096, past level 1, is block 0's first; it is read only for an address whose next
+    /// region is past 40 bits, which no lookup uses.
+    fn level1(&mut self, lo: V, hi: V) -> [V; 4] {
+        let key = (lo, hi, self.cur);
+        if let Some(&words) = self.level1_words.get(&key) {
+            return words;
+        }
+        let (l1, inside) = self.level1_index(lo, hi);
+        let map = self.s.memory_handle();
+        let two = self.s.m.i32(2);
+        let at = self.s.m.bin(self.cur, Bin::Shl, l1, two);
+        let blocks = self.raw_dwords(map, at, 2);
+        let words = [l1, inside, blocks[0], blocks[1]];
+        self.level1_words.insert(key, words);
+        words
+    }
+
+    /// [`Self::memory`]'s lookup in the page table; with `access`, of the last dword of the
+    /// access whose first byte is at `access` (sharing its level-1 load).
+    fn memory_entry(&mut self, lo: V, hi: V, write: bool, access: Option<(V, V)>) -> MemoryEntry {
+        let c = self.cur;
+        let map = self.s.memory_handle();
+        let k = |l: &mut Self, x: u32| l.s.m.i32(x);
+        let (l1, inside, block) = match access {
+            None => {
+                let [l1, inside, this, _] = self.level1(lo, hi);
+                (l1, inside, this)
+            }
+            // The page of an access's last dword: its first byte's region or the next.
+            Some((lo0, hi0)) => {
+                let (l1, inside) = self.level1_index(lo, hi);
+                let [l10, _, this, next] = self.level1(lo0, hi0);
+                let same = self.s.m.cmp(c, pred::EQ, l1, l10);
+                (l1, inside, self.s.m.select(c, same, this, next))
+            }
+        };
         let zero = k(self, 0);
-        let l1 = self.s.m.select(c, inside, l1, zero);
-        let two = k(self, 2);
-        let at = self.s.m.bin(c, Bin::Shl, l1, two);
-        let block = self.raw_dword(map, at);
         let block = self.s.m.select(c, inside, block, zero);
         // Level 2: block b holds 4096 entries of two dwords after level 1.
         let (k16, k12, mask, k3, first) = (
@@ -8198,10 +8276,9 @@ impl<'a> Lower<'a> {
         let entry = self.s.m.bin(c, Bin::Or, entry, page);
         let at = self.s.m.bin(c, Bin::Shl, entry, k3);
         let at = self.s.m.bin(c, Bin::Add, at, first);
-        let view = self.raw_dword(map, at);
-        let four = k(self, 4);
-        let at = self.s.m.bin(c, Bin::Add, at, four);
-        let start = self.raw_dword(map, at);
+        // The view and its start in one load (entries are 8-byte aligned).
+        let entry_words = self.raw_dwords(map, at, 2);
+        let (view, start) = (entry_words[0], entry_words[1]);
         // Block 0's first entry names the null pair: no copy holds the page.
         let null = self.raw_dword(map, first);
         let miss = self.s.m.cmp(c, pred::EQ, view, null);
@@ -8237,7 +8314,7 @@ impl<'a> Lower<'a> {
         let (lo2, hi2) = self.add64(lo, hi, last, false);
         let mask = self.s.m.i32(0xFFFF);
         let hi2 = self.s.m.bin(self.cur, Bin::And, hi2, mask);
-        let e = self.memory_entry(lo2, hi2, write);
+        let e = self.memory_entry(lo2, hi2, write, Some((lo, hi)));
         let base = self.s.m.bin(self.cur, Bin::Sub, e.offset, last);
         Some(Tail { lo, h: e.handle, base })
     }
@@ -8245,58 +8322,183 @@ impl<'a> Lower<'a> {
     /// [`Self::memory_tail`] of a root view access that [`Self::raw_view`] makes
     /// (`off` past the root address); `None` for views that are not title memory.
     fn raw_view_tail(&mut self, src: &Source, off: V, bytes: u32, write: bool) -> Option<Tail> {
-        let (lo, hi) = self.root_address(src)?;
-        let (lo, hi) = self.add64(lo, hi, off, false);
-        let mask = self.s.m.i32(0xFFFF);
-        let hi = self.s.m.bin(self.cur, Bin::And, hi, mask);
+        let (lo, hi) = self.view_address(src, off)?;
         self.memory_tail(lo, hi, bytes, write)
     }
 
-    /// Whether dword `k` of an access at title address low dword `lo` lies on the
-    /// page after its first dword's (its address differs from the first's in bits
-    /// 16 and up; a carry into the high dword changes bits 16-31 of the low one
-    /// too).
-    fn on_next_page(&mut self, lo: V, k: u32) -> V {
+    /// How many of the first dwords of an access of `n` dwords at title address low dword
+    /// `lo` lie on its first page: `j`, 1 to `n` (`n`: it stays in one page). Dword `k` lies on
+    /// the next page when `j <= k`: its address differs from the first's in bits 16 and up (a
+    /// carry into the high dword changes bits 16-31 of the low one too).
+    fn first_page_dwords(&mut self, lo: V, n: u32) -> V {
         let c = self.cur;
-        let (step, k16, zero) = (self.s.m.i32(4 * k), self.s.m.i32(16), self.s.m.i32(0));
-        let a = self.s.m.bin(c, Bin::Add, lo, step);
-        let x = self.s.m.bin(c, Bin::Xor, lo, a);
-        let x = self.s.m.bin(c, Bin::LShr, x, k16);
-        self.s.m.cmp(c, pred::NE, x, zero)
+        let (mask, k) = (self.s.m.i32(0xFFFF), self.s.m.i32(0x1_0003));
+        let low = self.s.m.bin(c, Bin::And, lo, mask);
+        let rest = self.s.m.bin(c, Bin::Sub, k, low);
+        let two = self.s.m.i32(2);
+        let j = self.s.m.bin(c, Bin::LShr, rest, two);
+        let n = self.s.m.i32(n);
+        let over = self.s.m.cmp(c, pred::IUGT, j, n);
+        self.s.m.select(c, over, n, j)
     }
 
-    /// Dword `k` of an access, `x` as read through its first page's view: read
-    /// through `t`'s page instead where it lies on that one.
-    fn tail_pick(&mut self, t: Option<Tail>, k: u32, x: V) -> V {
-        let Some(t) = t else { return x };
-        let four = self.s.m.i32(4 * k);
-        let at = self.s.m.bin(self.cur, Bin::Add, t.base, four);
-        let y = self.raw_dword(t.h, at);
-        let next = self.on_next_page(t.lo, k);
-        self.s.m.select(self.cur, next, y, x)
+    /// One `rawBufferLoad` of `n` (1-4) dwords at byte `at` of raw buffer `h`, as integers.
+    fn raw_dwords(&mut self, h: V, at: V, n: u32) -> Vec<V> {
+        let c = self.cur;
+        let (u, mask, al) = (
+            self.s.m.undef(self.s.t.i32),
+            self.s.m.i8((1u8 << n) - 1),
+            self.s.m.i32(4),
+        );
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, at, u, mask, al],
+        );
+        (0..n)
+            .map(|k| {
+                let x = self.s.m.extract(c, r, k);
+                self.as_int(x)
+            })
+            .collect()
     }
 
-    /// Stores `vals` (dwords) at byte `off` of view `h`, the access's first page,
-    /// with those on `t`'s page stored there instead: one dword at a time, each
-    /// written through one view and sent out of bounds of the other (dropped by
-    /// its bounds check), so nothing lands in the pool past the first page.
-    fn tail_store(&mut self, t: Tail, h: V, off: V, vals: &[V]) {
-        let (iu, void) = (self.s.m.undef(self.s.t.i32), self.s.t.void);
-        let outside = self.s.m.i32(u32::MAX - 15);
-        for (k, &x) in vals.iter().enumerate() {
-            let k = k as u32;
-            let next = self.on_next_page(t.lo, k);
+    /// The `n` dwords (as integers) of an access at byte `off` of view `h`, its first page,
+    /// with those on `t`'s page read there. Per four dwords, one vector load through each view,
+    /// each placed inside its page: the first page's load ends at its last dword there (moved
+    /// back by the dwords past it), the next page's starts at its first dword there; each dword
+    /// is then picked from them with selects. No branch, so the loads' lookups overlap with
+    /// the rest of the block; an access that stays in one page reads the same bytes as before.
+    // Placed inside each page so that no load straddles the end of a view (a page at a pool's
+    // end, a page at its view's start): what the converter's bounds check does with a vector
+    // load partly out of bounds does not matter.
+    fn page_words(&mut self, h: V, off: V, n: u32, t: Tail) -> Vec<V> {
+        let j = self.first_page_dwords(t.lo, n);
+        let mut out = Vec::with_capacity(n as usize);
+        for c0 in (0..n).step_by(4) {
+            let w = (n - c0).min(4);
             let c = self.cur;
-            let four = self.s.m.i32(4 * k);
-            let here = self.s.m.bin(c, Bin::Add, off, four);
-            let there = self.s.m.bin(c, Bin::Add, t.base, four);
-            let here = self.s.m.select(c, next, outside, here);
-            let there = self.s.m.select(c, next, there, outside);
-            for (view, at) in [(h, here), (t.h, there)] {
-                let (mask, align) = (self.s.m.i8(1), self.s.m.i32(4));
-                let args = [view, at, iu, x, iu, iu, iu, mask, align];
-                self.s.op(c, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
+            // This chunk's first-page dwords: j clamped to [c0, c0 + w].
+            let (lo_k, hi_k) = (self.s.m.i32(c0), self.s.m.i32(c0 + w));
+            let under = self.s.m.cmp(c, pred::IULT, j, lo_k);
+            let jc = self.s.m.select(c, under, lo_k, j);
+            let over = self.s.m.cmp(c, pred::IUGT, jc, hi_k);
+            let jc = self.s.m.select(c, over, hi_k, jc);
+            let two = self.s.m.i32(2);
+            let jb = self.s.m.bin(c, Bin::Shl, jc, two);
+            // First page: dwords [c0, jc) end the load.
+            let back = self.s.m.i32(4 * w);
+            let at = self.s.m.bin(c, Bin::Add, off, jb);
+            let at = self.s.m.bin(c, Bin::Sub, at, back);
+            let v1 = self.raw_dwords(h, at, w);
+            // Next page: dword jc starts the load (the chunk's last when it has none there).
+            let c = self.cur;
+            let last = self.s.m.i32(c0 + w - 1);
+            let none = self.s.m.cmp(c, pred::IUGT, jc, last);
+            let first = self.s.m.select(c, none, last, jc);
+            let fb = self.s.m.bin(c, Bin::Shl, first, two);
+            let at = self.s.m.bin(c, Bin::Add, t.base, fb);
+            let v2 = self.raw_dwords(t.h, at, w);
+            let c = self.cur;
+            // Whether jc is c0 + i, for the splits inside the chunk.
+            let is: Vec<V> = (0..w)
+                .map(|i| {
+                    let x = self.s.m.i32(c0 + i);
+                    self.s.m.cmp(c, pred::EQ, jc, x)
+                })
+                .collect();
+            for i in 0..w {
+                let k = c0 + i;
+                // On the first page (jc in (i, w]): element i + w - (jc - c0).
+                let mut a = v1[i as usize];
+                for s in i + 1..w {
+                    let x = v1[(i + w - s) as usize];
+                    a = self.s.m.select(c, is[s as usize], x, a);
+                }
+                if k == 0 {
+                    out.push(a);
+                    continue;
+                }
+                // On the next page (jc - c0 in [0, i]): element i - (jc - c0).
+                let mut b = v2[i as usize];
+                for s in 1..=i {
+                    b = self.s.m.select(c, is[s as usize], v2[(i - s) as usize], b);
+                }
+                let kk = self.s.m.i32(k);
+                let next = self.s.m.cmp(c, pred::IULE, j, kk);
+                out.push(self.s.m.select(c, next, b, a));
             }
+        }
+        out
+    }
+
+    /// Stores `vals` (2-4 dwords) at byte `off` of view `h`, the access's first page, with
+    /// those on `t`'s page stored there instead, and nothing in the pool past the first page.
+    /// Without a branch: the whole access in one store where it stays in one page, and where it
+    /// does not, its dwords on each page as a pair and a single dword (the pair at the first
+    /// page's start of the access and the next page's end of it); each store whose dwords are
+    /// not this lane's to write is sent out of bounds of its view (dropped by its bounds check).
+    /// At most five stores, against two per dword before.
+    fn tail_store(&mut self, t: Tail, h: V, off: V, vals: &[V]) {
+        let n = vals.len() as u32;
+        debug_assert!((2..=4).contains(&n));
+        let j = self.first_page_dwords(t.lo, n);
+        let c = self.cur;
+        let outside = self.s.m.i32(u32::MAX - 15);
+        let at = |l: &mut Self, base: V, k: u32| {
+            let x = l.s.m.i32(4 * k);
+            l.s.m.bin(c, Bin::Add, base, x)
+        };
+        let is = |l: &mut Self, x: u32| {
+            let x = l.s.m.i32(x);
+            l.s.m.cmp(c, pred::EQ, j, x)
+        };
+        let nn = self.s.m.i32(n);
+        let whole = self.s.m.cmp(c, pred::EQ, j, nn);
+        let mut stores = vec![(h, self.s.m.select(c, whole, off, outside), vals.to_vec())];
+        if n >= 3 {
+            // The first two dwords on the first page (2 <= j < n), the last two on the next
+            // (j <= n - 2).
+            let (two, end) = (self.s.m.i32(2), self.s.m.i32(n - 2));
+            let pair1 = self.s.m.cmp(c, pred::IUGE, j, two);
+            let split = self.s.m.cmp(c, pred::IULT, j, nn);
+            let pair1 = self.s.m.bin(c, Bin::And, pair1, split);
+            stores.push((h, self.s.m.select(c, pair1, off, outside), vals[..2].to_vec()));
+            let pair2 = self.s.m.cmp(c, pred::IULE, j, end);
+            let there = at(self, t.base, n - 2);
+            stores.push((t.h, self.s.m.select(c, pair2, there, outside), vals[n as usize - 2..].to_vec()));
+        }
+        // The single dwords: the first page's last (dword j - 1) when j is odd, the next page's
+        // first (dword j) when n - j is.
+        for (view, base, odd, first_page) in [(h, off, 1, true), (t.h, t.base, n & 1 ^ 1, false)] {
+            let mut cond = None;
+            let (mut pos, mut val) = (outside, vals[0]);
+            for s in (1..n).filter(|s| s & 1 == odd) {
+                let k = if first_page { s - 1 } else { s };
+                let e = is(self, s);
+                let here = at(self, base, k);
+                pos = self.s.m.select(c, e, here, pos);
+                val = self.s.m.select(c, e, vals[k as usize], val);
+                cond = Some(match cond {
+                    Some(x) => self.s.m.bin(c, Bin::Or, x, e),
+                    None => e,
+                });
+            }
+            if let Some(cond) = cond {
+                stores.push((view, self.s.m.select(c, cond, pos, outside), vec![val]));
+            }
+        }
+        let (iu, void) = (self.s.m.undef(self.s.t.i32), self.s.t.void);
+        for (view, at, xs) in stores {
+            let mut args = vec![view, at, iu];
+            args.extend(&xs);
+            args.resize(3 + 4, iu);
+            args.push(self.s.m.i8((1u8 << xs.len()) - 1));
+            args.push(self.s.m.i32(4));
+            self.s.op(c, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
         }
     }
 
@@ -8582,8 +8784,10 @@ impl<'a> Lower<'a> {
             let sh = self.s.m.bin(c, Bin::Shl, byte, three);
             vec![self.s.m.bin(c, Bin::LShr, w, sh)]
         } else {
-            let ws = load(self, off, total / 32);
-            (0..total / 32).map(|k| self.tail_pick(tail, k, ws[k as usize])).collect()
+            match tail {
+                Some(t) => self.page_words(h, off, total / 32, t),
+                None => load(self, off, total / 32),
+            }
         };
         let float = |l: &mut Self, f: V| l.as_int(f);
         let mut out = Vec::new();
@@ -14328,6 +14532,12 @@ impl<'a> Lower<'a> {
                 };
                 let tail = self.raw_view_tail(src, byte, 4 * count, false);
                 let (h, byte) = self.raw_view(site, src, byte, 4 * count, (11, 0), false, guard)?;
+                if let Some(t) = tail {
+                    for (k, x) in self.page_words(h, byte, count, t).into_iter().enumerate() {
+                        self.write(inst, Reg::V(reg + k as u8), x, guard);
+                    }
+                    return Ok(());
+                }
                 for k in 0..count {
                     let four = self.s.m.i32(4 * k);
                     let a = self.s.m.bin(c, Bin::Add, byte, four);
@@ -14343,7 +14553,6 @@ impl<'a> Lower<'a> {
                     );
                     let x = self.s.m.extract(c, r, 0);
                     let x = self.as_int(x);
-                    let x = self.tail_pick(tail, k, x);
                     self.write(inst, Reg::V(reg + k as u8), x, guard);
                 }
                 return Ok(());
@@ -14651,7 +14860,8 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let mut typed_h = None;
-        let mut tail = None;
+        // The dwords of a raw access that can cross a page, picked per dword from both pages.
+        let mut words = None;
         let r = if typed {
             if *offen || matches!(off, V::Inst(_)) || *offset != 0 {
                 return Err("a typed buffer load at an offset");
@@ -14662,14 +14872,14 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (10 | u, 0x409))?;
             typed_h = Some(h);
             let index = index.unwrap_or(self.s.m.i32(0));
-            self.s.op(
+            Some(self.s.op(
                 c,
                 "bufferLoad.f32",
                 Attr::ReadOnly,
                 self.s.t.res_ret,
                 68,
                 &[h, index, iu],
-            )
+            ))
         } else {
             let mask = self.s.m.i8((1u8 << count) - 1);
             let align = self.s.m.i32(4);
@@ -14680,28 +14890,34 @@ impl<'a> Lower<'a> {
                         return Err("a structured buffer of unknown stride");
                     }
                     let h = self.handle(site, src, false, (12 | u, stride))?;
-                    self.s.op(
+                    Some(self.s.op(
                         c,
                         "rawBufferLoad.f32",
                         Attr::ReadOnly,
                         self.s.t.res_ret,
                         139,
                         &[h, index, off, mask, align],
-                    )
+                    ))
                 }
                 None => {
                     let bytes = 4 * count;
-                    tail = self.raw_view_tail(src, off, bytes, false);
+                    let tail = self.raw_view_tail(src, off, bytes, false);
                     let (h, off) =
                         self.raw_view(site, src, off, bytes, (11 | u, 0), false, guard)?;
-                    self.s.op(
-                        self.cur,
-                        "rawBufferLoad.f32",
-                        Attr::ReadOnly,
-                        self.s.t.res_ret,
-                        139,
-                        &[h, off, iu, mask, align],
-                    )
+                    match tail {
+                        Some(t) => {
+                            words = Some(self.page_words(h, off, count, t));
+                            None
+                        }
+                        None => Some(self.s.op(
+                            self.cur,
+                            "rawBufferLoad.f32",
+                            Attr::ReadOnly,
+                            self.s.t.res_ret,
+                            139,
+                            &[h, off, iu, mask, align],
+                        )),
+                    }
                 }
             }
         };
@@ -14725,8 +14941,11 @@ impl<'a> Lower<'a> {
             for k in 0..count.div_ceil(2) {
                 let mut x = None;
                 for ch in (2 * k..(2 * k + 2).min(count)).rev() {
-                    let f = self.s.m.extract(c, r, ch);
-                    let f = self.tail_pick(tail, ch, f);
+                    let f = match (&words, r) {
+                        (Some(ws), _) => self.as_float(ws[ch as usize]),
+                        (None, Some(r)) => self.s.m.extract(c, r, ch),
+                        (None, None) => unreachable!(),
+                    };
                     let mut h = self
                         .s
                         .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
@@ -14749,9 +14968,14 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         for k in 0..count {
-            let x = self.s.m.extract(c, r, k);
-            let x = self.as_int(x);
-            let x = self.tail_pick(tail, k, x);
+            let x = match (&words, r) {
+                (Some(ws), _) => ws[k as usize],
+                (None, Some(r)) => {
+                    let x = self.s.m.extract(c, r, k);
+                    self.as_int(x)
+                }
+                (None, None) => unreachable!(),
+            };
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
         Ok(())
