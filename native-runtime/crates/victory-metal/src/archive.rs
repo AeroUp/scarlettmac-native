@@ -73,6 +73,60 @@ fn rejected_kept() -> bool {
     })
 }
 
+/// How many archive files a GPU's folder keeps: one per run that wrote one, the newest few.
+const LAYERS: usize = 4;
+
+/// Whether each run writes its own archive file (`VICTORY_NO_ARCHIVE_LAYERS=1`: the single file
+/// every run rewrote). A run that rewrites the one file writes its own picture of it, taken at
+/// start-up: a second run that started earlier, or before the first added anything, drops the
+/// first's pipelines when it saves. One file per run keeps each run's own.
+fn layers() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !*OFF.get_or_init(|| {
+        std::env::var_os("VICTORY_NO_ARCHIVE_LAYERS").is_some_and(|v| !v.is_empty() && v != "0")
+    })
+}
+
+/// This GPU's archive files in `dir`, newest first, at most [`LAYERS`].
+fn kept(dir: &std::path::Path, stem: &str) -> Vec<std::path::PathBuf> {
+    let mut found: Vec<(std::time::SystemTime, std::path::PathBuf)> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let ours = name.starts_with(stem) && name.ends_with(".metalarchive");
+            let when = e.metadata().ok()?.modified().ok()?;
+            ours.then(|| (when, e.path()))
+        })
+        .collect();
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.into_iter().take(LAYERS).map(|(_, p)| p).collect()
+}
+
+/// A file Metal will not load: moved aside as `.rejected` (`VICTORY_NO_ARCHIVE_REJECTED=1`
+/// deletes it) with Metal's own reason, once a file. A run that cannot read its archive compiles
+/// every pipeline again, so this gets a line whether or not the log switch is set.
+fn rejected(file: &std::path::Path, e: &objc2_foundation::NSError) {
+    let kept = file.with_extension("rejected");
+    if rejected_kept() {
+        let _ = std::fs::rename(file, &kept);
+        eprintln!(
+            "metal: pipeline archive {} not loaded ({}): kept as {}",
+            file.display(),
+            e.localizedDescription(),
+            kept.display()
+        );
+    } else {
+        let _ = std::fs::remove_file(file);
+        eprintln!(
+            "metal: pipeline archive {} not loaded ({}): deleted",
+            file.display(),
+            e.localizedDescription()
+        );
+    }
+}
+
 /// `VICTORY_ARCHIVE_LOG=1`: report the archive's file and size, every pipeline it refuses to add
 /// and every refused write, with Metal's own text.
 fn logging() -> bool {
@@ -92,48 +146,55 @@ impl Archive {
 
     fn open_in(dev: &Dev, dir: &std::path::Path) -> Option<Arc<Archive>> {
         let gpu = blake3::hash(dev.name().to_string().as_bytes()).to_hex();
-        let path = dir.join(format!("pipelines-{}.metalarchive", &gpu[..8]));
-        let make = |load: bool| {
+        let stem = format!("pipelines-{}", &gpu[..8]);
+        let single = dir.join(format!("{stem}.metalarchive"));
+        // This run writes a file of its own (`VICTORY_NO_ARCHIVE_LAYERS`: the one file every run
+        // rewrote, which is what a second run overwrites from its own, older, picture of it).
+        let path = if layers() {
+            static RUNS: AtomicU32 = AtomicU32::new(0);
+            let n = RUNS.fetch_add(1, Ordering::Relaxed);
+            dir.join(format!("{stem}-{}-{n}.metalarchive", std::process::id()))
+        } else {
+            single.clone()
+        };
+        let make = |load: Option<&std::path::Path>| {
             let d = MTLBinaryArchiveDescriptor::new();
-            if load {
-                d.setUrl(Some(&url(&path)));
+            if let Some(file) = load {
+                d.setUrl(Some(&url(file)));
             }
             dev.newBinaryArchiveWithDescriptor_error(&d)
         };
-        if logging() {
-            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            eprintln!("metal: archive {} held {size} bytes", path.display());
-        }
-        let archive = match path.exists().then(|| make(true)) {
-            Some(Ok(a)) => a,
-            other => {
-                if let Some(Err(e)) = &other {
-                    // A run that cannot read its archive compiles every pipeline again, so this
-                    // gets a line whether or not the switch is set (once a run, at most). The file
-                    // is moved aside rather than deleted: it is the evidence, and the OS that
-                    // wrote it can use it again.
-                    let kept = path.with_extension("rejected");
-                    if rejected_kept() {
-                        let _ = std::fs::rename(&path, &kept);
-                        eprintln!(
-                            "metal: pipeline archive {} not loaded ({}): kept as {}",
-                            path.display(),
-                            e.localizedDescription(),
-                            kept.display()
-                        );
-                    } else {
-                        let _ = std::fs::remove_file(&path);
-                        eprintln!(
-                            "metal: pipeline archive {} not loaded ({}): deleted",
-                            path.display(),
-                            e.localizedDescription()
-                        );
-                    }
-                }
-                make(false).ok()?
-            }
+        // Every file this GPU's pipelines may be in: the single one runs wrote before layers, and
+        // one per run since. Each is looked in; only this run's is written.
+        let found: Vec<std::path::PathBuf> = if layers() {
+            kept(&dir, &stem).into_iter().filter(|f| *f != path).collect()
+        } else if single.exists() {
+            vec![single.clone()]
+        } else {
+            Vec::new()
         };
-        let list = NSArray::from_retained_slice(&[archive.clone()]);
+        let mut loaded = Vec::new();
+        let mut bytes = 0u64;
+        for file in &found {
+            match make(Some(file)) {
+                Ok(a) => {
+                    bytes += std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
+                    loaded.push(a);
+                }
+                Err(e) => rejected(file, &e),
+            }
+        }
+        if logging() {
+            eprintln!(
+                "metal: pipeline archive {} held {bytes} bytes in {} files",
+                stem,
+                loaded.len()
+            );
+        }
+        let archive = make(None).ok()?;
+        let mut all: Vec<Retained<ProtocolObject<dyn MTLBinaryArchive>>> = loaded;
+        all.push(archive.clone());
+        let list = NSArray::from_retained_slice(&all);
         let archive = Arc::new(Archive { archive, list, path, added: AtomicU32::new(0), changing: RwLock::new(()) });
         let weak = Arc::downgrade(&archive);
         let _ = std::thread::Builder::new().name("pipeline-archive".into()).spawn(move || {
@@ -312,7 +373,7 @@ impl Archive {
         }
         let started = Instant::now();
         let _reading = self.read();
-        let tmp = self.path.with_extension(format!("{}.tmp", std::process::id()));
+        let tmp = self.path.with_extension("tmp");
         let written = self
             .archive
             .serializeToURL_error(&url(&tmp))
@@ -322,8 +383,9 @@ impl Archive {
             Ok(()) => {
                 if logging() {
                     let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
-                    eprintln!("metal: pipeline archive written: {size} bytes");
+                    eprintln!("metal: pipeline archive written: {} {size} bytes", self.path.display());
                 }
+                prune(&self.path);
             }
             Err(e) => {
                 // The pipelines are still in the archive in memory: counted again so the next
@@ -579,6 +641,19 @@ fn with_deadline<T: Send + 'static>(
     }
 }
 
+/// Drops this GPU's older archive files once a new one is written: a run's file holds the
+/// pipelines it added, so the newest [`LAYERS`] of them are what the next run looks in.
+fn prune(written: &std::path::Path) {
+    let (Some(parent), Some(name)) = (written.parent(), written.file_name()) else { return };
+    let name = name.to_string_lossy();
+    let stem = name.split('-').take(2).collect::<Vec<_>>().join("-");
+    for (i, file) in kept(parent, &stem).into_iter().enumerate() {
+        if i >= LAYERS && file != written {
+            let _ = std::fs::remove_file(&file);
+        }
+    }
+}
+
 fn url(p: &std::path::Path) -> Retained<NSURL> {
     NSURL::fileURLWithPath(&NSString::from_str(&p.to_string_lossy()))
 }
@@ -616,32 +691,42 @@ mod tests {
         assert!(!is_compiler_crash("not enough memory to create pipeline"));
     }
 
-    fn mesh_descriptor(dev: &Dev) -> Retained<MTLMeshRenderPipelineDescriptor> {
-        let source = r#"
+    /// The test's mesh pipeline, under `tag`'s functions: another tag is another pipeline.
+    fn mesh_descriptor_named(dev: &Dev, tag: &str) -> Retained<MTLMeshRenderPipelineDescriptor> {
+        let source = format!(
+            r#"
             #include <metal_stdlib>
             using namespace metal;
-            struct Corner { float4 position [[position]]; };
+            struct Corner {{ float4 position [[position]]; }};
             using Triangle = metal::mesh<Corner, void, 3, 1, metal::topology::triangle>;
-            [[mesh]] void test_mesh(Triangle out) {
+            [[mesh]] void mesh_{tag}(Triangle out) {{
                 out.set_primitive_count(1);
-                for (uint i = 0; i < 3; i++) {
+                for (uint i = 0; i < 3; i++) {{
                     Corner c;
                     c.position = float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, 0.0, 1.0);
                     out.set_vertex(i, c);
                     out.set_index(i, i);
-                }
-            }
-            fragment float4 test_fragment() { return float4(0.0, 1.0, 0.0, 1.0); }
-        "#;
-        let library = dev.newLibraryWithSource_options_error(&NSString::from_str(source), None).expect("test shaders");
+                }}
+            }}
+            fragment float4 fragment_{tag}() {{ return float4(0.0, 1.0, 0.0, 1.0); }}
+        "#
+        );
+        let library =
+            dev.newLibraryWithSource_options_error(&NSString::from_str(&source), None).expect("test shaders");
         let d = MTLMeshRenderPipelineDescriptor::new();
         // SAFETY: the functions are of the stages they are set as; the descriptor has attachment 0.
         unsafe {
-            d.setMeshFunction(library.newFunctionWithName(&NSString::from_str("test_mesh")).as_deref());
-            d.setFragmentFunction(library.newFunctionWithName(&NSString::from_str("test_fragment")).as_deref());
+            d.setMeshFunction(library.newFunctionWithName(&NSString::from_str(&format!("mesh_{tag}"))).as_deref());
+            d.setFragmentFunction(
+                library.newFunctionWithName(&NSString::from_str(&format!("fragment_{tag}"))).as_deref(),
+            );
             d.colorAttachments().objectAtIndexedSubscript(0).setPixelFormat(MTLPixelFormat::RGBA8Unorm);
         }
         d
+    }
+
+    fn mesh_descriptor(dev: &Dev) -> Retained<MTLMeshRenderPipelineDescriptor> {
+        mesh_descriptor_named(dev, "test")
     }
 
     /// A mesh pipeline is compiled once: a later run finds it in the archive's file.
@@ -658,6 +743,29 @@ mod tests {
         drop(first);
         let second = Archive::open_in(&dev, dir.path()).unwrap();
         assert!(second.archived_mesh(&dev, &mesh_descriptor(&dev)).is_ok());
+    }
+
+    /// Two runs where the second opens the file before the first adds anything: the first run's
+    /// pipeline must still be there for the first run after both (`VICTORY_NO_ARCHIVE_LAYERS`
+    /// fails this: both write the one file, from their own picture of it).
+    #[test]
+    fn a_run_that_started_first_does_not_drop_a_run_that_wrote_first() {
+        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let first = Archive::open_in(&dev, dir.path()).unwrap();
+        // The second run opens before the first has written anything: its picture of the folder is
+        // an empty one, as a game run that starts while another is running has.
+        let second = Archive::open_in(&dev, dir.path()).unwrap();
+        first.mesh(&dev, &mesh_descriptor(&dev), "first").unwrap();
+        first.save();
+        second.mesh(&dev, &mesh_descriptor_named(&dev, "second"), "second").unwrap();
+        second.save();
+        let third = Archive::open_in(&dev, dir.path()).unwrap();
+        assert!(third.archived_mesh(&dev, &mesh_descriptor(&dev)).is_ok(), "the first run's pipeline survives");
+        assert!(
+            third.archived_mesh(&dev, &mesh_descriptor_named(&dev, "second")).is_ok(),
+            "and so does the second's"
+        );
     }
 
     /// A file Metal will not load is kept beside the archive (`.rejected`) instead of deleted, so
