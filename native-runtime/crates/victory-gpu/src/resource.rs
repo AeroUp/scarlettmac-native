@@ -821,6 +821,11 @@ struct Resource {
     /// The creation's initial state and clear value, for the host texture.
     #[cfg(windows)]
     made_with: (u32, Option<[u32; 5]>),
+    /// Whether [`native_info`] knows the layout of `desc` (worked out at first use: the
+    /// description never changes, and laying a texture out again at every heap entry mirror
+    /// was about half of a mirror's time in a world frame).
+    #[cfg(target_os = "macos")]
+    layout_known: std::sync::OnceLock<bool>,
 }
 
 /// A title texture's host copy and the state it is in. The title's barriers
@@ -1810,6 +1815,8 @@ fn hand_out_resource(
         #[cfg(windows)]
         // SAFETY: the title passes a whole clear value (or null).
         made_with: (state, (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() })),
+        #[cfg(target_os = "macos")]
+        layout_known: std::sync::OnceLock::new(),
     });
     #[cfg(windows)]
     if desc.dimension == BUFFER {
@@ -1875,6 +1882,35 @@ pub(crate) fn texture_info(this: This) -> Option<crate::native::textures::Textur
     }
     let r = resource(this);
     native_info(&r.desc, r.data())
+}
+
+/// A title texture object's description (as words) and memory address where [`texture_info`]
+/// has its info (`None` for buffers and layouts not known), without laying the texture out:
+/// what [`crate::descriptor::texture_words`] needs at every heap entry mirror.
+#[cfg(target_os = "macos")]
+pub(crate) fn texture_words_source(this: This) -> Option<([u32; 14], u64)> {
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    #[cfg(test)]
+    LAYOUTS_ASKED.with(|n| n.set(n.get() + 1));
+    let known = *r.layout_known.get_or_init(|| {
+        #[cfg(test)]
+        LAYOUTS_WORKED_OUT.with(|n| n.set(n.get() + 1));
+        native_info(&r.desc, r.data()).is_some()
+    });
+    if !known {
+        return None;
+    }
+    Some((texture_desc(this)?, r.data() as usize as u64))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+thread_local! {
+    /// [`texture_words_source`] calls, and the layouts they worked out (tests).
+    pub(crate) static LAYOUTS_ASKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(crate) static LAYOUTS_WORKED_OUT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// The texture of resource description `words` placed at `address` (a view of memory the title
