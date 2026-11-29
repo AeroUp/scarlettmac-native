@@ -728,15 +728,39 @@ pub fn translate_with(container: &[u8], options: Options) -> Result<HostShader, 
         native.vgprs,
         options.thread_counts && native.stage == HwStage::Cs,
     )?;
-    let guessed = graphics::is_guessed(&c);
+    match translate_structured(&c, &native, &p, st.as_ref(), options) {
+        // shortcut: a program a wave vote taken whole (`structure::Lanes::votes`) leaves
+        // refused for another reason (a stage without a ballot of the console's wave, a join or a
+        // descriptor the lowering cannot take on a uniform branch yet) keeps the votes the lane's
+        // own bit, as before: wrong where a vote's lanes disagree and the outvoted ones' values
+        // are read. The exchange of a wave64 vote in divergent code stays refused (or runs in
+        // lockstep). Counted in docs/metal-backend.md, "Wave votes as branches".
+        Err(ShaderError::Unsupported { what, .. })
+            if what != lower::DIVERGENT_EXCHANGE
+                && st.as_ref().is_ok_and(|s| !s.votes.is_empty()) =>
+        {
+            let st = structure::per_lane(&p);
+            translate_structured(&c, &native, &p, st.as_ref(), options)
+        }
+        r => r,
+    }
+}
+
+/// [`translate_with`] from the structurisation on.
+fn translate_structured(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: Result<&structure::Structured, &ShaderError>,
+    options: Options,
+) -> Result<HostShader, ShaderError> {
+    let guessed = graphics::is_guessed(c);
     let computed_buffers =
         (guessed || native.stage == HwStage::Cs) && options.zero_copy_memory;
-    let res = resource::track_graphics(
-        &p, &native.layout, native.stage, st.as_ref().ok(), computed_buffers,
-    )?;
-    let io = io::raise_graphics(&p, &native, guessed)?;
-    let st = st?;
-    emit_with(&c, &native, &p, &st, &io, &res, options)
+    let res = resource::track_graphics(p, &native.layout, native.stage, st.ok(), computed_buffers)?;
+    let io = io::raise_graphics(p, native, guessed)?;
+    let st = st.map_err(Clone::clone)?;
+    emit_with(c, native, p, st, &io, &res, options)
 }
 
 /// Emits a program whose earlier stages already ran, without write marks.

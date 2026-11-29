@@ -48,6 +48,8 @@ mod state_tests;
 mod texture_tests;
 #[path = "title_tests.rs"]
 mod title_tests;
+#[path = "vote_tests.rs"]
+mod vote_tests;
 
 fn host() -> Option<Host> {
     if !std::path::Path::new(victory_metal::msc::DEFAULT_DYLIB).exists()
