@@ -3497,12 +3497,14 @@ impl<B: GraphicsBackend> NativeHost<B> {
             Cmd::Copy { dst, src, len } => {
                 #[cfg(target_os = "macos")]
                 super::title_watch::view("buffer copy", *dst, *len as u64);
+                super::tex_sync_trace::gpu_wrote(*dst, *len as u64);
                 p.blit.push(self.resolve(*src, *len as u64)?);
                 p.blit.push(self.resolve(*dst, *len as u64)?);
             }
             Cmd::Fill { dst, len, .. } => {
                 #[cfg(target_os = "macos")]
                 super::title_watch::view("fill", *dst, *len as u64);
+                super::tex_sync_trace::gpu_wrote(*dst, *len as u64);
                 p.blit.push(self.resolve(*dst, *len as u64)?)
             }
             Cmd::CopyBufferToTexture { src, len, .. } => {
@@ -3511,6 +3513,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
             Cmd::CopyTextureToBuffer { dst, len, .. } => {
                 #[cfg(target_os = "macos")]
                 super::title_watch::view("texture download", *dst, *len as u64);
+                super::tex_sync_trace::gpu_wrote(*dst, *len as u64);
                 p.blit.push(self.resolve(*dst, *len as u64)?);
             }
             Cmd::CopyTexture { .. } | Cmd::Clear { .. } | Cmd::Ambient { .. } => {}
