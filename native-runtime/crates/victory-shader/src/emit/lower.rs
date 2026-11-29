@@ -474,6 +474,10 @@ struct Lower<'a> {
     /// own value as a number (an opaque mask keyed by a dword it shares
     /// with another) would otherwise recurse until the stack overflows.
     balloting: Set<Value>,
+    /// Joins read as a number whose number an edge has none of ([`Self::mask_phi_number`]): the
+    /// join's phi is written, so it is well formed, but the register's number is not, and every
+    /// read of it refuses with this reason.
+    join_fail: Map<Value, Why>,
     /// Block writing each value.
     def_block: Map<Value, usize>,
     /// IR block being lowered.
@@ -1309,6 +1313,7 @@ impl<'a> Lower<'a> {
             uniform_scc: Map::default(),
             uniform_bits: Map::default(),
             balloting: Set::default(),
+            join_fail: Map::default(),
             def_block: p
                 .blocks
                 .iter()
@@ -3044,6 +3049,9 @@ impl<'a> Lower<'a> {
     /// A dword of a lane mask as a number: the ballot of the lanes' bits,
     /// taken in the block that writes the mask (see [`MaskData`]).
     fn mask_dword(&mut self, v: Value) -> Result<V, Why> {
+        if let Some(&why) = self.join_fail.get(&v) {
+            return Err(why);
+        }
         if let Some(&cached) = self.half_ballots.get(&v) {
             return Ok(cached);
         }
@@ -3058,8 +3066,14 @@ impl<'a> Lower<'a> {
                 dst: Some(Operand::Scalar { code, dwords: 1 }),
                 ..
             } = &inst.fields
-            && inst.write(Reg::S(EXEC)).is_none()
-            && inst.write(Reg::S(EXEC + 1)).is_none()
+            && (inst.write(Reg::S(EXEC)).is_none()
+                && inst.write(Reg::S(EXEC + 1)).is_none()
+                // A pack of its operands' halves is the dword whatever EXEC becomes: the
+                // console's way of narrowing EXEC to a constant stripe of lanes.
+                || matches!(
+                    inst.name(),
+                    "s_pack_ll_b32_b16" | "s_pack_lh_b32_b16" | "s_pack_hh_b32_b16"
+                ))
         {
             if !self.balloting.insert(v) {
                 return Err("a lane mask whose lanes depend on its own value");
@@ -3113,6 +3127,20 @@ impl<'a> Lower<'a> {
         let has_quad = known.is_some_and(|m| {
             self.x.st.bools.support(m).iter().any(|a| matches!(a, Atom::Quad(_)))
         });
+        // A mask whose bits the structurisation knows only as the lane's bit of its own number
+        // (`Atom::Opaque` of it: a scalar operation it does not model wrote the mask, such as
+        // `s_pack_ll_b32_b16` setting EXEC to a constant stripe of lanes for an LDS transpose)
+        // cannot be balloted here: that ballot reads the very number it is making. The scalar
+        // operation that wrote the mask gives the number, as on the console's lanes
+        // (`mask_number`).
+        let opaque_self = known.is_some_and(|m| {
+            self.x
+                .st
+                .bools
+                .support(m)
+                .iter()
+                .any(|a| matches!(a, Atom::Opaque(x, h) if *x == lo || *h == lo))
+        });
         // A mask the console compiler spilled to a VGPR lane and read back (`v_writelane_b32` of
         // VCC, then `v_readlane_b32`) is written by a vector instruction, so neither a ballot of
         // its own lanes nor a scalar operation gives its number. It holds the mask it was filled
@@ -3122,6 +3150,7 @@ impl<'a> Lower<'a> {
             .is_some_and(|i| i.name() == "v_readlane_b32");
         if (known.is_none() || !self.x.st.active.contains(&lo) && read_lane)
             && !has_quad
+            && !opaque_self
             && !self.ballots.contains_key(&lo)
             && let Some((source, hi)) = self.mask_source(lo, &mut Vec::new())
             && source != lo
@@ -3132,7 +3161,9 @@ impl<'a> Lower<'a> {
             return Ok(word);
         }
         let m = known.ok_or(LANE_MASK)?;
-        if (!self.x.st.active.contains(&lo) || has_quad) && !self.ballots.contains_key(&lo) {
+        if (!self.x.st.active.contains(&lo) || has_quad || opaque_self)
+            && !self.ballots.contains_key(&lo)
+        {
             let xy = self.mask_number(lo)?;
             self.ballots.insert(lo, xy);
         }
@@ -3190,6 +3221,9 @@ impl<'a> Lower<'a> {
         let op = match name {
             "s_movk_i32" => "movk",
             "s_cmovk_i32" => "cmovk",
+            "s_pack_ll_b32_b16" => "pack_ll",
+            "s_pack_lh_b32_b16" => "pack_lh",
+            "s_pack_hh_b32_b16" => "pack_hh",
             _ => name
                 .strip_prefix("s_")
                 .and_then(|n| n.strip_suffix("_b32"))
@@ -3238,6 +3272,27 @@ impl<'a> Lower<'a> {
                     self.s.m.i32(x)
                 }
                 "mov" => word(self, 0)?,
+                // D = {S1 half, S0 half}, the halves named by the operation (RDNA2 ISA, SOP2
+                // opcodes 50-52): the mask dword's own halves.
+                "pack_ll" | "pack_lh" | "pack_hh" => {
+                    let (a, b) = (word(self, 0)?, word(self, 1)?);
+                    let (k16, low, high) = (
+                        self.s.m.i32(16),
+                        self.s.m.i32(0xFFFF),
+                        self.s.m.i32(0xFFFF_0000),
+                    );
+                    let a = if op == "pack_hh" {
+                        self.s.m.bin(at, Bin::LShr, a, k16)
+                    } else {
+                        self.s.m.bin(at, Bin::And, a, low)
+                    };
+                    let b = if op == "pack_ll" {
+                        self.s.m.bin(at, Bin::Shl, b, k16)
+                    } else {
+                        self.s.m.bin(at, Bin::And, b, high)
+                    };
+                    self.s.m.bin(at, Bin::Or, a, b)
+                }
                 "not" => {
                     let a = word(self, 0)?;
                     self.s.m.bin(at, Bin::Xor, a, ones)
@@ -3525,7 +3580,9 @@ impl<'a> Lower<'a> {
     /// A phi read as a number: each lane takes one edge, so its bits are the
     /// ones that edge's mask (or data) holds, and the number is a phi of the
     /// edges' numbers. A loop's back edge may bring the phi itself; the phi
-    /// goes in first, so that edge reads it.
+    /// goes in first, so that edge reads it. An edge with no number fills the
+    /// phi with 0 and is remembered in `join_fail`: the phi is well formed
+    /// ([`Lower::unfilled_phis`]), and every read of that join refuses.
     fn mask_phi_number(&mut self, lo: Value, b: usize, i: usize) -> Result<(V, V), Why> {
         const HIGH: Why =
             "a lane mask holding lanes elsewhere read as data: a high dword not written by one";
@@ -3558,19 +3615,35 @@ impl<'a> Lower<'a> {
                 l.number_of_data(v)
             }
         };
+        // An edge whose block the lowering has no terminator offset for cannot be named in the
+        // phi: the join's number is not made (as it never was), rather than a phi without that
+        // edge (`Lower::unfilled_phis`).
+        let mut failed: Option<Why> = None;
         for (n, &q) in preds.iter().enumerate() {
-            let Some(qb) = self.tail[q] else { continue };
+            let Some(qb) = self.tail[q] else {
+                failed = Some("a lane mask joined with data: an edge the lowering has no block for");
+                continue;
+            };
             let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
             // No lane takes this edge (the lane algebra proves none): any number will do.
-            let (x, y) = if self.never_taken(q, b) {
+            let (x, y) = if self.never_taken(q, b) || failed.is_some() {
                 (self.s.m.i32(0), self.s.m.i32(0))
             } else {
-                let x = number(self, args[n])?;
-                let y = match &hi_args {
-                    Some(hi_args) => number(self, hi_args[n])?,
-                    None => self.s.m.i32(0),
-                };
-                (x, y)
+                let edge = (|| -> Result<(V, V), Why> {
+                    let x = number(self, args[n])?;
+                    let y = match &hi_args {
+                        Some(hi_args) => number(self, hi_args[n])?,
+                        None => self.s.m.i32(0),
+                    };
+                    Ok((x, y))
+                })();
+                match edge {
+                    Ok(v) => v,
+                    Err(w) => {
+                        failed = Some(w);
+                        (self.s.m.i32(0), self.s.m.i32(0))
+                    }
+                }
             };
             low_in.push((x, qb));
             high_in.push((y, qb));
@@ -3578,6 +3651,10 @@ impl<'a> Lower<'a> {
         self.s.m.set_phi(low, low_in);
         if let Some(high) = high {
             self.s.m.set_phi(high, high_in);
+        }
+        if let Some(why) = failed {
+            self.join_fail.insert(lo, why);
+            return Err(why);
         }
         Ok((low, high.unwrap_or_else(|| self.s.m.i32(0))))
     }
@@ -3610,27 +3687,10 @@ impl<'a> Lower<'a> {
         }
         let p = self.x.p;
         if let Some(&(b, i)) = self.phi_at.get(&lo) {
-            // A join of masks and data is numbered per edge only where every lane sees the
-            // same edge (a uniform join) or no lane reads the data edges (an EXEC skip), as
-            // for a mask's bits: elsewhere the console's one register and the lane's own path
-            // differ (a per-lane loop).
-            let args = &p.blocks[b].phis[i].args;
-            let mixed = args.iter().any(|&a| {
-                !self.x.st.masks.contains_key(&a) && !self.x.st.highs.contains_key(&a)
-            });
-            if mixed {
-                let any_scc = |_: Value| true;
-                let uniform = args.iter().enumerate().all(|(n, _)| {
-                    self.unneeded_edges().contains(&(lo, n))
-                        || p.blocks[b]
-                            .preds
-                            .get(n)
-                            .is_none_or(|&q| self.block[q].is_none() || self.uniform_edge(q, &any_scc))
-                });
-                if !uniform {
-                    return Err("a register joining a lane mask and data, read as data");
-                }
-            }
+            // A join of masks and data is numbered per edge whether or not every lane sees one
+            // edge: each edge's number is made where that edge's value is (`mask_phi_number`),
+            // and the join of those numbers is what the register holds on each lane's own path.
+            // An edge no number can be made for still refuses, in every read of the join.
             return self.mask_phi_number(lo, b, i);
         }
         let &b = self.def_block.get(&lo).ok_or(INPUT)?;
