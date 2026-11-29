@@ -19,8 +19,13 @@
 //! `v_readfirstlane_b32` (the first lane of the wide EXEC). LDS gets a group barrier after each
 //! write, outside its guard.
 //!
-//! Only programs whose group is one console wave (64 lanes or fewer) run this way: in a group of
-//! several waves, one wave's branches are not the others'.
+//! In a group of several console waves, one wave's branches are not the others', so no group
+//! barrier can sit where they branch: there the two host waves of each console wave sync with each
+//! other alone, through a count in group-shared memory (`Lower::pair_barrier`), and exchange in
+//! slots of their own console wave. Such a group runs this way only where the fast path refuses
+//! a cross-lane operation between host waves in divergent code (`DIVERGENT_EXCHANGE`: a ballot,
+//! vote or lane read inside a branch some lanes skip), and not for dispatches of thread counts,
+//! whose last group can lack threads a count would wait for.
 
 use super::{HostShader, Options, emit_fast};
 use crate::dxbc::Container;
@@ -35,18 +40,26 @@ use crate::resource::Resources;
 /// A branch the lockstep structuriser could not make uniform.
 pub(crate) const NOT_UNIFORM: &str = "a branch not uniform across a console wave run in lockstep";
 
-/// Whether a refused program may run in lockstep: wave64 compute on a 32-lane host whose group is
-/// one console wave.
-pub(super) fn fits(native: &NativeProgram, st: &Structured, options: &Options) -> bool {
+/// Whether a program refused for `what` may run in lockstep: wave64 compute on a 32-lane host
+/// whose group is one console wave, or several where `what` is a cross-lane operation between
+/// host waves in divergent code (see the module).
+pub(super) fn fits(native: &NativeProgram, st: &Structured, options: &Options, what: &str) -> bool {
     let StageIo::Cs(cs) = &native.io else { return false };
+    let lanes = cs.threads.iter().product::<u32>();
     options.wave32_host
         && native.stage == HwStage::Cs
         && native.wave64
         && !st.lockstep
-        && cs.threads.iter().product::<u32>() <= 64
+        && (lanes <= 64
+            || what == super::lower::DIVERGENT_EXCHANGE
+                && !options.thread_counts
+                && lanes <= MAX_LANES)
         // VICTORY_NO_LOCKSTEP=1: refuse as the fast path does (for comparisons).
         && std::env::var_os("VICTORY_NO_LOCKSTEP").is_none()
 }
+
+/// The largest group that runs in lockstep (D3D12's and Metal's limit).
+const MAX_LANES: u32 = 1024;
 
 /// The lockstep translation of `p` (see the module).
 pub(super) fn retry(

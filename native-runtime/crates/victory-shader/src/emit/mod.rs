@@ -556,6 +556,13 @@ pub struct Options {
     /// are declared uint and store the exported dwords' bits as they are. D3D12 wants a target's
     /// output type to match its format, and the console exports integer bits in float registers.
     pub integer_targets: u8,
+    /// A test's probe of the barriers between the two host waves of a console wave in lockstep
+    /// (`Lower::pair_barrier`): where title memory is the GPU's own ([`Self::zero_copy_memory`]),
+    /// each such barrier adds, at this title address, 1 for each host wave that went on without
+    /// its partner (past the bound on its wait), at the next dword 1 for each thread through it;
+    /// the third dword keeps the most tries a wait took, the fourth their sum. `None` (the
+    /// host's): nothing is added.
+    pub pair_spin_probe: Option<u64>,
 }
 
 /// Metal's limit on a mesh shader's outputs per thread group, in bytes: the
@@ -745,7 +752,8 @@ pub fn emit(
 }
 
 /// [`emit`] made as `options` say. A refused compute program of one console wave on a 32-lane
-/// host is tried again in lockstep (`lockstep.rs`); its refusal is then lockstep's.
+/// host is tried again in lockstep (`lockstep.rs`), and so is one of several waves refused for a
+/// cross-lane operation between host waves in divergent code; the refusal is then lockstep's.
 pub fn emit_with(
     c: &Container,
     native: &NativeProgram,
@@ -756,7 +764,7 @@ pub fn emit_with(
     options: Options,
 ) -> Result<HostShader, ShaderError> {
     match emit_fast(c, native, p, st, io, res, options) {
-        Err(ShaderError::Unsupported { .. }) if lockstep::fits(native, st, &options) => {
+        Err(ShaderError::Unsupported { what, .. }) if lockstep::fits(native, st, &options, what) => {
             lockstep::retry(c, native, p, io, res, options)
         }
         r => r,
@@ -876,6 +884,7 @@ fn emit_fast(
         rect_list: options.rect_list,
         copy_params: options.copy_params,
         refuse_unknown_kept_lanes: options.refuse_unknown_kept_lanes,
+        pair_spin_probe: options.pair_spin_probe,
     };
     let guessed = graphics::is_guessed(c);
     let l = match lower::lower_graphics(&parts(st, res), guessed) {

@@ -72,6 +72,7 @@ fn lowered(body: &[u32], lanes: u32, wave32_host: bool) -> Result<Lowered, crate
         rect_list: false,
         copy_params: [0; 32],
         refuse_unknown_kept_lanes: false,
+        pair_spin_probe: None,
         view_marks: false,
     })
 }
@@ -115,6 +116,7 @@ fn lowered32(body: &[u32], lanes: u32) -> Result<Lowered, crate::ShaderError> {
         rect_list: false,
         copy_params: [0; 32],
         refuse_unknown_kept_lanes: false,
+        pair_spin_probe: None,
         view_marks: false,
     })
 }
@@ -646,6 +648,7 @@ fn pixel_and_other_width_mask_number_negatives_stay_refused() {
             rect_list: false,
             copy_params: [0; 32],
             refuse_unknown_kept_lanes: false,
+            pair_spin_probe: None,
             view_marks: false,
         })
     };
@@ -853,6 +856,7 @@ fn pixel_and_other_width_mask_number_negatives_stay_refused() {
         rect_list: false,
         copy_params: [0; 32],
         refuse_unknown_kept_lanes: false,
+        pair_spin_probe: None,
         view_marks: false,
     })
     .err();

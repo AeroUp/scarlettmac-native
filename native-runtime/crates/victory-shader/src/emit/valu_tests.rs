@@ -149,6 +149,7 @@ fn try_build_valu_cs(body: &[u32]) -> Result<HostShader, crate::ShaderError> {
         rect_list: false,
         copy_params: [0; 32],
         refuse_unknown_kept_lanes: false,
+        pair_spin_probe: None,
         view_marks: false,
     })?;
 
@@ -1391,6 +1392,7 @@ fn lower_cs32_with(
         rect_list: false,
         copy_params: [0; 32],
         refuse_unknown_kept_lanes: false,
+        pair_spin_probe: None,
         view_marks: false,
     })
     .expect("lower");

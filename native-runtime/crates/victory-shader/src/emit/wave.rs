@@ -1354,6 +1354,7 @@ mod tests {
                 rect_list: false,
                 copy_params: [0; 32],
                 refuse_unknown_kept_lanes: false,
+                pair_spin_probe: None,
                 view_marks: false,
             })
         };

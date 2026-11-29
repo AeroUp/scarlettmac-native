@@ -163,6 +163,9 @@ pub(crate) struct Lowered {
     /// those for narrow waves).
     #[cfg(test)]
     pub barriers: usize,
+    /// Each barrier's mode (1: the group syncs; 8: a shared-memory fence alone).
+    #[cfg(test)]
+    pub barrier_modes: Vec<Option<i64>>,
     /// Whether the DXIL holds the group-shared array host waves exchange in.
     #[cfg(test)]
     pub exchanges: bool,
@@ -221,6 +224,8 @@ pub(crate) struct Parts<'a> {
     pub copy_params: [u8; 32],
     /// See [`Options::refuse_unknown_kept_lanes`](super::Options).
     pub refuse_unknown_kept_lanes: bool,
+    /// See [`Options::pair_spin_probe`](super::Options).
+    pub pair_spin_probe: Option<u64>,
 }
 
 enum Stop {
@@ -584,6 +589,17 @@ struct Lower<'a> {
     /// the same number of times: [`in_step`], and in a group of one wave
     /// [`wave_blocks`] too.
     once: Vec<bool>,
+    /// With `halves`, a lockstep group of several console waves (`lockstep.rs`): each console
+    /// wave follows its own branches, so the two host waves of one sync with each other alone
+    /// ([`Lower::pair_barrier`]), not with the group.
+    pair_sync: bool,
+    /// With `pair_sync`, the block between the function's entry and the program's first block
+    /// where the program's inputs are exchanged.
+    inputs_at: Option<usize>,
+    /// With `pair_sync`, the IR blocks in a loop: no pair barrier goes there ([`PAIR_LOOP`]).
+    pair_loops: Vec<bool>,
+    /// The pair barriers made ([`Lower::pair_barrier`]): each thread passes each at most once.
+    pairs: u32,
     /// Why the program cannot run on a 32-lane host.
     refuse: Option<Why>,
     /// The group's lane in console order, made in the entry block.
@@ -1243,6 +1259,7 @@ impl<'a> Lower<'a> {
         let mut console_lanes = console;
         let (mut host32, mut halves, mut once, mut refuse) = (false, false, Vec::new(), None);
         let mut exchange_optional = false;
+        let mut pair_sync = false;
         let mut split_barriers = Set::default();
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
@@ -1306,6 +1323,11 @@ impl<'a> Lower<'a> {
                     split_barriers = b;
                     synced = true;
                 }
+            } else if host32 && x.st.lockstep && !one_wave && s.lds_dwords > 0 {
+                // Lockstep in a group of several console waves: the same barriers around LDS
+                // writes, between the two host waves of each console wave (`pair_barrier`).
+                split_barriers = super::lockstep::lds_barriers(p);
+                synced = true;
             }
             // A host whose waves are narrower than WaveSize(64) does not run
             // the dispatch (D3DMetal: nothing written): ask for the console's
@@ -1358,6 +1380,11 @@ impl<'a> Lower<'a> {
                         *o |= at_barrier;
                     }
                     s.xchg_dwords = lanes.next_multiple_of(64);
+                    pair_sync = x.st.lockstep && !one_wave;
+                    if pair_sync {
+                        // A barrier count for each console wave (`pair_barrier`).
+                        s.xchg_dwords += lanes.div_ceil(64);
+                    }
                 }
             } else if console_lanes || one_wave && s.lds_dwords > 0 && !fits {
                 s.wave_size = Some(wave);
@@ -1475,6 +1502,10 @@ impl<'a> Lower<'a> {
             halves,
             once,
             exchange_optional,
+            pair_sync,
+            inputs_at: None,
+            pair_loops: if pair_sync { in_loops(p) } else { Vec::new() },
+            pairs: 0,
             console_flat: None,
             refuse,
             pops: matches!(x.native.io, StageIo::Ps { db_shader_control, .. }
@@ -2243,6 +2274,9 @@ impl<'a> Lower<'a> {
             self.fill_phis()?;
         }
         self.unfilled_phis()?;
+        if self.pairs > PAIR_BUDGET {
+            return Err(unsupported(0, PAIR_MANY));
+        }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -2326,6 +2360,14 @@ impl<'a> Lower<'a> {
             #[cfg(test)]
             barriers: self.s.m.written_calls("dx.op.barrier"),
             #[cfg(test)]
+            barrier_modes: self
+                .s
+                .m
+                .written_call_args("dx.op.barrier")
+                .into_iter()
+                .map(|(_, args)| args.last().copied().flatten())
+                .collect(),
+            #[cfg(test)]
             exchanges: self.s.xchg_used(),
             #[cfg(test)]
             texture_calls: [
@@ -2359,7 +2401,9 @@ impl<'a> Lower<'a> {
     fn lower_blocks(&mut self, order: &[usize], entry_block: usize) -> Result<(), Stop> {
         let p = self.x.p;
         for (n, &b) in order.iter().enumerate() {
-            self.block[b] = Some(if n == 0 {
+            // With `pair_sync` the program's first block is not the function's entry, which a
+            // `pair_barrier` cannot split (`Module::split_before_end`).
+            self.block[b] = Some(if n == 0 && !self.pair_sync {
                 entry_block
             } else {
                 self.s.m.new_block()
@@ -2387,8 +2431,20 @@ impl<'a> Lower<'a> {
         }
         self.cur = entry_block;
         self.inputs()?;
+        if self.pair_sync {
+            self.pair_counters();
+        }
         if p.thread_counts {
             self.launched();
+        }
+        if self.pair_sync {
+            // A block of its own for the exchanges of the program's inputs (EXEC on entry).
+            let inputs = self.s.m.new_block();
+            let first = self.block[order[0]].expect("reachable");
+            self.s.m.terminate(self.cur, Term::Br(inputs));
+            self.s.m.terminate(inputs, Term::Br(first));
+            self.inputs_at = Some(inputs);
+            self.enter_loop(order[0], order[0], inputs);
         }
         if let Some(mesh) = self.s.mesh {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
@@ -2436,7 +2492,7 @@ impl<'a> Lower<'a> {
                         .op(at, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
                 }
                 if self.split_barriers.contains(&(b, i)) {
-                    self.group_barrier();
+                    self.split_barrier(b, p.blocks[b].insts[i].machine.offset)?;
                 }
                 self.inst(b, i)?;
                 self.mode16 = round16_after(&p.blocks[b].insts[i], self.mode16);
@@ -2450,7 +2506,8 @@ impl<'a> Lower<'a> {
                 i += 1;
             }
             if self.split_barriers.contains(&(b, p.blocks[b].insts.len())) {
-                self.group_barrier();
+                let offset = p.blocks[b].insts.last().map_or(0, |i| i.machine.offset);
+                self.split_barrier(b, offset)?;
             }
             self.mask_ok = self.mask_data == MaskData::Console;
             self.tail[b] = Some(self.cur);
@@ -3401,7 +3458,7 @@ impl<'a> Lower<'a> {
             None => {
                 let at = match self.def_block.get(&lo) {
                     // Program inputs (EXEC on entry).
-                    None => self.s.entry,
+                    None => self.inputs_at.unwrap_or(self.s.entry),
                     Some(&b) if b == self.cur_ir => self.cur,
                     Some(&b) => self.tail[b].ok_or("a lane mask written after its use")?,
                 };
@@ -6999,10 +7056,16 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let mine = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[old]);
         self.exchange_site(ir)?;
+        // With `pair_sync`, the slots inside the console wave's own 64 (`pair_slots`).
+        let (slot_index, flip) = if self.pair_sync {
+            (self.pair_slots(c).0, self.s.m.i32(32))
+        } else {
+            (slot_index, one)
+        };
         let slot = self.xchg_slot(c, slot_index);
         self.s.m.store(c, slot, mine);
         self.xchg_barrier(c);
-        let other_slot = self.s.m.bin(c, Bin::Xor, slot_index, one);
+        let other_slot = self.s.m.bin(c, Bin::Xor, slot_index, flip);
         let p = self.xchg_slot(c, other_slot);
         let other = self.s.m.load(c, p);
         self.xchg_barrier(c);
@@ -7010,6 +7073,21 @@ impl<'a> Lower<'a> {
         let g = self.begin_guarded(guard);
         let r = self.end_guarded(g, &[(r, outside)])[0];
         self.write(inst, Reg::V(reg), r, None);
+        Ok(())
+    }
+
+    /// A barrier of [`Lower::split_barriers`] in IR block `b` (at machine `offset`): the group's,
+    /// or with [`Lower::pair_sync`] the two host waves' of this console wave, which a loop does
+    /// not take ([`PAIR_LOOP`]).
+    fn split_barrier(&mut self, b: usize, offset: usize) -> Result<(), Stop> {
+        if self.pair_sync {
+            if self.pair_loops[b] {
+                return Err(unsupported(offset, PAIR_LOOP));
+            }
+            self.pair_barrier(self.cur);
+        } else {
+            self.group_barrier();
+        }
         Ok(())
     }
 
@@ -17300,6 +17378,58 @@ impl<'a> Lower<'a> {
     }
 }
 
+/// Tries a [`Lower::pair_barrier`] waits for the other host wave before it goes on regardless.
+/// Guess: past any wait for a partner that is coming. On an M4 Max with other work on the GPU,
+/// waits measured with `Options::pair_spin_probe` took up to about 17,000 tries (scalar loops of
+/// exchanges, 2,700 groups of 128 threads) and none reached the bound, so 2^14 would cut short
+/// partners that do come (`docs/metal-backend.md`, "Cross-lane operations in divergent code,
+/// groups of several console waves").
+const PAIR_SPINS: u32 = 1 << 20;
+
+/// The refusal of a pair barrier in a loop ([`Lower::pair_barrier`]): lockstep runs a console
+/// wave's loop until its last lane leaves, and the exchanges in it (a ballot for each test of a
+/// lane mask, each lane read) each cost two of these barriers on every trip, with each thread
+/// polling a shared counter. Guess: a loop of light or ray steps then runs for seconds
+/// (`docs/metal-backend.md`, "Cross-lane operations in divergent code, groups of several console
+/// waves"). Outside loops a thread passes each barrier at most once, so the cost is bounded by
+/// the program's length.
+pub(crate) const PAIR_LOOP: &str =
+    "a cross-lane operation between host waves in a loop of a group of several console waves";
+
+/// The most pair barriers ([`Lower::pair_barrier`]) a program may have. Outside loops a thread
+/// passes each at most once, but each still costs: 2,000 groups of 256 threads took about 0.9 ms
+/// with 16 of them, 1.2 ms with 64, 1.5 ms with 256 and 4.5 ms with 1,024 (M4 Max, an exchange of
+/// a lane read for every two), where one console wave a group, with group barriers, took 0.3 to
+/// 0.9 ms. 32 keeps a dispatch of 2,000 groups near 1 ms. Guess: the game's slow command buffers
+/// held programs with 48 (`eee76bf6265f33bb`), 132 (`6b9a7a8c152de2d7`) and 344
+/// (`e2a55bc9fd02a4ef`) and cost seconds there, far more than these measurements say, so the
+/// budget leaves out every one of them (`docs/metal-backend.md`).
+const PAIR_BUDGET: u32 = 32;
+
+/// The refusal of a program with more than [`PAIR_BUDGET`] pair barriers.
+pub(crate) const PAIR_MANY: &str =
+    "cross-lane operations between host waves in divergent code of a group of several console waves, more than lockstep's budget of pair barriers";
+
+/// Per IR block of `p`: whether it is in a loop (it reaches itself).
+fn in_loops(p: &Program) -> Vec<bool> {
+    let n = p.blocks.len();
+    (0..n)
+        .map(|b| {
+            let mut seen = vec![false; n];
+            let mut stack = p.blocks[b].exit.successors();
+            while let Some(x) = stack.pop() {
+                if x == b {
+                    return true;
+                }
+                if !std::mem::replace(&mut seen[x], true) {
+                    stack.extend(p.blocks[x].exit.successors());
+                }
+            }
+            false
+        })
+        .collect()
+}
+
 /// The refusal of LDS a split console wave shares in divergent code.
 pub(crate) const SPLIT_LDS: &str = "LDS shared in a wave the host splits, in divergent code";
 /// The refusal of a cross-lane operation between host waves in divergent code.
@@ -17898,6 +18028,7 @@ mod tests {
             rect_list: false,
             copy_params: [0; 32],
             refuse_unknown_kept_lanes: strict,
+            pair_spin_probe: None,
             view_marks: false,
         })
     }
@@ -17983,6 +18114,7 @@ mod tests {
             rect_list: false,
             copy_params: [0; 32],
             refuse_unknown_kept_lanes: false,
+            pair_spin_probe: None,
             view_marks: false,
         })
     }
@@ -18212,6 +18344,7 @@ mod tests {
             rect_list: false,
             copy_params: [0; 32],
             refuse_unknown_kept_lanes: false,
+            pair_spin_probe: None,
             view_marks: false,
         })
         .unwrap();
@@ -19400,6 +19533,7 @@ mod tests {
             rect_list: false,
             copy_params: [0; 32],
             refuse_unknown_kept_lanes: false,
+            pair_spin_probe: None,
             view_marks: false,
         })
         .expect("lower")
@@ -19641,6 +19775,7 @@ mod tests {
                 rect_list: false,
                 copy_params: [0; 32],
                 refuse_unknown_kept_lanes: false,
+                pair_spin_probe: None,
             })
             .unwrap()
         };
@@ -19724,6 +19859,7 @@ mod tests {
             rect_list: false,
             copy_params: [0; 32],
             refuse_unknown_kept_lanes: false,
+            pair_spin_probe: None,
         })
         .expect("the section lowers");
         assert_eq!(
