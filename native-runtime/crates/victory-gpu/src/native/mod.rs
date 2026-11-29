@@ -32,6 +32,9 @@ pub(crate) fn pass_on() -> bool {
 pub mod addr;
 #[cfg(target_os = "macos")]
 pub mod builder;
+/// `VICTORY_CONCURRENT_COMPUTE` and `VICTORY_TRACE_BARRIER_GAPS`: which dispatches of a compute pass
+/// wait for the ones before them.
+pub(crate) mod concurrent;
 pub mod console_state;
 pub(crate) mod descriptor_trace;
 pub mod descriptors;

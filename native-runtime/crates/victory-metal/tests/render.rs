@@ -295,6 +295,7 @@ fn indexed_draw_with_depth_test_and_depth_sampling() {
         },
         groups: [W / 4, W / 4, 1],
         threads_per_group: [4, 4, 1],
+        barrier: true,
         indirect: None,
         count: None,
     }];

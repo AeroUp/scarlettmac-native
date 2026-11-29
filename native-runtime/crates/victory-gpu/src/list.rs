@@ -618,8 +618,18 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
-/// Returns the console's barrier "actions" (none).
+/// Returns the console's barrier "actions" (none). On the native host the barriers are marks
+/// that order the dispatches either side of them (`native::list::marks`), recorded only for
+/// `VICTORY_CONCURRENT_COMPUTE` or `VICTORY_TRACE_BARRIER_GAPS`: run serially (the default)
+/// dispatches need none.
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+    #[cfg(target_os = "macos")]
+    if crate::native::concurrent::recording() && !barriers.is_null() && count > 0 {
+        // SAFETY: the title passes `count` barriers.
+        let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+        let kinds = crate::native::concurrent::resource_barrier(barriers.iter().map(|b| (b.kind, b.flags)));
+        crate::native::glue::mark(this, kinds);
+    }
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && !barriers.is_null()
@@ -1431,8 +1441,31 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// Pipeline syncs: waits for earlier work and cache flushes, at the top or
 /// bottom of the pipe `(flags, control, address, size)`. Host lists order
 /// their own work and every submission is waited for, so there is nothing
-/// to do.
-extern "system" fn sync(_: This, _flags: u32, _control: u32, _address: u64, _size: u64) {}
+/// to do, except on the native host with dispatches run side by side
+/// (`VICTORY_CONCURRENT_COMPUTE`): a mark, as a barrier.
+extern "system" fn sync(this: This, _flags: u32, _control: u32, _address: u64, _size: u64) {
+    #[cfg(target_os = "macos")]
+    if crate::native::concurrent::recording() {
+        use crate::native::{concurrent::other_mark, list::marks};
+        crate::native::glue::mark(this, other_mark(marks::SYNC));
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = this;
+}
+
+/// Newer lists' 0x470 `(u64)`, called from Grand Theft Auto VI's state
+/// flush with its result unused. shortcut: its purpose is unknown, so it
+/// does nothing, except on the native host with dispatches run side by
+/// side, where it is taken as a flush (a guess, docs/metal-backend.md).
+extern "system" fn state_flush(this: This, _value: u64) {
+    #[cfg(target_os = "macos")]
+    if crate::native::concurrent::recording() {
+        use crate::native::{concurrent::other_mark, list::marks};
+        crate::native::glue::mark(this, other_mark(marks::STATE_FLUSH));
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = this;
+}
 
 /// Reset with console flags `(allocator, pipeline, flags)`; the flags only
 /// tune the console's command memory.
@@ -2170,6 +2203,12 @@ pub(crate) fn take_counts() -> (u64, u64) {
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
 extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+    // The native host: one mark, whatever the groups hold (as the D3D12 host's one barrier).
+    #[cfg(target_os = "macos")]
+    if count > 0 && crate::native::concurrent::recording() {
+        use crate::native::{concurrent::other_mark, list::marks};
+        crate::native::glue::mark(this, other_mark(marks::ENHANCED));
+    }
     #[cfg(windows)]
     if count > 0
         && let Some(list) = host_list(this)
@@ -2317,11 +2356,10 @@ const fn newer_slot(slot: usize) -> usize {
 /// Methods only newer titles' lists have. 0x490: the enhanced barrier
 /// `(group count, groups)`, with 16-byte groups `(type, count, barriers)`
 /// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470 `(u64)`,
-/// called from Grand Theft Auto VI's state flush with its result unused.
-/// shortcut: 0x470's purpose is unknown; ignored until a title shows it
-/// matters.
+/// called from Grand Theft Auto VI's state flush with its result unused
+/// ([`state_flush`]).
 const NEWER_METHODS: [(usize, *const ()); 3] = [
-    (142, ignored_state as *const ()),
+    (142, state_flush as *const ()),
     (146, barrier_groups as *const ()),
     (148, allocate_upload as *const ()),
 ];

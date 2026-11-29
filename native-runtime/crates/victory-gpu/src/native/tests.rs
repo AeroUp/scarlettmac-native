@@ -18,6 +18,8 @@ use victory_metal::metal::Metal;
 pub(crate) mod addr_tests;
 #[path = "float_rules_tests.rs"]
 mod float_rules_tests;
+#[path = "concurrent_tests.rs"]
+mod concurrent_tests;
 #[path = "f16_round_tests.rs"]
 mod f16_round_tests;
 #[path = "gpu_vertex_tests.rs"]

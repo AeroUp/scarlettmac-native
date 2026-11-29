@@ -87,6 +87,9 @@ pub struct NativeHost<B: GraphicsBackend> {
     failed: std::cell::Cell<u64>,
     /// Passes handed to the backend.
     passes: std::cell::Cell<u64>,
+    /// `VICTORY_CONCURRENT_COMPUTE=pipeline`: a dispatch whose pipeline is not the one before's
+    /// waits for the dispatches before it too (`concurrent::PassOrder::barrier`).
+    pipeline_marks: std::cell::Cell<bool>,
     /// Buffer heap entries promoted lazily to `texture_buffer` views so far.
     typed_views: std::cell::Cell<u64>,
     /// With texture copy-back on: the keys dispatches had bound for unordered access, not yet
@@ -285,6 +288,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
             cleared: std::cell::Cell::new(0),
             failed: std::cell::Cell::new(0),
             passes: std::cell::Cell::new(0),
+            pipeline_marks: std::cell::Cell::new(super::concurrent::pipeline_marks()),
             typed_views: std::cell::Cell::new(0),
             written: Default::default(),
             gpu_written: Default::default(),
@@ -328,6 +332,12 @@ impl<B: GraphicsBackend> NativeHost<B> {
     /// Passes handed to the backend so far (compute, render and blit; a clear is a render pass).
     pub fn passes(&self) -> u64 {
         self.passes.get()
+    }
+
+    /// Whether a pipeline change orders a dispatch after the ones before it in its pass
+    /// (`VICTORY_CONCURRENT_COMPUTE=pipeline`; the tests set it).
+    pub fn set_pipeline_marks(&self, on: bool) {
+        self.pipeline_marks.set(on);
     }
 
     /// Buffer heap entries promoted lazily to `texture_buffer` views so far.
@@ -3296,6 +3306,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
                 threads,
                 indirect,
                 count,
+                ..
             } => {
                 if let Some(a) = indirect {
                     p.indirect = Some(self.resolve(*a, 12)?);
@@ -3488,6 +3499,15 @@ impl<B: GraphicsBackend> NativeHost<B> {
         // the last kept one.
         let mut cut: Vec<bool> = Vec::new();
         let mut dropped: Vec<&Cmd<B>> = Vec::new();
+        // For each kept command, its list and the marks recorded before it (`list::marks`): a
+        // dropped dispatch's marks go to the next kept one, so a barrier before it still orders.
+        let mut list_of: Vec<usize> = Vec::new();
+        let mut marks_of: Vec<u8> = Vec::new();
+        let mut carried = 0u8;
+        let marks = |c: &Cmd<B>| match c {
+            Cmd::Dispatch { marks, .. } => *marks,
+            _ => 0,
+        };
         // The pass trace (`glue::pass_note`): its lines in queue order. Only lists recorded while
         // its window was open hold notes.
         let noted = lists.iter().any(|l| !l.notes.is_empty());
@@ -3550,6 +3570,8 @@ impl<B: GraphicsBackend> NativeHost<B> {
                     cut.push(dropped.drain(..).any(|d| !same(d, c)));
                     cmds.push(c);
                     preps.push(p);
+                    list_of.push(li);
+                    marks_of.push(std::mem::take(&mut carried) | marks(c));
                 }
                 Err(e)
                     if e.ends_with(NEVER_SET)
@@ -3565,6 +3587,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
                         tracing::warn!(error = %e, "native host drops work: a draw or dispatch that reads a root parameter the title never set (first time for this parameter; counted as dropped_unset_root in \"native draws so far\")");
                     }
                     drop(seen);
+                    carried |= marks(c);
                     dropped.push(c);
                 }
                 // The GPU cannot reach that memory, so the command is not encoded (no GPU fault),
@@ -3579,6 +3602,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
                     });
                     tracing::debug!(error = %e, "native host drops a command at unmapped title memory");
                     lost_fill(c, &e);
+                    carried |= marks(c);
                     dropped.push(c);
                 }
                 // Anything else the host cannot give one command (arguments that are not what the
@@ -3592,6 +3616,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
                     });
                     tracing::debug!(error = %e, "native host drops a command it could not prepare");
                     lost_fill(c, &e);
+                    carried |= marks(c);
                     dropped.push(c);
                 }
             }
@@ -3640,10 +3665,42 @@ impl<B: GraphicsBackend> NativeHost<B> {
         }
         drop(resident);
 
+        // What orders each dispatch of a compute pass after the ones before it, for
+        // `VICTORY_CONCURRENT_COMPUTE` (docs/metal-backend.md, "Concurrent compute dispatches").
+        let pipeline_marks = self.pipeline_marks.get();
+        let order: Vec<Option<Vec<bool>>> = groups
+            .iter()
+            .map(|g| match *g {
+                Group::Compute(a, b) => {
+                    let pso = |k: usize| match cmds[k] {
+                        Cmd::Dispatch { pso, .. } => Rc::as_ptr(pso),
+                        _ => unreachable!(),
+                    };
+                    let list_starts: Vec<bool> = (a..b).map(|k| k > a && list_of[k] != list_of[k - 1]).collect();
+                    let pipeline_changes: Vec<bool> = (a..b).map(|k| k > a && pso(k) != pso(k - 1)).collect();
+                    let first_groups = match cmds[a] {
+                        Cmd::Dispatch { groups, .. } => *groups,
+                        _ => unreachable!(),
+                    };
+                    let p = super::concurrent::PassOrder {
+                        marks: &marks_of[a..b],
+                        list_starts: &list_starts,
+                        pipeline_changes: &pipeline_changes,
+                        first_groups,
+                    };
+                    if super::concurrent::gaps_on() {
+                        super::concurrent::note_pass(&p);
+                    }
+                    Some((0..b - a).map(|k| p.barrier(k, pipeline_marks)).collect())
+                }
+                _ => None,
+            })
+            .collect();
         let compute: Vec<Vec<Dispatch<'_, B>>> = groups
             .iter()
-            .map(|g| match g {
-                Group::Compute(a, b) => (*a..*b)
+            .zip(&order)
+            .map(|(g, order)| match (g, order) {
+                (Group::Compute(a, b), Some(order)) => (*a..*b)
                     .map(|k| {
                         let Cmd::Dispatch {
                             pso,
@@ -3669,6 +3726,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
                             threads_per_group: pso.threads,
                             indirect: preps[k].indirect.as_ref().map(|(b, p)| (&**b, *p)),
                             count: preps[k].count.as_ref().map(|(b, p, i)| (&**b, *p, *i)),
+                            barrier: order[k - a],
                         }
                     })
                     .collect(),
@@ -4149,6 +4207,7 @@ mod tests {
                 threads: [u32::MAX; 3],
                 indirect: None,
                 count: None,
+                marks: 0,
             });
             l
         };

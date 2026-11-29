@@ -777,8 +777,10 @@ and raises fence values.
   address; without it nothing orders a copy before the dispatch that reads its result (the one flaky test
   that showed it), so on a queue whose work uses sets (the heaps' own by default, the pool's too with the
   switch) every command buffer waits for the previous one through a queue `MTLEvent` and every encoder
-  for the one before through an `MTLFence`: work on a queue is serial. D3D12 barriers
+  for the one before through an `MTLFence`: work on a queue is serial. By default D3D12 barriers
   (`ResourceBarrier`) are still not translated; a title's UAV barriers are covered by that serialisation.
+  `VICTORY_CONCURRENT_COMPUTE=1` runs a compute pass's dispatches side by side, ordered by those barriers
+  instead (see "Concurrent compute dispatches").
 
 ### What is left
 
@@ -811,6 +813,123 @@ and raises fence values.
    overlay composite, no HDR or colour space, no frame pacing, and `NSWindow` creation is the app's.
 7. The Windows build was only checked with clippy (`--target x86_64-pc-windows-gnullvm`, `-D warnings`)
    and the existing tests, which this change cannot affect (no Wine run).
+
+## Concurrent compute dispatches (`VICTORY_CONCURRENT_COMPUTE`, 29 November)
+
+**Why.** In world frames one compute pass takes about 255 ms of GPU time (it starts `383aded38e260005 35x1x1`,
+then `3b90165a77d95cdf 21x1x1`, then many `c42a31951201f9a0 512x1x1`). Its dispatches are small and bound by
+memory latency (the page-table load chains), and the host encoded every compute pass serially
+(`computeCommandEncoder`, `MTLDispatchTypeSerial`), so each dispatch waited for the one before. In a
+harness on an M4 Max, the real `c42a...` pipeline cost 5,330 us a dispatch serially against 111 us
+concurrently (48x), and a 64-step dependent-load kernel 12.1 against 0.6 us at 21 groups.
+
+**The switch (default off).**
+
+- `VICTORY_CONCURRENT_COMPUTE=1`: `gfx.rs` `encode_compute` opens the pass with
+  `computeCommandEncoderWithDispatchType(MTLDispatchTypeConcurrent)`. Before each dispatch whose
+  `Dispatch::barrier` is set, except the pass's first, it encodes `memoryBarrierWithScope(Buffers | Textures)`:
+  everything before finishes, and its writes are seen. `memoryBarrierWithResources:` is not used: a title
+  dispatch reaches title memory by address through the page table, and textures through heap entries, so
+  the host cannot name what it touches (naming every pool buffer would be no cheaper than the scope).
+- `VICTORY_CONCURRENT_COMPUTE=pipeline`: as `1`, and a dispatch whose pipeline differs from the one before
+  is ordered too. This is the stricter reading of what the console might flush, to try if `1` shows
+  artefacts.
+- `Dispatch::barrier` comes from the native list (`native/host.rs` `execute`, `native/concurrent.rs`
+  `PassOrder`). A dispatch is ordered after the ones before it when the title recorded a mark before it
+  (`native/list.rs` `marks`, carried on `Cmd::Dispatch`), or when it starts a title list (its list is not
+  the previous dispatch's). The marks of a dispatch the host drops go to the next one it keeps.
+- With the switch and the trace both off the title's barrier calls record nothing (`concurrent::recording`),
+  and they cost what they did. When recording, a mark takes only the list's own lock, not the host's.
+
+**Where the title's barriers reach the native list** (`list.rs`, the title-facing `ID3D12GraphicsCommandList`):
+
+| Title call | Mark |
+|---|---|
+| `ResourceBarrier` (0xd0): UAV (type 2) | `UAV` |
+| `ResourceBarrier`: transition (type 0), either half of a split barrier included | `TRANSITION` |
+| `ResourceBarrier`: aliasing (type 1), or a type the host does not know | `ALIASING` |
+| Newer lists' enhanced `Barrier(groups)` (0x490) | `ENHANCED` |
+| The console's pipeline syncs, top and bottom of the pipe (0x408/0x410; newer 0x418/0x420) | `SYNC` |
+| Newer lists' 0x470 `(u64)`, which Grand Theft Auto VI calls from its state flush | `STATE_FLUSH` (guess) |
+| Bottom-of-pipe value writes, `Wait*BitValueX`, copies, fills, UAV clears, draws, the ambient pass | end the compute pass (separate encoders, ordered by the queue's fence) |
+
+**What D3D12 guarantees, and the guesses.**
+
+- Inside one command list, D3D12 orders the unordered-access accesses of two dispatches only through a barrier
+  between them (a UAV barrier, or a transition out of and back into the state). Dispatches with none may
+  overlap, on PC hardware and on GFX10. So the title's own barriers are what it relies on, and every barrier
+  type counts: a transition between two dispatches orders them even when it names neither's resources. This
+  is over-ordering, never under.
+- *Guess:* a split barrier's first half (`BEGIN_ONLY`) orders too. D3D12 needs only the second half, but
+  marking both is cheaper than proving a title never reads in between.
+- *Guess:* the console runtime (`D3D12X`) lowers every barrier to a `CS_PARTIAL_FLUSH` plus cache actions, and
+  inserts no flush of its own on a pipeline or root-signature change. GFX10 latches a dispatch's shader
+  registers when the dispatch starts, so a pipeline change does not drain earlier waves, and the hardware does
+  not track hazards between two dispatches that write the same UAV. A title therefore cannot rely on either
+  for ordering on the console. Hence `1` does not order on pipeline changes; `pipeline` does, in case this
+  guess is wrong.
+- *Guess:* 0x470's purpose is unknown. Since Grand Theft Auto VI calls it from its state flush, it is taken
+  as a flush. The trace's `ordered_by_state_flush` says what that costs.
+- *Guess:* the console finishes a command list's dispatches before the next list's starts, so a dispatch
+  that starts a list is ordered (`ordered_by_list_start`). Between `ExecuteCommandLists` calls the queue's
+  command buffers are serial anyway.
+- No `DispatchX` initiator bit the host knows of (`USE_THREAD_DIMENSIONS`, `CS_W32_EN`) asks for a flush.
+
+**The host's own ordering inside a pass.** Every place a compute encoder gets work was audited:
+
+- `encode_compute`, the only encoder that goes concurrent, holds only title dispatches, plus the gate kernel
+  of each `ExecuteIndirect` record (`encode_gate`). The gate keeps its two `memoryBarrierWithScope(Buffers)`:
+  the one before it makes it see what earlier dispatches wrote (the record, the count), and the one after it
+  makes its indirect dispatch read the clamped record. An indirect dispatch therefore always waits for
+  everything before it, whatever the title recorded.
+- The draws' gates (`encode_render`'s own compute encoder), the ambient pass (`encode_ambient`), the depth
+  twins' copies (blit passes before the pass that needs them), copies, fills and value writes all use
+  encoders of their own. Those stay serial, and are ordered against compute passes by the queue's
+  `MTLFence` as before.
+- Replayed put-off dispatches (`glue::replay_dispatches`) are submitted on their own after the present, as a
+  list of their own, so they start ordered.
+- The BVH builder's dispatches are the title's own (`DispatchX`), ordered by its barriers like any others.
+  The host adds no helper kernels inside a pass.
+- The page table, heaps, root arguments (`setBytes`) and texture detiling are written by the CPU before the
+  command buffer is committed, so no compute work orders them.
+
+**Trace: `VICTORY_TRACE_BARRIER_GAPS=1` (default off).** At each present, one `barrier gaps` line covers the
+frame's compute passes:
+
+- `passes`, `dispatches`, and `runs`: the stretches of dispatches with no ordering point between them, by the
+  switch's rule. `runs_pipeline` gives the same under `pipeline`.
+- The histogram of run lengths (`1`, `2`, `3-4`, ..., `>256`) as `runs/dispatches` per bucket, under both
+  rules.
+- The barrier calls by kind (`barrier_calls`, `uav`, `transition`, `aliasing`, `split` halves, `enhanced`,
+  `sync`, `state_flush`).
+- How many dispatches each kind of point ordered (`ordered_by_*`, `pipeline_changes`).
+- The frame's three largest passes by dispatch count, each with its first dispatch's groups, runs and
+  longest run. Match them to `VICTORY_TRACE_FRAME=passes` by that group count.
+
+If the hot pass's runs are mostly `1`, the title barriers after every dispatch and the switch gains nothing
+there.
+
+**Tests** (`native/concurrent_tests.rs`, Metal, on the arm64 host; `native/concurrent.rs` for the rules):
+
+- A chain of 17 dependent dispatches with UAV marks gives exact sums. With the barriers taken out it fails on
+  every run: the race is real on Apple GPUs. A barrier recorded before a dropped dispatch still orders the next.
+- Independent dispatches with no barrier share one concurrent pass with no barriers and all land. A second
+  list in the same submission starts with one; `pipeline` adds none for one pipeline.
+- A dispatch writes an indirect record, then a transition mark, then the indirect dispatch reads it through
+  the gate. Counted records with no title barrier are each gated in order.
+
+**For a game A/B**, the same build windowed, `VICTORY_TRACE_FRAME=1 VICTORY_TRACE_BARRIER_GAPS=1`, without and
+with `VICTORY_CONCURRENT_COMPUTE=1` (then `=pipeline` if the first shows artefacts). Compare these:
+
+- the frame line's `gap_ms`, `gpu_ms` and `gpu_cb`;
+- `run-summary.sh --compare` (fps, GPU errors);
+- with `VICTORY_TRACE_FRAME=passes`, the `frame passes by GPU time` entry of the pass that starts
+  `383aded38e260005`;
+- the `barrier gaps` line;
+- the picture (flicker, missing or stale geometry, lighting that lags a frame).
+
+A missed ordering reads stale or half-written data. The indirect gate's clamp and the page table's bounds
+check keep that from becoming an unbounded dispatch or an out-of-range access.
 
 ## Wave64 compute on 32-lane Apple GPUs (`Options::wave32_host`)
 

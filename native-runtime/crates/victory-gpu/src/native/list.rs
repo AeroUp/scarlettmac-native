@@ -794,6 +794,10 @@ pub enum Cmd<B: GraphicsBackend> {
         indirect: Option<u64>,
         /// `ExecuteIndirect` with a count buffer: its title address and this record's index.
         count: Option<(u64, u32)>,
+        /// What the title recorded between the dispatch before and this one that orders them
+        /// ([`marks`]; 0: nothing). With `VICTORY_CONCURRENT_COMPUTE` a marked dispatch waits for
+        /// the ones before it; unmarked ones may run beside them.
+        marks: u8,
     },
     Copy {
         dst: u64,
@@ -884,6 +888,7 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
                 threads,
                 indirect,
                 count,
+                marks,
             } => Cmd::Dispatch {
                 pso: pso.clone(),
                 root: root.clone(),
@@ -892,6 +897,7 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
                 threads: *threads,
                 indirect: *indirect,
                 count: *count,
+                marks: *marks,
             },
             Cmd::Copy { dst, src, len } => Cmd::Copy {
                 dst: *dst,
@@ -1006,6 +1012,30 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
     }
 }
 
+/// What orders a dispatch after the ones before it in its list, as bits of `Cmd::Dispatch`'s
+/// `marks`: the title's own barriers, and what the console runtime flushes for it. D3D12 orders the
+/// unordered-access writes of two dispatches only through a barrier between them; the native host
+/// ran them one after another anyway until `VICTORY_CONCURRENT_COMPUTE` (docs/metal-backend.md,
+/// "Concurrent compute dispatches").
+pub mod marks {
+    /// `ResourceBarrier` with a UAV barrier (type 2).
+    pub const UAV: u8 = 1;
+    /// `ResourceBarrier` with a transition (type 0), either half of a split one included.
+    pub const TRANSITION: u8 = 2;
+    /// `ResourceBarrier` with an aliasing barrier (type 1), or of a type the host does not know.
+    pub const ALIASING: u8 = 4;
+    /// The enhanced barriers of newer lists (`Barrier(groups)`, 0x490).
+    pub const ENHANCED: u8 = 8;
+    /// The console's pipeline syncs at the top and bottom of the pipe (0x408/0x410; newer 0x418/0x420):
+    /// waits for earlier work and cache flushes.
+    pub const SYNC: u8 = 16;
+    /// Newer lists' 0x470, which Grand Theft Auto VI calls from its state flush. Guess
+    /// (docs/metal-backend.md): its purpose is unknown, so it is taken as a flush.
+    pub const STATE_FLUSH: u8 = 32;
+    /// Every mark a title records.
+    pub const ALL: u8 = UAV | TRANSITION | ALIASING | ENHANCED | SYNC | STATE_FLUSH;
+}
+
 /// The state a title sets between commands.
 struct State<B: GraphicsBackend> {
     compute: Option<Rc<ComputePso<B>>>,
@@ -1020,6 +1050,8 @@ struct State<B: GraphicsBackend> {
     /// The index buffer's title address, view size in bytes (`u32::MAX`: none given) and width.
     index: Option<(u64, u32, bool)>,
     draw: DrawState,
+    /// The [`marks`] recorded since the last dispatch, for the next one.
+    marks: u8,
 }
 
 pub struct NativeList<B: GraphicsBackend> {
@@ -1056,6 +1088,7 @@ impl<B: GraphicsBackend> Default for NativeList<B> {
                 vertex: BTreeMap::new(),
                 index: None,
                 draw: DrawState::default(),
+                marks: 0,
             },
         }
     }
@@ -1121,6 +1154,12 @@ impl<B: GraphicsBackend> NativeList<B> {
         for (i, b) in value.to_le_bytes().iter().take(bytes).enumerate() {
             self.fill(at + i as u64, 1, *b);
         }
+    }
+
+    /// A barrier or flush the title recorded ([`marks`]): the next dispatch is ordered after the
+    /// ones before it.
+    pub fn mark(&mut self, kinds: u8) {
+        self.state.marks |= kinds;
     }
 
     /// `SetDescriptorHeaps`.
@@ -1282,6 +1321,7 @@ impl<B: GraphicsBackend> NativeList<B> {
             threads,
             indirect,
             count,
+            marks: std::mem::take(&mut self.state.marks),
         });
         Ok(())
     }

@@ -3361,7 +3361,21 @@ impl Metal {
         if !dispatches.iter().any(runs) {
             return Ok(());
         }
-        let e = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+        // `VICTORY_CONCURRENT_COMPUTE`: the dispatches may run side by side, ordered only by the
+        // barriers below. Serial (the default), each waits for the one before.
+        let concurrent = self.concurrent_compute.get();
+        let e = if concurrent {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::info!("metal: compute passes run their dispatches concurrently, ordered by the title's barriers (VICTORY_CONCURRENT_COMPUTE)");
+            });
+            let [passes, barriers] = self.concurrent_counts.get();
+            self.concurrent_counts.set([passes + 1, barriers]);
+            cb.computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+        } else {
+            cb.computeCommandEncoder()
+        }
+        .ok_or("no compute encoder")?;
         if let Some((f, started)) = order
             && started.get()
         {
@@ -3381,9 +3395,20 @@ impl Metal {
             crate::frametime::pass(key);
         }
         let mut named = Vec::new();
-        for d in dispatches.iter().filter(|d| runs(d)) {
+        for (n, d) in dispatches.iter().filter(|d| runs(d)).enumerate() {
+            // A marked dispatch (a title barrier or console flush before it, or the start of a
+            // title list) waits for every dispatch before it and sees what they wrote, buffers and
+            // textures alike: which resources a title dispatch touches is not known here (title
+            // memory through the page table, heap entries), so `memoryBarrierWithResources:` cannot
+            // name them. It goes before the gate too, which reads what the work before wrote.
+            if concurrent && n > 0 && d.barrier {
+                e.memoryBarrierWithScope(MTLBarrierScope::Buffers | MTLBarrierScope::Textures);
+                let [passes, barriers] = self.concurrent_counts.get();
+                self.concurrent_counts.set([passes, barriers + 1]);
+            }
             // Every indirect record goes through the gate: the count buffer's limit, and the most
-            // groups a record may ask for.
+            // groups a record may ask for. Host ordering: the gate's own barriers keep it after
+            // the work before it and its indirect dispatch after it, concurrent or not.
             let gated = match d.indirect {
                 // An open encoder left behind makes Metal abort at the next pass's encoder.
                 Some(record) => Some(

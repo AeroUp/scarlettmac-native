@@ -69,6 +69,11 @@ pub struct Dispatch<'a, B: ComputeBackend + ?Sized> {
     /// `ExecuteIndirect` with a count buffer: the count's title address and this record's index.
     /// The record runs only if the index is below the count, which the GPU reads when it runs.
     pub count: Option<(&'a B::Buffer, *const u8, u32)>,
+    /// Whether this dispatch waits for every earlier dispatch of its pass: a title barrier or
+    /// console flush came before it, or it starts a title list. Only a backend that runs a pass's
+    /// dispatches side by side (Metal under `VICTORY_CONCURRENT_COMPUTE`) reads it; run serially
+    /// they are ordered anyway. Dispatches the host makes for itself set it.
+    pub barrier: bool,
 }
 
 /// The descriptor heaps a draw or dispatch binds (`SetDescriptorHeaps`): slot 0 and slot 1.

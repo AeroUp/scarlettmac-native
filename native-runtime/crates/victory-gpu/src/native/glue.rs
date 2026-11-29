@@ -1134,6 +1134,9 @@ pub(crate) fn present(queue: This, planes: &[This]) {
     if ms > 0 {
         std::thread::sleep(std::time::Duration::from_millis(ms));
     }
+    if super::concurrent::gaps_on() {
+        super::concurrent::log_frame();
+    }
     if super::title_watch::enabled() {
         if let Some(memory) = with_title(|t| t.host.memory()) {
             super::title_watch::poll(&memory);
@@ -1561,6 +1564,20 @@ pub(crate) fn mirror(handle: u64) {
 }
 
 // --- list recording ---
+
+/// A barrier or flush the title recorded on list `this` ([`super::list::marks`]): the next dispatch
+/// is ordered after the ones before it. Called only under [`super::concurrent::recording`]. It takes
+/// the list's own lock and not the host's (`TITLE`), which the title's barrier calls never paid
+/// for: setting the pending marks touches no `Rc` and no backend object, and nothing is taken
+/// after the list's lock, so the lock order (`TITLE` before a list) holds.
+#[cfg(target_os = "macos")]
+pub(crate) fn mark(this: This, kinds: u8) {
+    if kinds == 0 || this.is_null() {
+        return;
+    }
+    let list = crate::list::native(this);
+    list.lock().unwrap_or_else(|e| e.into_inner()).list.mark(kinds);
+}
 
 pub(crate) fn set_pipeline(this: This, pipeline: This) {
     with_list(this, |_, l| l.pipeline = pipeline as usize);

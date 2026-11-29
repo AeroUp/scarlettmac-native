@@ -55,6 +55,13 @@ pub struct Metal {
     pub(crate) request_residency: bool,
     /// Command buffers `submit_passes` committed.
     pub(crate) committed: std::cell::Cell<u64>,
+    /// `VICTORY_CONCURRENT_COMPUTE`: a compute pass's dispatches run side by side
+    /// (`MTLDispatchTypeConcurrent`), with a memory barrier before each one marked
+    /// [`crate::backend::Dispatch::barrier`] (`gfx.rs` `encode_compute`). Off: one after another.
+    pub(crate) concurrent_compute: std::cell::Cell<bool>,
+    /// Compute passes encoded concurrently, and the barriers put between their dispatches for
+    /// marks (not counting the indirect gate's own), for the tests and the barrier-gap trace.
+    pub(crate) concurrent_counts: std::cell::Cell<[u64; 2]>,
     /// Pipeline state pointer to name, kept only when tracing.
     pub(crate) trace_enc: std::cell::RefCell<Vec<String>>,
     /// Tracing: the gate buffers of the indirect dispatches encoded since the last commit.
@@ -178,6 +185,12 @@ impl Metal {
         f(&mut c);
         self.counts.set(c);
     }
+}
+
+/// `VICTORY_CONCURRENT_COMPUTE` set to anything but empty or `0` (`1`, or `pipeline`, which the
+/// native host also reads: a pipeline change is a mark too).
+pub fn concurrent_compute_asked() -> bool {
+    std::env::var("VICTORY_CONCURRENT_COMPUTE").is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0")
 }
 
 /// Library file names are unique per process, not per backend: Metal keeps libraries by URL.
@@ -361,6 +374,8 @@ impl Metal {
                 .unwrap_or(PASSES_PER_BUFFER),
             request_residency: std::env::var("VICTORY_METAL_REQUEST_RESIDENCY").is_ok_and(|v| v.trim() == "1"),
             committed: Default::default(),
+            concurrent_compute: std::cell::Cell::new(concurrent_compute_asked()),
+            concurrent_counts: Default::default(),
             pipe_names: Default::default(),
             trace_enc: Default::default(),
             trace_args: Default::default(),
@@ -382,6 +397,21 @@ impl Metal {
     /// The pipeline archive, if the cache is on.
     pub(crate) fn archive(&self) -> Option<&std::sync::Arc<crate::archive::Archive>> {
         self.archive.get_or_init(|| crate::archive::Archive::open(&self.dev)).as_ref()
+    }
+
+    /// Whether compute passes run their dispatches side by side (`VICTORY_CONCURRENT_COMPUTE`; the
+    /// tests set it).
+    pub fn set_concurrent_compute(&self, on: bool) {
+        self.concurrent_compute.set(on);
+    }
+
+    pub fn concurrent_compute(&self) -> bool {
+        self.concurrent_compute.get()
+    }
+
+    /// `[compute passes encoded concurrently, barriers put between their dispatches]` so far.
+    pub fn concurrent_counts(&self) -> [u64; 2] {
+        self.concurrent_counts.get()
     }
 
     /// At most `n` passes of a submission in one command buffer (0: no limit).
@@ -792,6 +822,7 @@ mod tests {
             heaps: Default::default(),
             groups: [N / 64, 1, 1],
             threads_per_group: [64, 1, 1],
+            barrier: true,
             indirect: None,
             count: None,
         }
