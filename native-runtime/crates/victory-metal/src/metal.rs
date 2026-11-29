@@ -228,6 +228,19 @@ impl Buffer {
     pub(crate) fn is_resident(&self) -> bool {
         self.resident.borrow().is_some()
     }
+
+    /// The bytes from `at` to the end of the range this buffer wraps (0 when `at` is outside it).
+    /// The pool wrap of a title range runs to the pool's end, so this is the most the GPU can read
+    /// past `at` without leaving memory the title mapped.
+    pub(crate) fn bytes_from(&self, at: *const u8) -> usize {
+        let (base, end) = (self.base as usize, self.base as usize + self.buf.length());
+        let at = at as usize;
+        if at < base || at > end {
+            0
+        } else {
+            end - at
+        }
+    }
 }
 
 /// `MTLResidencySet` exists (macOS 15 and later).

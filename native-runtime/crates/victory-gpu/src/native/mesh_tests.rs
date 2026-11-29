@@ -171,7 +171,7 @@ fn a_counted_indirect_mesh_dispatch_runs_only_the_records_below_the_count() {
 /// runs nothing (`victory_metal::gfx::gate`, since 28 November: a garbage record clamped to the
 /// cap still held command buffers for 25 s). One below the cap draws as asked.
 #[test]
-fn an_indirect_mesh_dispatch_past_the_most_groups_is_clamped() {
+fn an_indirect_mesh_dispatch_past_a_cap_is_clamped_or_runs_nothing() {
     let (ms, ps) = (translate(HwStage::Vs, TRIANGLE), translate(HwStage::Ps, RED));
     let Some(mut t) = title() else { return };
     let state = Graphics::guess_base().for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
@@ -180,7 +180,15 @@ fn an_indirect_mesh_dispatch_past_the_most_groups_is_clamped() {
     };
     let pool = super::Pool::new(&t.host, 1);
     let red = [255, 128, 128, 255];
-    for (record, want) in [([1u32, 1, 1], red), ([256, 256, 65], red), ([1, 1_182_027_346, 1_314_076_063], [0; 4]), ([1, 1, 64], red)] {
+    let nothing = [0; 4];
+    for (record, want) in [
+        ([1u32, 1, 1], red),
+        ([256, 256, 65], red),
+        // A dimension past D3D12's limit is garbage: nothing runs.
+        ([1, 1_182_027_346, 1_314_076_063], nothing),
+        ([1, 1, 70_000], nothing),
+        ([1, 1, 64], red),
+    ] {
         pool.write(0, &record);
         let (color, mut list) = list_into(&t, &pso, binding.clone());
         list.dispatch_mesh_indirect(pool.va(0), None).unwrap();

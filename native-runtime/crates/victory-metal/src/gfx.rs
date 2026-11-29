@@ -2607,7 +2607,10 @@ fn gated_args(serial: u64, forget: bool) -> String {
                 asked.iter().any(|g| u64::from(*g) > MAX_GROUPS_PER_DIMENSION)
                     || asked.iter().map(|g| u128::from(*g)).product::<u128>() > u128::from(MAX_DISPATCH_GROUPS)
             }
-            _ if words >= 2 => u64::from(asked[0]) * u64::from(asked[1]) > MAX_DRAW_COUNTS,
+            // A draw's count past its own cap runs nothing; a product past it runs clamped.
+            _ if words >= 2 => {
+                u64::from(asked[0]) > MAX_DRAW_COUNTS || u64::from(asked[1]) > MAX_DRAW_INSTANCES
+            }
             _ => false,
         };
         if over {
@@ -3050,24 +3053,30 @@ pub fn direct_copy(a: Format, b: Format) -> bool {
 /// A rectangle list's record (`DrawCall::Rects`) becomes the four-vertex strip instances a direct
 /// one draws: (4, vertices / 3, 0, first vertex / 3).
 /// A dispatch's record, or a mesh dispatch's, whose group counts are past [`MAX_GROUPS_PER_DIMENSION`]
-/// each or [`MAX_DISPATCH_GROUPS`] in all **runs nothing**; one within them runs as it asks. Such a
-/// record is what its writer left unfinished in title memory: 510 x 1,182,027,346 x 1,314,076,063
-/// groups in GTA VI's world, 16,648,107 x 1 x 1, 0x3e300... addresses -- and a draw of
-/// 3,190,467,240 vertices by 1,051,372,204 instances. Each of those left a command buffer running
-/// until the driver reset the GPU. Until 28 November the gate *clamped* such a record to the caps
-/// instead, which ran 262,144 groups of the pipeline's real kernel for a record asking 4.29 billion:
-/// the world load's 30 s frame in `runs/20261128-081945-0WLGIX` held two command buffers of 25 s
-/// each, and `VICTORY_TRACE_GPU_FAILS`' "a record past the cap" lines name the garbage records
-/// (`[16648107, 1, 1]`, `[1043942195, 1057145367, 2139095039]`) that ran them. A draw's first two
-/// words (its vertex or index count, and its instance count) are still clamped, to
-/// [`MAX_DRAW_COUNTS`] in all and [`MAX_DRAW_INSTANCES`] instances. A guard of ours, not a console
-/// rule: the title's own records ask for far less (13,505 groups at most seen). The host clamps
-/// direct counts to the same caps (`victory_backend::backend::clamp_dispatch_groups`,
-/// `clamp_draw_counts`).
+/// each or [`MAX_DISPATCH_GROUPS`] in all **runs nothing**, and so does a draw's whose vertex (or
+/// index) count is past [`MAX_DRAW_COUNTS`] or instance count past [`MAX_DRAW_INSTANCES`], or whose
+/// index range past its start runs off the end of the bound index buffer. One within the caps runs
+/// as it asks, or clamped when only its product is past [`MAX_DRAW_COUNTS`]. Such a record is what
+/// its writer left unfinished in title memory: 510 x 1,182,027,346 x 1,314,076,063 groups in GTA
+/// VI's world, 16,648,107 x 1 x 1, 0x3e300... addresses -- and draws whose records held two floats'
+/// bits (`[3220697921, 1057576440]`, `[1084314628, 1083198468]`: -2.0, 0.54 and 4.34, 4.07, the
+/// constants of a reused upload arena). Each of those left a command buffer running until the
+/// driver reset the GPU, or faulted it: until this rule, a crazy draw record *clamped* to
+/// 4,194,304 vertices ran them, and one second later the GPU could not reach a residency set's
+/// memory (`kIOGPUCommandBufferCallbackErrorPageFault`). Until 28 November the gate clamped a
+/// garbage dispatch record too, which ran 262,144 groups of the pipeline's real kernel for a record
+/// asking 4.29 billion: the world load's 30 s frame in `runs/20261128-081945-0WLGIX` held two
+/// command buffers of 25 s each, and `VICTORY_TRACE_GPU_FAILS`' "a record past the cap" lines name
+/// the garbage records (`[16648107, 1, 1]`, `[1043942195, 1057145367, 2139095039]`) that ran them.
+/// A guard of ours, not a console rule: the title's own records ask for far less (13,505 groups at
+/// most seen). The host cuts direct counts to the same caps
+/// (`victory_backend::backend::clamp_dispatch_groups`, `clamp_draw_counts`).
 /// Bound at 20 and up, apart from the converter's slots. `at`: the record's index, its words,
 /// whether a count applies, 1 for a rectangle list's record or 2 for a dispatch's or a mesh
 /// dispatch's (six words out: the three it runs, then the three the record asked for, for
-/// `VICTORY_TRACE_GPU_FAILS`).
+/// `VICTORY_TRACE_GPU_FAILS`). `index_bound` (slot 24): the indices an indexed draw's bound index
+/// buffer holds from the record's start, and 1 when there is such a bound (`0, 0` for a draw that
+/// reads no index buffer).
 /// An indirect dispatch record with groups in x and a zero in y or z runs one group in that
 /// dimension. The title's ray-tracing dispatch records hold `[groups, 0, 0]` (and one, 7da4's,
 /// `[67416, 0, 0]`, counts a list by the group id), so its unused dimensions must read as one.
@@ -3125,7 +3134,8 @@ static void fit_product(thread uint *g) {{
 kernel void gate(device const uint *count [[buffer(20)]],
                  device const uint *record [[buffer(21)]],
                  device uint *out [[buffer(22)]],
-                 constant uint4 &at [[buffer(23)]]) {{
+                 constant uint4 &at [[buffer(23)]],
+                 constant ulong2 &index_bound [[buffer(24)]]) {{
     bool run = at.z == 0u || at.x < count[0];
     if (at.w == 2u) {{
         uint g[3] = {{ record[0], record[1], record[2] }};
@@ -3163,16 +3173,28 @@ kernel void gate(device const uint *count [[buffer(20)]],
         out[2] = 0u;
         out[3] = run ? record[2] / 3u : 0u;
     }} else if (run && at.y >= 2u) {{
-        // A draw's first word is its vertex (or index) count, the second its instance count.
+        // A draw's first word is its vertex (or index) count, the second its instance count. A
+        // count past its cap is garbage (a float's bits, an address, a record its writer never
+        // wrote) and runs nothing, as the dispatch branch drops such a record; one within the caps
+        // whose product is past MAX_DRAW runs clamped, with fewer instances.
         uint vertices = record[0];
-        uint instances = min(record[1], MAX_INSTANCES);
-        if (ulong(vertices) * ulong(instances) > MAX_DRAW) {{
-            vertices = min(vertices, uint(MAX_DRAW));
-            uint room = uint(MAX_DRAW / ulong(vertices == 0u ? 1u : vertices));
-            instances = min(instances, room);
+        uint instances = record[1];
+        if (ulong(vertices) > MAX_DRAW || ulong(instances) > ulong(MAX_INSTANCES)) {{
+            out[0] = 0u;
+            out[1] = 0u;
+        }} else if (index_bound.y != 0ul && ulong(record[2]) + ulong(vertices) > index_bound.x) {{
+            // The record's start index counts from the bound index buffer's view: past its end the
+            // GPU would read memory that is not there.
+            out[0] = 0u;
+            out[1] = 0u;
+        }} else {{
+            if (ulong(vertices) * ulong(instances) > MAX_DRAW) {{
+                uint room = uint(MAX_DRAW / ulong(vertices == 0u ? 1u : vertices));
+                instances = min(instances, room);
+            }}
+            out[0] = vertices;
+            out[1] = instances;
         }}
-        out[0] = vertices;
-        out[1] = instances;
     }}
 }}
 "#
@@ -3202,10 +3224,12 @@ impl Metal {
     }
 
     /// What the indirect record at `title` asks, as title memory holds it while its gate is
-    /// encoded: a count past a cap is logged (the gate clamps it), so a garbage record names itself
-    /// even without `VICTORY_TRACE_GPU_FAILS`. The GPU may rewrite the record before it runs; the
-    /// gate's clamp holds then too, and tracing (`gated_args`) names what ran.
-    fn note_clamped_record(&self, kind: u32, words: u32, title: *const u8) {
+    /// encoded: a count past a cap is logged (the gate runs it as nothing), so a garbage record
+    /// names itself even without `VICTORY_TRACE_GPU_FAILS`. `index_bound`: the indices an indexed
+    /// draw's bound index buffer holds from the record's start, `None` for a draw that reads none.
+    /// The GPU may rewrite the record before it runs; the gate's rule holds then too, and tracing
+    /// (`gated_args`) names what ran.
+    fn note_clamped_record(&self, kind: u32, words: u32, title: *const u8, index_bound: Option<u64>) {
         if words < 2 || title.is_null() {
             return;
         }
@@ -3232,30 +3256,31 @@ impl Metal {
                 // garbage and runs nothing; a larger product within it runs clamped.
                 let sane = asked.iter().all(|&g| g as u64 <= MAX_GROUPS_PER_DIMENSION);
                 let ran = if sane { clamp_dispatch_groups(asked) } else { [0; 3] };
-                (
-                    "indirect dispatch",
-                    asked.map(|n| n as u64),
-                    ran.map(|n| n as u64),
-                    !sane,
-                )
+                let (asked, ran) = (asked.map(|n| n as u64), ran.map(|n| n as u64));
+                ("indirect dispatch", asked, ran, asked != ran)
             }
             1 => {
                 let rects = w[0] / 3;
                 let room = (MAX_DRAW_COUNTS / 4) as u32;
+                let ran = [u64::from(rects.min(room)) * 4, u64::from(rects.min(room)), 0];
                 (
                     "indirect rectangle-list draw",
                     [u64::from(w[0]), u64::from(w[1]), 0],
-                    [u64::from(rects.min(room)) * 4, u64::from(rects.min(room)), 0],
+                    ran,
                     rects > room,
                 )
             }
             _ => {
+                // The gate's rule again: a count past its cap runs nothing, and so does an index
+                // range past the bound index buffer; a product past the cap runs clamped.
                 let (a, b) = clamp_draw_counts(w[0], w[1]);
+                let past_the_view = index_bound.is_some_and(|room| u64::from(w[2]) + u64::from(w[0]) > room);
+                let ran = if past_the_view { (0, 0) } else { (a, b) };
                 (
                     "indirect draw",
                     [u64::from(w[0]), u64::from(w[1]), 0],
-                    [u64::from(a), u64::from(b), 0],
-                    (a, b) != (w[0], w[1]),
+                    [u64::from(ran.0), u64::from(ran.1), 0],
+                    ran != (w[0], w[1]),
                 )
             }
         };
@@ -3266,20 +3291,33 @@ impl Metal {
         let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
         if seen.iter().filter(|s| **s == what).count() < 4 {
             seen.push(what);
+            // "Runs nothing" only where that is what the gate does.
+            let nothing = (asked[0] != 0 && ran[0] == 0) || (asked[1] != 0 && ran[1] == 0);
+            // A draw record holding a float's bits is the usual garbage: name them (`None` for a
+            // dispatch's group counts, which are counts whatever they hold).
+            let floats = (kind != 2).then(|| [f32::from_bits(w[0]), f32::from_bits(w[1])]);
             tracing::warn!(
                 what,
                 record = format_args!("{title:p}"),
                 ?asked,
                 ?ran,
-                "metal: an indirect record past the cap is garbage and runs nothing"
+                ?floats,
+                "{}",
+                if nothing {
+                    "metal: an indirect record past the cap is garbage and runs nothing"
+                } else {
+                    "metal: an indirect record past the cap is clamped before it runs"
+                }
             );
         }
     }
 
     /// Encodes the gate of one counted (`count`: buffer, address, index), rectangle-list (`kind` 1)
     /// or dispatch or mesh dispatch (`kind` 2) record (`words` long at `record`) into `e`; returns the
-    /// buffer the indirect command reads instead of the record. Tracked by Metal (unlike the
-    /// title's pools), so whatever reads it later in the command buffer waits for the write.
+    /// buffer the indirect command reads instead of the record. `index_bound`: the indices the draw's
+    /// bound index buffer holds from its start, `None` when it reads none (see the kernel's slot 24).
+    /// Tracked by Metal (unlike the title's pools), so whatever reads it later in the command buffer
+    /// waits for the write.
     /// shortcut: one gate dispatch and one small buffer per record; gate all the records of one
     /// `ExecuteIndirect` in a single dispatch if a large `MaxCommandCount` shows up in profiles.
     fn encode_gate(
@@ -3289,6 +3327,7 @@ impl Metal {
         (record, title): (&Buffer, *const u8),
         words: u32,
         kind: u32,
+        index_bound: Option<u64>,
         set_on_queue: bool,
     ) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, String> {
         let out = self
@@ -3303,7 +3342,7 @@ impl Metal {
         let counted = u32::from(count.is_some());
         // Without a count, slot 20 is bound to the record (not read).
         let (count, at, index) = count.unwrap_or((record, title, 0));
-        self.note_clamped_record(kind, words, title);
+        self.note_clamped_record(kind, words, title, index_bound);
         for b in [count, record] {
             if self.names(b, set_on_queue) {
                 e.useResource_usage(ProtocolObject::from_ref(&*b.buf), MTLResourceUsage::Read);
@@ -3327,6 +3366,12 @@ impl Metal {
                 NonNull::new(args.as_ptr().cast_mut().cast()).unwrap(),
                 16,
                 23,
+            );
+            let bound = [index_bound.unwrap_or(0), u64::from(index_bound.is_some())];
+            e.setBytes_length_atIndex(
+                NonNull::new(bound.as_ptr().cast_mut().cast()).unwrap(),
+                16,
+                24,
             );
         }
         e.dispatchThreadgroups_threadsPerThreadgroup(size([1, 1, 1]), size([1, 1, 1]));
@@ -3387,7 +3432,7 @@ impl Metal {
             let gated = match d.indirect {
                 // An open encoder left behind makes Metal abort at the next pass's encoder.
                 Some(record) => Some(
-                    self.encode_gate(&e, d.count, record, 3, 2, set_on_queue)
+                    self.encode_gate(&e, d.count, record, 3, 2, None, set_on_queue)
                         .inspect_err(|_| e.endEncoding())?,
                 ),
                 None => None,
@@ -3630,9 +3675,20 @@ impl Metal {
                     DrawCall::Mesh { .. } => 2,
                     _ => 0,
                 };
+                // An indexed record's start index counts from the bound index buffer's view: the
+                // gate keeps it inside what the buffer holds, so a garbage start index reads
+                // nothing instead of memory past the buffer (the GPU faulted there).
+                let index_bound = match (d.call, d.index_buffer) {
+                    (DrawCall::Indexed { wide, .. }, Some((b, at))) => {
+                        let bytes = b.bytes_from(at);
+                        let stride = if wide { 4 } else { 2 };
+                        (bytes > 0).then(|| bytes as u64 / stride)
+                    }
+                    _ => None,
+                };
                 gates.push(match d.indirect {
                     Some(record) if gated(d) => {
-                        let g = self.encode_gate(&c, d.count, record, words, kind, set_on_queue).inspect_err(|_| c.endEncoding())?;
+                        let g = self.encode_gate(&c, d.count, record, words, kind, index_bound, set_on_queue).inspect_err(|_| c.endEncoding())?;
                         if self.trace_fails {
                             let name = format!("{} {}", if kind == 2 { "mesh draw" } else { "draw" }, gates.len());
                             self.trace_args.borrow_mut().push((name, g.contents().as_ptr() as usize, if kind == 2 { 6 } else { words as usize }));
@@ -5327,14 +5383,18 @@ mod gate_tests {
         assert!(super::gate_source_for(true).contains("g[1] = max(g[1], 1u)"));
     }
 
-    use super::{ComputeBackend, Metal, NonNull, MAX_DISPATCH_GROUPS, MAX_DRAW_COUNTS, gate_source, size};
+    use super::{
+        ComputeBackend, Metal, NonNull, MAX_DISPATCH_GROUPS, MAX_DRAW_COUNTS, MAX_DRAW_INSTANCES,
+        gate_source, size,
+    };
     use objc2_metal::{
         MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLComputeCommandEncoder, MTLDevice,
         MTLResourceOptions,
     };
 
     /// Runs the gate kernel on one record; `out` is what the indirect command would read (plus,
-    /// for a dispatch or mesh dispatch, the three words the record asked for).
+    /// for a dispatch or mesh dispatch, the three words the record asked for). `index_bound`: the
+    /// indices an indexed draw's bound index buffer holds, `None` for a draw that reads none.
     fn gate(
         m: &Metal,
         kind: u32,
@@ -5343,6 +5403,20 @@ mod gate_tests {
         counted: bool,
         count: u32,
         index: u32,
+    ) -> Vec<u32> {
+        gate_bounded(m, kind, words, record, counted, count, index, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gate_bounded(
+        m: &Metal,
+        kind: u32,
+        words: u32,
+        record: [u32; 5],
+        counted: bool,
+        count: u32,
+        index: u32,
+        index_bound: Option<u64>,
     ) -> Vec<u32> {
         let shared = MTLResourceOptions::StorageModeShared;
         let rec = m.dev.newBufferWithLength_options(20, shared).unwrap();
@@ -5365,9 +5439,11 @@ mod gate_tests {
             e.setBuffer_offset_atIndex(Some(&out), 0, 22);
         }
         let args = [index, words, u32::from(counted), kind];
-        // SAFETY: copies `args` before returning.
+        let bound = [index_bound.unwrap_or(0), u64::from(index_bound.is_some())];
+        // SAFETY: copies `args` and `bound` before returning.
         unsafe {
             e.setBytes_length_atIndex(NonNull::new(args.as_ptr().cast_mut().cast()).unwrap(), 16, 23);
+            e.setBytes_length_atIndex(NonNull::new(bound.as_ptr().cast_mut().cast()).unwrap(), 16, 24);
         }
         e.dispatchThreadgroups_threadsPerThreadgroup(size([1, 1, 1]), size([1, 1, 1]));
         e.endEncoding();
@@ -5383,13 +5459,16 @@ mod gate_tests {
         let source = gate_source();
         assert!(source.contains(&format!("MAX_GROUPS = {MAX_DISPATCH_GROUPS}ul")));
         assert!(source.contains(&format!("MAX_DRAW = {MAX_DRAW_COUNTS}ul")));
+        assert!(source.contains(&format!("MAX_INSTANCES = {MAX_DRAW_INSTANCES}u")));
+        assert!(source.contains("buffer(24)"), "the gate takes the index buffer's bound");
         let m = Metal::new().unwrap();
         assert!(m.gate_pipeline().is_ok(), "the gate's Metal source compiles");
     }
 
     /// The gate itself: a garbage dispatch record (counts past the caps) runs nothing, while what
-    /// the title can mean runs as it asks, and a garbage draw record a bounded count of vertices.
-    /// A counted record at or past the count still runs nothing.
+    /// the title can mean runs as it asks, and a garbage draw record runs nothing too (see
+    /// [`a_draw_record_past_a_cap_runs_nothing`]). A counted record at or past the count still runs
+    /// nothing.
     #[test]
     fn the_gate_drops_a_garbage_record() {
         let m = Metal::new().unwrap();
@@ -5410,6 +5489,51 @@ mod gate_tests {
         assert_eq!(out[2], 9, "the first index is not a count");
         let out = gate(&m, 2, 3, [4, 1, 1, 0, 0], true, 1, 1);
         assert_eq!(&out[..3], &[0, 0, 0], "record 1 is not below a count of 1");
+    }
+
+    /// A draw record with a count past its cap runs nothing at all: the records two runs of this
+    /// branch found held the bits of two floats and ran 4,194,304 clamped vertices, and the GPU
+    /// faulted a moment later. Within both caps a record runs as it asks, or clamped when only its
+    /// product is past the cap.
+    #[test]
+    fn a_draw_record_past_a_cap_runs_nothing() {
+        let m = Metal::new().unwrap();
+        for record in [[3_220_697_921u32, 1_057_576_440, 0, 0, 0], [1_084_314_628, 1_083_198_468, 0, 0, 0]] {
+            let out = gate(&m, 0, 4, record, false, 0, 0);
+            assert_eq!(&out[..2], &[0, 0], "{record:?} is garbage and runs nothing");
+            assert_eq!(out[2], 0, "{record:?}: the record itself is unchanged past its counts");
+        }
+        // One count past its own cap is enough, either of them.
+        let out = gate(&m, 0, 4, [1 << 22 | 1, 1, 0, 0, 0], false, 0, 0);
+        assert_eq!(&out[..2], &[0, 0], "a vertex count past the cap");
+        let out = gate(&m, 0, 4, [36, 1 << 16 | 1, 0, 0, 0], false, 0, 0);
+        assert_eq!(&out[..2], &[0, 0], "an instance count past the cap");
+        // Within both caps: as it asks.
+        let out = gate(&m, 0, 4, [36, 1_024, 5, 0, 0], false, 0, 0);
+        assert_eq!(&out[..2], &[36, 1_024], "a sane record runs as it asks");
+        assert_eq!(out[2], 5);
+        // Within both caps, past the cap in all: clamped, with fewer instances.
+        let (count, instances) = super::clamp_draw_counts(1_000, 8_000);
+        let out = gate(&m, 0, 4, [1_000, 8_000, 3, 0, 0], false, 0, 0);
+        assert_eq!(&out[..2], &[count, instances], "a product past the cap runs clamped");
+        assert_eq!(instances, 4_194);
+    }
+
+    /// An indexed record's start index counts from the bound index buffer's view: past its end the
+    /// GPU reads memory that is not there, so the gate runs the record as nothing instead.
+    #[test]
+    fn an_indexed_record_past_its_index_buffer_runs_nothing() {
+        let m = Metal::new().unwrap();
+        // 100 indices from the view's start: start 90 + 10 of them sit inside it, 91 + 10 do not.
+        let out = gate_bounded(&m, 0, 5, [10, 1, 90, 0, 0], false, 0, 0, Some(100));
+        assert_eq!(&out[..2], &[10, 1], "the last ten indices of the view are inside it");
+        let out = gate_bounded(&m, 0, 5, [10, 1, 91, 0, 0], false, 0, 0, Some(100));
+        assert_eq!(&out[..2], &[0, 0], "one index past the view runs nothing");
+        let out = gate_bounded(&m, 0, 5, [0xAE88_6FFD, 1, 0, 0, 0], false, 0, 0, Some(1 << 20));
+        assert_eq!(&out[..2], &[0, 0], "a start index as large as an address runs nothing");
+        // A draw that reads no index buffer is not bounded by one.
+        let out = gate_bounded(&m, 0, 4, [36, 1, 0xAE88_6FFD, 0, 0], false, 0, 0, None);
+        assert_eq!(&out[..2], &[36, 1], "an array draw has no index buffer to run past");
     }
 }
 

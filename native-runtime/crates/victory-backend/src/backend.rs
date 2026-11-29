@@ -102,11 +102,13 @@ pub struct Submission<'a, B: ComputeBackend + ?Sized> {
 pub const MAX_DISPATCH_GROUPS: u64 = 1 << 18;
 
 /// The most vertices or indices one draw may run in all its instances, together. The title's own
-/// draws are far below it; a record read from garbage asks for billions and hangs the GPU.
+/// draws are far below it; a record read from garbage asks for billions (or for the bits of a
+/// float, which are as many), and one past this runs nothing at all ([`clamp_draw_counts`]).
 pub const MAX_DRAW_COUNTS: u64 = 1 << 22;
 
 /// The most instances one draw may run. A full-screen draw with millions of instances is as
-/// unbounded as billions of vertices; the title's instanced draws are far below this.
+/// unbounded as billions of vertices; the title's instanced draws are far below this, and a draw
+/// past it runs nothing ([`clamp_draw_counts`]).
 pub const MAX_DRAW_INSTANCES: u64 = 1 << 16;
 
 /// The most groups one dimension of a dispatch may name (D3D12's `Dispatch` limit).
@@ -138,14 +140,17 @@ pub fn clamp_dispatch_groups(mut groups: [usize; 3]) -> [usize; 3] {
     groups
 }
 
-/// `(count, instances)` clamped so `count` is at most [`MAX_DRAW_COUNTS`], `instances` at most
-/// [`MAX_DRAW_INSTANCES`], and their product at most [`MAX_DRAW_COUNTS`]. Zero stays zero (an
-/// empty draw).
+/// `(count, instances)` as a draw runs them. A count past [`MAX_DRAW_COUNTS`], or an instance count
+/// past [`MAX_DRAW_INSTANCES`], is garbage -- not a count the title can mean, as a dispatch record
+/// with a dimension past D3D12's limit is -- and `(0, 0)` **runs nothing**: clamping one ran
+/// 4,194,304 vertices of a record holding two floats and faulted the GPU a moment later. Within
+/// both caps, a product past [`MAX_DRAW_COUNTS`] is clamped (fewer instances), and zero stays zero.
 pub fn clamp_draw_counts(count: u32, instances: u32) -> (u32, u32) {
     let max = u32::try_from(MAX_DRAW_COUNTS).unwrap_or(u32::MAX);
     let max_instances = u32::try_from(MAX_DRAW_INSTANCES).unwrap_or(u32::MAX);
-    let count = count.min(max);
-    let instances = instances.min(max_instances);
+    if count > max || instances > max_instances {
+        return (0, 0);
+    }
     if count == 0 || instances == 0 {
         return (count, instances);
     }
@@ -253,26 +258,37 @@ mod tests {
     }
 
     #[test]
-    fn a_draw_past_the_cap_is_clamped() {
+    fn a_draw_with_a_count_past_a_cap_runs_nothing() {
+        // The record a run of this branch found 167 s in: `[3220697921, 1057576440, 0]`, the bits
+        // of two floats (0xBFF..., 0x3F0A...), not a draw's counts. It ran 4,194,304 vertices and
+        // faulted the GPU a second later.
+        assert_eq!(clamp_draw_counts(3_220_697_921, 1_057_576_440), (0, 0));
+        // Either count alone, one past its cap.
+        assert_eq!(clamp_draw_counts(MAX_DRAW_COUNTS as u32 + 1, 1), (0, 0));
+        assert_eq!(clamp_draw_counts(36, MAX_DRAW_INSTANCES as u32 + 1), (0, 0));
+        assert_eq!(clamp_draw_counts(0, u32::MAX), (0, 0), "an empty draw runs nothing either way");
+    }
+
+    #[test]
+    fn a_draw_within_both_caps_is_unchanged() {
         assert_eq!(clamp_draw_counts(3, 4), (3, 4));
         assert_eq!(
-            clamp_draw_counts(0, u32::MAX),
-            (0, MAX_DRAW_INSTANCES as u32),
-            "an empty draw stays empty; its instance count is still capped"
+            clamp_draw_counts(MAX_DRAW_COUNTS as u32, 1),
+            (MAX_DRAW_COUNTS as u32, 1)
         );
-        // A full-screen draw with millions of instances is clamped too.
         assert_eq!(
-            clamp_draw_counts(3, u32::MAX),
-            (3, MAX_DRAW_INSTANCES as u32)
+            clamp_draw_counts(1, MAX_DRAW_INSTANCES as u32),
+            (1, MAX_DRAW_INSTANCES as u32)
         );
-        let (count, instances) = clamp_draw_counts(3_190_467_240, 1_051_372_204);
-        assert_eq!(count, MAX_DRAW_COUNTS as u32);
-        assert_eq!(instances, 1);
-        let (count, instances) = clamp_draw_counts(1_000, 1_000_000);
+        assert_eq!(clamp_draw_counts(36, 1), (36, 1));
+    }
+
+    #[test]
+    fn a_draw_whose_product_is_past_the_cap_is_clamped() {
+        // Within both caps one at a time, past the cap in all: drawn, with fewer instances.
+        let (count, instances) = clamp_draw_counts(1_000, 8_000);
         assert_eq!(count, 1_000);
-        assert_eq!(
-            instances,
-            (MAX_DRAW_COUNTS / 1_000).min(MAX_DRAW_INSTANCES) as u32
-        );
+        assert_eq!(instances, (MAX_DRAW_COUNTS / 1_000) as u32);
+        assert_eq!(instances, 4_194);
     }
 }
