@@ -190,17 +190,16 @@ pub(super) fn try_translate_native(
     let c = Container::parse(&empty).expect("container");
     let emit = |st: &structure::Structured| {
         let res = resource::track(&p, &native.layout, native.stage, Some(st)).expect("track");
-        emit_with(&c, native, &p, st, &io, &res, options)
+        victory_shader::emit::emit_with_exchange(&c, native, &p, st, &io, &res, options)
     };
     // As `translate_with` does: a program with a wave vote taken whole that the lowering refuses
-    // for another reason is translated again with the votes as each lane's own bit.
+    // for another reason than the exchange (`per_lane_after`) is translated again with the votes as
+    // each lane's own bit.
     match emit(&st) {
-        Err(victory_shader::ShaderError::Unsupported { what, .. })
-            if what != victory_shader::emit::DIVERGENT_EXCHANGE && !st.votes.is_empty() =>
-        {
-            emit(&structure::per_lane(&p).expect("per_lane"))
+        (r, exchange) if victory_shader::emit::per_lane_after(&r, exchange) && !st.votes.is_empty() => {
+            emit(&structure::per_lane(&p).expect("per_lane")).0
         }
-        r => r,
+        (r, _) => r,
     }
 }
 

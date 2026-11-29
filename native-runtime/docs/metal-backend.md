@@ -1135,7 +1135,11 @@ Kept per lane, as before (counted): a program whose whole votes leave it refused
 joins, descriptors or masks the lowering does not take behind a uniform branch yet, or a vote read in a
 block its branch does not dominate. A wave64 vote that needs the exchange in divergent code is refused
 (`DIVERGENT_EXCHANGE`) or runs in lockstep (groups of one console wave; the cross-lane work's lockstep for
-groups of several takes these too).
+groups of several takes these too). When lockstep then refuses it for a reason of its own (a pair barrier in
+a loop or past the budget), it stays refused: the fallback is only for a fast path refused for another reason
+than the exchange (`emit::per_lane_after`, `emit_with_exchange`). Before, the votes went per lane there and
+needed no exchange: a group of several console waves with a loop and a `vccnz` vote ran the vote's body in
+lanes the console skips (`vote_tests::a_vote_lockstep_refuses_in_a_group_of_waves_is_not_taken_per_lane`).
 
 Measured (kept corpus, 31,597 containers, `-j 3`, `origin/main` against the branch; bound = among the 3,188
 hashes the world runs' logs bind):

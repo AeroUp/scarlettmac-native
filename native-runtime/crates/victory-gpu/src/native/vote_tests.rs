@@ -747,3 +747,30 @@ fn random_programs_match_the_console() {
     eprintln!("ran {ran}, refused {refused:?}");
     assert!(ran as u64 * 4 >= programs() * 3, "most translate: {refused:?}");
 }
+
+#[test]
+fn a_vote_lockstep_refuses_in_a_group_of_waves_is_not_taken_per_lane() {
+    // The smallest program the random generator found: in a group of several console waves, a
+    // loop whose lanes leave apart, then a vote (`vccnz`: lanes from 59 hold the compare, so
+    // the first console wave skips the body) whose body holds another vote. Taken whole, the
+    // votes need the exchange in divergent code, lockstep then refuses the program (a pair
+    // barrier in the loop), and the fallback took the votes as each lane's own bit: lanes 0 to
+    // 58 ran the body, and v4 was twice the console's. Refused or right, never that.
+    let Some(mut g) = Gpu::new() else { return };
+    let p = [
+        Node::Loop { k: 0, add: 3, body: vec![] },
+        Node::Vote {
+            cmp: (CmpOp::Lt, Src::L(58), 0),
+            how: Vote::Vccnz,
+            body: vec![
+                Node::Valu(BinOp::Add, 4, Src::V(6), 6),
+                Node::Vote { cmp: (CmpOp::Lt, Src::L(67), 0), how: Vote::SccAny, body: vec![Node::Store(1, 1)] },
+            ],
+        },
+    ];
+    for threads in [96, 128] {
+        if let Err(why) = g.check(&p, threads, true) {
+            assert!(why.contains("pair barrier") || why.contains("in a loop of a group"), "{threads}: {why}");
+        }
+    }
+}
