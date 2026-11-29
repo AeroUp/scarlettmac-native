@@ -21,6 +21,9 @@ victory-platform.workspace = true
 
 [target.'cfg(all(target_os = "macos", target_arch = "x86_64"))'.dependencies]
 libc = "0.2"
+# The title's C runtime heap (`host_posix::ucrt::heap`): the C API of the allocator the host's own
+# allocations use too, so a block either of them allocated can be freed by either.
+libmimalloc-sys.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
@@ -57,6 +60,8 @@ windows-core = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true
+# `examples/alloc_bench.rs` measures the host's own allocator with the one the app installs.
+mimalloc.workspace = true
 
 [features]
 # Debugging switches (scripted keys and the like).

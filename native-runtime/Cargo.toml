@@ -46,6 +46,11 @@ walkdir = "2.5.1"
 tempfile = "3.27.0"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
+# The allocator on macOS (MIT): the host's own, and the one behind the title's `malloc` (see
+# `victory-hle`'s `host_posix::ucrt::heap`). The two must be the same build of the C library, so
+# `mimalloc` (the Rust global allocator) and `libmimalloc-sys` (its C API) are pinned together.
+mimalloc = "0.1.52"
+libmimalloc-sys = "0.1.49"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

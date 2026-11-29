@@ -28,6 +28,9 @@ tracing.workspace = true
 objc2 = "0.6"
 objc2-foundation = "0.3"
 victory-platform.workspace = true
+# The host's allocator: the same C library the title's `malloc` uses (`main.rs`'s
+# `#[global_allocator]`).
+mimalloc.workspace = true
 
 [features]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,

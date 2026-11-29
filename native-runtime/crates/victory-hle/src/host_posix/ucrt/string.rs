@@ -541,10 +541,10 @@ pub extern "system" fn _strdup(s: *const u8) -> *mut u8 {
     if s.is_null() {
         return std::ptr::null_mut();
     }
-    // SAFETY: a NUL-terminated string; the copy is `malloc`'d for `free`.
+    // SAFETY: a NUL-terminated string; the copy comes from the heap `free` serves.
     unsafe {
         let n = g_len(s) + 1;
-        let p = libc::malloc(n).cast::<u8>();
+        let p = super::heap::malloc(n).cast::<u8>();
         if !p.is_null() {
             std::ptr::copy_nonoverlapping(s, p, n);
         }
@@ -837,10 +837,10 @@ pub extern "system" fn _wcsdup(s: *const u16) -> *mut u16 {
     if s.is_null() {
         return std::ptr::null_mut();
     }
-    // SAFETY: a NUL-terminated string; the copy is `malloc`'d for `free`.
+    // SAFETY: a NUL-terminated string; the copy comes from the heap `free` serves.
     unsafe {
         let n = g_len(s) + 1;
-        let p = libc::malloc(n * 2).cast::<u16>();
+        let p = super::heap::malloc(n * 2).cast::<u16>();
         if !p.is_null() {
             std::ptr::copy_nonoverlapping(s, p, n);
         }
