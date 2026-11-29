@@ -139,20 +139,30 @@ impl Lower<'_> {
 
     /// `x` of console lane `lane` (the low six bits count).
     pub(super) fn wide_read_lane(&mut self, x: V, lane: V) -> Result<V, Why> {
+        self.wide_read_lane_at(self.cur, self.cur_ir, x, lane)
+    }
+
+    /// [`Self::wide_read_lane`] in DXIL block `c` (IR block `ir`).
+    pub(super) fn wide_read_lane_at(
+        &mut self,
+        c: usize,
+        ir: usize,
+        x: V,
+        lane: V,
+    ) -> Result<V, Why> {
         if !self.host32 {
-            return Ok(self.read_lane(x, lane));
+            return Ok(self.read_lane_at(c, x, lane));
         }
-        let c = self.cur;
         let (k31, k32, z) = (self.s.m.i32(31), self.s.m.i32(32), self.s.m.i32(0));
         if !self.halves {
             // A group of 32 lanes or fewer: no thread holds a lane above 31.
             self.s.flags |= flags::WAVE_OPS;
             let low = self.s.m.bin(c, Bin::And, lane, k31);
-            let r = self.read_lane(x, low);
+            let r = self.read_lane_at(c, x, low);
             let there = self.s.m.cmp(c, pred::IULT, lane, k32);
             return Ok(self.s.m.select(c, there, r, z));
         }
-        self.exchange_site(self.cur_ir)?;
+        self.exchange_site(ir)?;
         self.s.flags |= flags::WAVE_OPS;
         let f = self.console_flat();
         let slot = self.xchg_slot(c, f);

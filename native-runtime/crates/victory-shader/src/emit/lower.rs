@@ -3568,6 +3568,261 @@ impl<'a> Lower<'a> {
         Ok((low, high.unwrap_or_else(|| self.s.m.i32(0))))
     }
 
+    /// The number of the join `lo` (phi `i` of IR block `b`, an EXEC skip's join whose edge
+    /// `skip` the skip takes, [`Self::skip_join_edge`]) as the console's one register
+    /// holds it ([`Self::wave_join_number`]). As in [`Self::mask_phi_number`], the join's number
+    /// is cached before its edges are numbered, so a loop that brings it back round reads it.
+    /// An edge that cannot be numbered leaves nothing a later read takes: the edges' phis get
+    /// zeros (nothing reads them but the dead lane read) and the numbers cached on the way are
+    /// dropped, so the read is refused as before and the program, if nothing needs it, is what
+    /// it was but for that lane read.
+    fn skip_join_number(
+        &mut self,
+        lo: Value,
+        b: usize,
+        i: usize,
+        skip: usize,
+    ) -> Result<(V, V), Why> {
+        const HIGH: Why =
+            "a lane mask holding lanes elsewhere read as data: a high dword not written by one";
+        let p = self.x.p;
+        let preds = p.blocks[b].preds.clone();
+        let args = p.blocks[b].phis[i].args.clone();
+        let high = self.pair_high(lo);
+        let hi_args = match high {
+            Some(h) => {
+                let &(hb, hi) = self
+                    .phi_at
+                    .get(&h)
+                    .filter(|&&(hb, _)| hb == b)
+                    .ok_or(HIGH)?;
+                Some(p.blocks[hb].phis[hi].args.clone())
+            }
+            None => None,
+        };
+        let blk = self.block[b].ok_or("an unreachable join")?;
+        let mut tails = Vec::with_capacity(preds.len());
+        for &q in &preds {
+            let qb = self.tail[q].ok_or("a lane mask written after its use")?;
+            tails.push(self.edges.get(&(q, b)).copied().unwrap_or(qb));
+        }
+        if self.halves {
+            self.exchange_site(b)?;
+        }
+        let ty = self.s.t.i32;
+        let low = self.s.m.phi(blk, ty);
+        let high = high.map(|_| self.s.m.phi(blk, ty));
+        let joined = self.wave_join_number(b, skip, &tails, low, high)?;
+        let cached: Set<Value> = self
+            .ballots
+            .keys()
+            .chain(self.half_ballots.keys())
+            .copied()
+            .collect();
+        self.ballots.insert(lo, joined);
+        let number = |l: &mut Self, v: Value| -> Result<V, Why> {
+            if l.x.st.masks.contains_key(&v) || l.x.st.highs.contains_key(&v) {
+                l.mask_dword(v)
+            } else {
+                l.number_of_data(v)
+            }
+        };
+        let mut low_in = Vec::with_capacity(preds.len());
+        let mut high_in = Vec::with_capacity(preds.len());
+        let made = (|| -> Result<(), Why> {
+            for (n, &q) in preds.iter().enumerate() {
+                // No lane takes this edge (the lane algebra proves none): any number will do.
+                let (x, y) = if self.never_taken(q, b) {
+                    (self.s.m.i32(0), self.s.m.i32(0))
+                } else {
+                    let x = number(self, args[n])?;
+                    let y = match &hi_args {
+                        Some(hi_args) => number(self, hi_args[n])?,
+                        None => self.s.m.i32(0),
+                    };
+                    (x, y)
+                };
+                low_in.push((x, tails[n]));
+                high_in.push((y, tails[n]));
+            }
+            Ok(())
+        })();
+        if made.is_err() {
+            let z = self.s.m.i32(0);
+            low_in = tails.iter().map(|&qb| (z, qb)).collect();
+            high_in.clone_from(&low_in);
+            self.ballots.retain(|v, _| cached.contains(v));
+            self.half_ballots.retain(|v, _| cached.contains(v));
+        }
+        self.s.m.set_phi(low, low_in);
+        if let Some(high) = high {
+            self.s.m.set_phi(high, high_in);
+        }
+        made?;
+        Ok(joined)
+    }
+
+    /// The edge of join `b` that an EXEC skip takes, where every other edge into `b` leaves the
+    /// region that skip jumps over: the skip is a branch on whether EXEC is empty
+    /// (`s_cbranch_execz` to `b`, or `s_cbranch_execnz` past it), and the region is what the
+    /// lanes it sends on reach before `b`, with no other way in, no end, and no way out but to
+    /// `b`: a jump, or a branch on a value the same in every lane (a uniform early exit).
+    ///
+    /// The console wave enters the region exactly when one of its lanes does (EXEC is the
+    /// lanes going on), runs it with its one program counter, and so reaches `b` along an edge
+    /// out of the region, with the register as that path left it; when no lane enters, it
+    /// reaches `b` by the skip, with the register as it was there. The lanes in the region
+    /// leave it along the wave's own edge (only uniform branches leave it early), so the
+    /// register at `b` is what a lane arriving from the region holds whenever there is one,
+    /// else what the skip brings, whichever edge a lane took. (Not a guess: the branch and the
+    /// region's exits are the console's own control flow, and a lane in EXEC is a lane the
+    /// structure has reach the block.)
+    fn skip_join_edge(&self, b: usize) -> Result<usize, Why> {
+        const SHAPE: Why = "a register joining a lane mask and data, read as data: at a per-lane \
+                            join that is not an EXEC skip's";
+        const LANES: Why = "a register joining a lane mask and data, read as data: without the \
+                            console's lanes";
+        if self.mask_data != MaskData::Console || !self.console_lanes {
+            return Err(LANES);
+        }
+        let (p, st) = (self.x.p, self.x.st);
+        let preds = &p.blocks[b].preds;
+        let distinct = preds.iter().collect::<Set<_>>().len() == preds.len();
+        if preds.len() < 2
+            || !distinct
+            || preds
+                .iter()
+                .any(|&q| self.block[q].is_none() || self.rpo[q] >= self.rpo[b])
+        {
+            return Err(SHAPE);
+        }
+        // Every way out of block `q`, as the console's program counter and as a lane go; the
+        // two agree on a branch's targets.
+        let succs = |q: usize| -> Option<Vec<usize>> {
+            match (p.blocks[q].exit, st.exits[q]) {
+                (Exit::Jump(t), LaneExit::Jump(u)) => Some(vec![t, u]),
+                (Exit::Branch { taken, not_taken }, LaneExit::Jump(u))
+                    if u == taken || u == not_taken =>
+                {
+                    Some(vec![taken, not_taken])
+                }
+                (
+                    Exit::Branch { taken, not_taken },
+                    LaneExit::Branch {
+                        taken: u,
+                        not_taken: v,
+                        ..
+                    },
+                ) if (u, v) == (taken, not_taken) => Some(vec![taken, not_taken]),
+                _ => None,
+            }
+        };
+        // On a 32-lane host an SCC from a `v_readfirstlane` may differ between the halves.
+        let split = if self.host32 {
+            split_scc(p, &Set::default())
+        } else {
+            Set::default()
+        };
+        let uniform = |q: usize| self.uniform_edge(q, &|scc| !split.contains(&scc));
+        for (skip, &qs) in preds.iter().enumerate() {
+            let Exit::Branch { taken, not_taken } = p.blocks[qs].exit else {
+                continue;
+            };
+            let entry = match p.blocks[qs].insts.last().map(Inst::name) {
+                Some("s_cbranch_execz") if taken == b && not_taken != b => not_taken,
+                Some("s_cbranch_execnz") if not_taken == b && taken != b => taken,
+                _ => continue,
+            };
+            if !matches!(st.exits[qs], LaneExit::Branch { taken: t, not_taken: n, .. }
+                if t == taken && n == not_taken)
+            {
+                continue;
+            }
+            // The region: what `entry` reaches before `b`.
+            let mut region = Set::default();
+            let mut work = vec![entry];
+            let mut closed = true;
+            while let Some(x) = work.pop() {
+                if x == b || !region.insert(x) {
+                    continue;
+                }
+                match succs(x) {
+                    Some(next) if x != qs => work.extend(next),
+                    _ => {
+                        closed = false;
+                        break;
+                    }
+                }
+            }
+            let closed = closed
+                && preds
+                    .iter()
+                    .enumerate()
+                    .all(|(n, q)| n == skip || region.contains(q) && uniform(*q))
+                && region.iter().all(|&x| {
+                    p.blocks[x]
+                        .preds
+                        .iter()
+                        .all(|q| region.contains(q) || *q == qs && x == entry)
+                });
+            if closed {
+                return Ok(skip);
+            }
+        }
+        Err(SHAPE)
+    }
+
+    /// The console's register at the EXEC skip join `b` ([`Self::skip_join_edge`]) whose edges'
+    /// numbers the phis `low` and `high` take: a lane from the region keeps its own; a lane of
+    /// edge `skip` reads the first lane's from the region where one arrived, its own otherwise.
+    /// Made at the top of `b`, which every lane of the wave arriving there runs together (as
+    /// ballots in a mask's block are).
+    fn wave_join_number(
+        &mut self,
+        b: usize,
+        skip: usize,
+        tails: &[usize],
+        low: V,
+        high: Option<V>,
+    ) -> Result<(V, V), Why> {
+        let blk = self.block[b].ok_or("an unreachable join")?;
+        let i1 = self.s.t.i1;
+        let flag = self.s.m.phi(blk, i1);
+        let incoming = tails
+            .iter()
+            .enumerate()
+            .map(|(n, &qb)| (self.s.m.bool(n != skip), qb))
+            .collect();
+        self.s.m.set_phi(flag, incoming);
+        let (x, y) = self.wide_ballot(blk, b, flag)?;
+        let i32t = self.s.t.i32;
+        let (z, k32) = (self.s.m.i32(0), self.s.m.i32(32));
+        let any = self.s.m.bin(blk, Bin::Or, x, y);
+        let any = self.s.m.cmp(blk, pred::NE, any, z);
+        let fx = self
+            .s
+            .op(blk, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[x]);
+        let fy = self
+            .s
+            .op(blk, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[y]);
+        let fy = self.s.m.bin(blk, Bin::Add, fy, k32);
+        let in_low = self.s.m.cmp(blk, pred::NE, x, z);
+        let first = self.s.m.select(blk, in_low, fx, fy);
+        let t = self.s.m.bool(true);
+        let skipped = self.s.m.bin(blk, Bin::Xor, flag, t);
+        let take = self.s.m.bin(blk, Bin::And, skipped, any);
+        let lo = self.wide_read_lane_at(blk, b, low, first)?;
+        let lo = self.s.m.select(blk, take, lo, low);
+        let hi = match high {
+            Some(h) => {
+                let r = self.wide_read_lane_at(blk, b, h, first)?;
+                self.s.m.select(blk, take, r, h)
+            }
+            None => z,
+        };
+        Ok((lo, hi))
+    }
+
     /// Both dwords of a mask holding lanes that do not reach the block
     /// writing it (a complement, a copy made where EXEC is not known), so
     /// no ballot there gives it: with console lanes, the scalar operation
@@ -3599,7 +3854,8 @@ impl<'a> Lower<'a> {
             // A join of masks and data is numbered per edge only where every lane sees the
             // same edge (a uniform join) or no lane reads the data edges (an EXEC skip), as
             // for a mask's bits: elsewhere the console's one register and the lane's own path
-            // differ (a per-lane loop).
+            // differ. At the join of an EXEC skip over a region it is the wave's register
+            // ([`Self::skip_join_edge`]); elsewhere (a per-lane loop) it is refused.
             let args = &p.blocks[b].phis[i].args;
             let mixed = args.iter().any(|&a| {
                 !self.x.st.masks.contains_key(&a) && !self.x.st.highs.contains_key(&a)
@@ -3614,7 +3870,10 @@ impl<'a> Lower<'a> {
                             .is_none_or(|&q| self.block[q].is_none() || self.uniform_edge(q, &any_scc))
                 });
                 if !uniform {
-                    return Err("a register joining a lane mask and data, read as data");
+                    // An EXEC skip over a region: the wave's register is what the region leaves
+                    // if any lane ran it, else what the skip brings.
+                    let skip = self.skip_join_edge(b)?;
+                    return self.skip_join_number(lo, b, i, skip);
                 }
             }
             return self.mask_phi_number(lo, b, i);
@@ -5787,8 +6046,12 @@ impl<'a> Lower<'a> {
     }
 
     fn read_lane(&mut self, x: V, lane: V) -> V {
+        self.read_lane_at(self.cur, x, lane)
+    }
+
+    fn read_lane_at(&mut self, at: usize, x: V, lane: V) -> V {
         self.s.op(
-            self.cur,
+            at,
             "waveReadLaneAt.i32",
             Attr::NoUnwind,
             self.s.t.i32,
@@ -17850,7 +18113,7 @@ mod tests {
         let Err(crate::ShaderError::Unsupported { what, .. }) = lowers(&words, 1 << 7) else {
             panic!("a per-lane loop's mask join translated");
         };
-        assert!(what.contains("lane mask"), "{what}");
+        assert!(what.contains("at a per-lane join that is not an EXEC skip's"), "{what}");
         // Leaving on a uniform condition instead: the mask's number.
         words[5] = 0xBF0A_8207; // s_cmp_lt_u32 s7, 2
         words[6] = 0xBF80_0000; // s_nop 0
