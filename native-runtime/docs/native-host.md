@@ -1043,8 +1043,8 @@ Lockstep makes control flow uniform across the group because the group is one co
 * **Done another way (29 November).** No predication: lockstep now runs groups of several console
   waves too, each console wave on its own program counter, and the exchanges' barriers become
   barriers between the two host waves of one console wave (a count in group-shared memory), so no
-  group-wide uniformity is needed. Not in loops (`PAIR_LOOP`: seconds of barriers):
-  `ab95b63f73b77253` is refused; `docs/metal-backend.md`, "Cross-lane operations in divergent code, groups of several
+  group-wide uniformity is needed. Not in loops nor past 32 (`PAIR_LOOP`, `PAIR_MANY`):
+  none of them runs; `docs/metal-backend.md`, "Cross-lane operations in divergent code, groups of several
   console waves". The test above is now
   `divergent_readlane_in_groups_of_several_waves_runs_in_lockstep`.
 

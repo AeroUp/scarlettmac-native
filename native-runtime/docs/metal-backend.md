@@ -1060,6 +1060,41 @@ barriers counted), and the random programs, which now check the probe too and ac
 of a program with a loop in a group of several waves; `victory-shader`:
 `gfx_refusal_tests::a_lane_read_in_a_loop_of_a_group_of_several_waves_is_refused`.
 
+**A cheaper wait and a budget (29 November, second A/B).** With loops refused the game still had slow
+command buffers (8 of 5 to 8 s with GPU timeouts in one 480 s run, 6 of 3.4 s in another; `main` 0 in
+three), holding `e2a55bc9fd02a4ef`, `6b9a7a8c152de2d7` and `eee76bf6265f33bb`, which have no loop.
+Measured: loop-free lane reads in an arm every thread takes (`ReadLane` chains, two pair barriers each),
+2,000 groups of 256 threads, M4 Max, best of three:
+
+| Pair barriers | Every thread adds and polls | First lane of each host wave | One console wave a group (group barriers) | 256 threads, no divergence (group barriers) |
+|---|---|---|---|---|
+| 16 | 2.6 to 2.9 ms | 0.8 to 0.9 ms | 0.3 to 0.6 ms | 0.3 to 0.6 ms |
+| 64 | 3.5 to 7.4 ms | 1.2 ms | 0.3 to 0.6 ms | 0.3 to 0.6 ms |
+| 256 | 10.4 to 14.8 ms | 1.5 to 3.2 ms | 0.3 to 0.7 ms | 0.4 to 0.9 ms |
+| 1,024 | 27.4 ms | 4.5 to 4.8 ms | 0.8 to 0.9 ms | 1.5 to 1.6 ms |
+
+A wait took 1.0 to 1.3 polls on average (with the probe's fourth dword, the sum of tries), the longest
+up to 25,000. So the cost was the atomics themselves, 64 adds and 64 polls on one address per barrier,
+not a starved partner. The wait is now the host wave's first lane's alone (`pair_barrier`): it adds the
+wave's thread count (a ballot's bit count) and polls; the other lanes wait for it where the branch ends;
+the count's arithmetic is unchanged. That is a sixth of the cost at 1,024 barriers. Correct over the
+same tests: the random programs (1,000 of each kind) match the console's waves and no wait gave up.
+
+These measurements do not account for seconds: `e2a55bc9fd02a4ef` has 344 pair barriers, `eee76bf6265f33bb`
+48 (the earlier count of 1,376 counted every pass of the lowering's retries). Guess: something of the
+real programs (their size, long memory waits between barriers, other work on the GPU) multiplies it, and
+the barrier count is what they share. So a program of several console waves in lockstep may have at most
+32 pair barriers (`PAIR_BUDGET`; past it "... more than lockstep's budget of pair barriers",
+`PAIR_MANY`): 2,000 groups cost about 1 ms there with the cheaper wait. The 15 programs that translated
+had 42 to 354 (`bda8690d6d3c62fd` 42, `22bac47e3a8446f9` and `eee76bf6265f33bb` 48, `00fc302d8e70d1b6`
+and `67a13ba4cde171c6` 74, `61a6c35cf9a06a5a` 84, `3eb987c47ade66bb` 98, `7675b795738af176` and
+`898d9c1a5605ad81` 105, `60d3de294bbb476a` and `6b9a7a8c152de2d7` 132, `08b62ac5ce40cceb` 148,
+`46130467a01e0600` 166, `e2a55bc9fd02a4ef` 344, `facae4e1cc3c251f` 354), so none does now. Corpus (21,570, `-j 4`) against `origin/main`:
+0 newly translated, 0 changed outputs, 0 regressions; the 30 programs of the old refusal are refused for
+cost (15 `PAIR_MANY`, 15 `PAIR_LOOP`).
+Test: `crosslane_tests::a_program_past_the_pair_barrier_budget_is_refused` (8 lane reads run and match
+over 2,000 groups with every pair barrier counted, 24 are refused, one console wave runs both).
+
 Found on the way (not changed): the fast path takes `s_cbranch_vccz`/`vccnz` as each lane's own VCC bit
 (`structure.rs`: compiled code only skips work the lanes outside the mask would not change). A wave vote
 as a branch whose body changes lanes outside the vote (`if (WaveActiveAnyTrue(c)) x += 1`) is then wrong in

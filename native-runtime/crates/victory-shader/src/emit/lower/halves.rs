@@ -102,25 +102,27 @@ impl Lower<'_> {
     /// `at`: in lockstep each console wave of a group takes its own branches (`lockstep.rs`), so
     /// a group barrier there would wait for threads that never come, while the two halves of one
     /// console wave run the same blocks the same number of times, and so the same sequence of
-    /// these barriers. Each thread adds 1 to its console wave's count (`pair_counters`) and waits
-    /// until the count reaches the next multiple of the wave's threads: the n-th barrier of a
-    /// thread returns `(n - 1) * threads + k` for k < threads, because no thread passes it before
-    /// every thread has come. Shared-memory fences before and after order the exchange slots
-    /// around it. Bounded: past `PAIR_SPINS` tries a thread goes on (a broken promise then gives
-    /// wrong values, not a hung GPU).
+    /// these barriers. The first lane of each host wave adds its wave's threads to its console
+    /// wave's count (`pair_counters`) and waits until the count reaches the next multiple of the
+    /// console wave's threads, while the host wave's other lanes wait for it where its branch
+    /// ends: the n-th barrier's add returns a count in `[(n - 1) * threads, n * threads)`, because
+    /// no host wave passes it before both have come. One atomic add and one poll per host wave,
+    /// not per thread: a barrier then cost about a sixth (`PAIR_BUDGET`). Shared-memory fences
+    /// before and after order the exchange slots around it. Bounded: past `PAIR_SPINS` tries a
+    /// host wave goes on (a broken promise then gives wrong values, not a hung GPU).
     ///
     /// `at` keeps its identity as the code after the barrier (`Module::split_before_end`): what
     /// it held so far moves to a new block, which every branch to `at` then enters.
     pub(super) fn pair_barrier(&mut self, at: usize) {
         debug_assert_ne!(at, self.s.entry, "the entry block cannot be split");
+        self.pairs += 1;
         let lanes: u32 = self.s.threads.map_or(0, |t| t.iter().product());
-        let (i32t, void) = (self.s.t.i32, self.s.t.void);
+        let (i32t, i1, void) = (self.s.t.i32, self.s.t.i1, self.s.t.void);
         let fence = self.s.m.i32(8);
         self.s
             .op(at, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
         let count = self.pair_count(at);
-        let one = self.s.m.i32(1);
-        let old = self.s.m.atomic(at, Rmw::Add, count, one);
+        let (one, z) = (self.s.m.i32(1), self.s.m.i32(0));
         // The console wave's threads: 64, or what the group's last wave has.
         let threads = if lanes.is_multiple_of(64) {
             self.s.m.i32(64)
@@ -132,40 +134,54 @@ impl Lower<'_> {
             let (part, full) = (self.s.m.i32(lanes % 64), self.s.m.i32(64));
             self.s.m.select(at, short, part, full)
         };
-        let done = self.s.m.bin(at, Bin::URem, old, threads);
-        let base = self.s.m.bin(at, Bin::Sub, old, done);
-        let target = self.s.m.bin(at, Bin::Add, base, threads);
+        // The host wave's first lane adds its wave's threads and polls for the rest of it.
+        let t = self.s.m.bool(true);
+        let (lo, _) = self.host_ballot(at, t);
+        let mine = self.s.op(at, "unaryBits.i32", Attr::ReadNone, i32t, 31, &[lo]);
+        let first = self.s.op(at, "waveIsFirstLane", Attr::NoUnwind, i1, 110, &[]);
         let head = self.s.m.split_before_end(at);
         for b in self.block.iter_mut().filter(|b| **b == Some(at)) {
             *b = Some(head);
         }
-        let (pre, spin) = (self.s.m.new_block(), self.s.m.new_block());
-        self.s.m.terminate(head, Term::Br(pre));
-        self.s.m.terminate(pre, Term::Br(spin));
+        let (lead, spin, back) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(head, Term::CondBr(first, lead, at));
+        let old = self.s.m.atomic(lead, Rmw::Add, count, mine);
+        let done = self.s.m.bin(lead, Bin::URem, old, threads);
+        let base = self.s.m.bin(lead, Bin::Sub, old, done);
+        let target = self.s.m.bin(lead, Bin::Add, base, threads);
+        self.s.m.terminate(lead, Term::Br(spin));
         let tries = self.s.m.phi(spin, i32t);
         let more = self.s.m.bin(spin, Bin::Add, tries, one);
-        let z = self.s.m.i32(0);
-        self.s.m.set_phi(tries, vec![(z, pre), (more, spin)]);
+        self.s.m.set_phi(tries, vec![(z, lead), (more, spin)]);
         let now = self.s.m.atomic(spin, Rmw::Or, count, z);
         let ahead = self.s.m.bin(spin, Bin::Sub, now, target);
         let there = self.s.m.cmp(spin, pred::SGE, ahead, z);
         let limit = self.s.m.i32(super::PAIR_SPINS);
         let out = self.s.m.cmp(spin, pred::IUGE, more, limit);
         let leave = self.s.m.bin(spin, Bin::Or, there, out);
-        self.s.m.terminate(spin, Term::CondBr(leave, at, spin));
+        self.s.m.terminate(spin, Term::CondBr(leave, back, spin));
+        self.s.m.terminate(back, Term::Br(at));
         self.s
             .op(at, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
         if let Some(probe) = self.x.pair_spin_probe.filter(|_| self.x.zero_copy_memory) {
-            // `Options::pair_spin_probe`: the threads that gave up waiting, and all of them.
+            // `Options::pair_spin_probe`: the waits given up and their tries (counted by the host
+            // wave's first lane), and every thread through.
+            let missed = self.s.m.select(back, there, z, one);
+            let (gave_up, took) = (self.s.m.phi(at, i32t), self.s.m.phi(at, i32t));
+            self.s.m.set_phi(gave_up, vec![(missed, back), (z, head)]);
+            self.s.m.set_phi(took, vec![(more, back), (z, head)]);
             let was = std::mem::replace(&mut self.cur, at);
             let (lo, hi) = (self.s.m.i32(probe as u32), self.s.m.i32((probe >> 32) as u32));
             let (h, off) = self.memory(lo, hi, 8, true, None);
-            let missed = self.s.m.select(at, there, z, one);
-            let (add, iu, four) = (self.s.m.i32(0), self.s.m.undef(i32t), self.s.m.i32(4));
+            let (add, iu) = (self.s.m.i32(0), self.s.m.undef(i32t));
+            let (umax, four, eight, twelve) =
+                (self.s.m.i32(7), self.s.m.i32(4), self.s.m.i32(8), self.s.m.i32(12));
             let next = self.s.m.bin(at, Bin::Add, off, four);
-            let (umax, eight) = (self.s.m.i32(7), self.s.m.i32(8));
             let third = self.s.m.bin(at, Bin::Add, off, eight);
-            for (op, off, x) in [(add, off, missed), (add, next, one), (umax, third, more)] {
+            let fourth = self.s.m.bin(at, Bin::Add, off, twelve);
+            for (op, off, x) in
+                [(add, off, gave_up), (add, next, one), (umax, third, took), (add, fourth, took)]
+            {
                 self.s.op(at, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, op, off, iu, iu, x]);
             }
             self.cur = was;

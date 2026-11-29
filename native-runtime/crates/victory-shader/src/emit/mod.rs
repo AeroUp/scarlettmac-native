@@ -558,9 +558,10 @@ pub struct Options {
     pub integer_targets: u8,
     /// A test's probe of the barriers between the two host waves of a console wave in lockstep
     /// (`Lower::pair_barrier`): where title memory is the GPU's own ([`Self::zero_copy_memory`]),
-    /// each such barrier adds, at this title address, 1 for each thread that went on without its
-    /// partner (past the bound on its wait), at the next dword 1 for each thread through it, and
-    /// the dword after keeps the most tries a wait took. `None` (the host's): nothing is added.
+    /// each such barrier adds, at this title address, 1 for each host wave that went on without
+    /// its partner (past the bound on its wait), at the next dword 1 for each thread through it;
+    /// the third dword keeps the most tries a wait took, the fourth their sum. `None` (the
+    /// host's): nothing is added.
     pub pair_spin_probe: Option<u64>,
 }
 
