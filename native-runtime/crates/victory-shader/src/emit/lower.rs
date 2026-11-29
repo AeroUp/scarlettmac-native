@@ -407,6 +407,10 @@ struct Lower<'a> {
     /// While a lane-local instruction is lowered ([`Lower::lane_local`]): its guard, as a lane
     /// condition and as the DXIL value its writes are guarded with.
     run_guard: Option<(Bool, V)>,
+    /// While a `v_readfirstlane_b32` is lowered: the lanes EXEC holds as it reads (none: every
+    /// lane that runs the block). Its result is a scalar, written whatever EXEC holds, so it has
+    /// no guard of its own; the lane it reads is EXEC's first.
+    first_lane_on: Option<V>,
     /// Image descriptor dwords 5 to 7 read as data, with the view's level count (taken out of the
     /// dword's one field): made where the program reads them, so a dword it never lowers adds no
     /// instructions.
@@ -1312,6 +1316,7 @@ impl<'a> Lower<'a> {
             vals: Map::default(),
             guarded: Map::default(),
             run_guard: None,
+            first_lane_on: None,
             lanes: None,
             forms: Map::default(),
             image_dwords: Map::default(),
@@ -5912,6 +5917,52 @@ impl<'a> Lower<'a> {
         quad && self.s.pixel
     }
 
+    /// `v_readfirstlane_b32` of `x` outside lockstep: `x` in the first lane `on` holds of those
+    /// that run (all of them where `on` is none), or in lane 0 where it holds in none (the
+    /// console reads lane 0 with EXEC empty).
+    ///
+    /// The host's `WaveReadLaneFirst` reads the first thread that runs, which is EXEC's first
+    /// only where EXEC was narrowed by a branch: under a guard with no branch every thread runs
+    /// the read. There the first lane is the lowest bit of the ballot of `on`.
+    fn first_lane(&mut self, x: V, on: Option<V>) -> Result<V, Why> {
+        let c = self.cur;
+        self.s.flags |= flags::WAVE_OPS;
+        let Some(on) = on else {
+            return Ok(self.s.op(
+                c,
+                "waveReadLaneFirst.i32",
+                Attr::NoUnwind,
+                self.s.t.i32,
+                118,
+                &[x],
+            ));
+        };
+        let (lo, hi) = self.host_ballot(c, on);
+        let lane = self.lowest_lane(lo, hi);
+        Ok(self.read_lane(x, lane))
+    }
+
+    /// The lowest bit set of a host ballot's words `lo` and `hi`, as a lane; 0 where none is.
+    fn lowest_lane(&mut self, lo: V, hi: V) -> V {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let z = self.s.m.i32(0);
+        let first = |l: &mut Self, w: V| l.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[w]);
+        let flo = first(self, lo);
+        let any_lo = self.s.m.cmp(c, pred::NE, lo, z);
+        // A host wave of 32 threads has no high word.
+        let none = if self.host32 || self.s.wave_size == Some(32) {
+            z
+        } else {
+            let fhi = first(self, hi);
+            let k32 = self.s.m.i32(32);
+            let fhi = self.s.m.bin(c, Bin::Add, fhi, k32);
+            let any_hi = self.s.m.cmp(c, pred::NE, hi, z);
+            self.s.m.select(c, any_hi, fhi, z)
+        };
+        self.s.m.select(c, any_lo, flo, none)
+    }
+
     /// `v_readfirstlane_b32`'s result `first` of `own` in a pixel shader:
     /// a helper lane takes its own value instead.
     ///
@@ -9812,6 +9863,21 @@ impl<'a> Lower<'a> {
             Some(Operand::Scalar { .. }) => None,
             _ => self.guard(b, i)?,
         };
+        // An EXEC narrowed without a branch: the lane read is EXEC's first, not the first that
+        // runs (`first_lane`; lockstep and a waterfall loop's reads have their own). A guard with
+        // no form reads the first that runs, as before.
+        self.first_lane_on = match name {
+            "v_readfirstlane_b32"
+                if !self.x.st.lockstep
+                    && !inst
+                        .writes
+                        .first()
+                        .is_some_and(|w| self.waterfall_reads.contains(&w.1)) =>
+            {
+                self.guard(b, i).ok().flatten()
+            }
+            _ => None,
+        };
         if let Some(d) = v.dpp {
             let (x, enable) = self.dpp(inst, d, self.x.st.guards[b][i])?;
             guard = match (guard, enable) {
@@ -9827,6 +9893,7 @@ impl<'a> Lower<'a> {
         }
         let r = self.valu_op(inst, guard);
         self.run_guard = None;
+        self.first_lane_on = None;
         self.src0 = None;
         r
     }
@@ -10917,15 +10984,8 @@ impl<'a> Lower<'a> {
             }
             "v_readfirstlane_b32" => {
                 let a = s(self, 0)?;
-                self.s.flags |= flags::WAVE_OPS;
-                let r = self.s.op(
-                    c,
-                    "waveReadLaneFirst.i32",
-                    Attr::NoUnwind,
-                    self.s.t.i32,
-                    118,
-                    &[a],
-                );
+                let on = self.first_lane_on;
+                let r = self.first_lane(a, on)?;
                 let r = self.helper_reads_own(a, r);
                 int(self, r)
             }
