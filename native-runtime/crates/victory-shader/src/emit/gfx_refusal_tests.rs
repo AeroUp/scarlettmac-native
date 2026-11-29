@@ -932,6 +932,62 @@ fn an_images_last_descriptor_dwords_read_as_data_are_its_views() {
     }
 }
 
+/// A cube's descriptor the program samples or sizes, read as data, is its `TextureCube` view's:
+/// its size and levels from the view (`getDimensions`), type 11 and its last face (5). The
+/// console compiler spills such descriptors to VGPR lanes whole, so every dword is read. Loads
+/// of a cube and multisampled images have no view kind here yet and stay refused.
+#[test]
+fn a_cubes_descriptor_read_as_data_is_its_views() {
+    use crate::native::tests::{fspx, fspx_resource};
+    let program = |using: [u32; 2], read: u32| {
+        let code = [
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+            0xF40C_0302,
+            0xFA00_0020, // s_load_dwordx8 s[12:19], s[4:5], 0x20
+            0xBE94_0380, // s_mov_b32 s20, 0 (an immediate sampler)
+            0xBE95_0380, // s_mov_b32 s21, 0
+            0xBE96_0380, // s_mov_b32 s22, 0
+            0xBE97_0380, // s_mov_b32 s23, 0
+            0x7E00_0280, // v_mov_b32 v0, 0
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            using[0],
+            using[1],
+            read,        // v_mov_b32 v1, s<12 + n>
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0xE070_0000,
+            0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
+            0xBF81_0000, // s_endpgm
+        ];
+        // A raw UAV at table dword 0, the image at dword 8.
+        let resources = [fspx_resource(3, 3, 0, 0, 4, 0), fspx_resource(0, 3, 8, 0, 4, 0)];
+        let part = fspx(&bytes_of(&code), 5 << 1, [32, 1, 1], true, &resources);
+        crate::dxbc::build(&[(FourCC::ACCC, &part)])
+    };
+    // image_sample_lz v4, v[0:2], s[12:19], s[20:23] dmask:0x1 dim:CUBE
+    let sample = [0xF09C_0118, 0x00A3_0400];
+    // image_get_resinfo v4, v0, s[12:19] dmask:0x1 dim:CUBE unorm
+    let size = [0xF038_1118, 0x0003_0400];
+    // Dwords 1 to 5 (dword 0 is the title address, as for any image).
+    for using in [sample, size] {
+        for read in [0x7E02_020D, 0x7E02_020E, 0x7E02_020F, 0x7E02_0210, 0x7E02_0211] {
+            let shader = translate_with(&program(using, read), Options::default());
+            assert!(shader.is_ok(), "{using:x?} {read:#x}: {:?}", shader.err());
+        }
+    }
+    // image_load v4, v[0:2], s[12:19] dmask:0x1 dim:2D_MSAA unorm, and dim:CUBE.
+    for load in [[0xF000_1130, 0x0003_0400], [0xF000_1118, 0x0003_0400]] {
+        let err = translate_with(&program(load, 0x7E02_020E), Options::default()).err();
+        assert!(
+            err.as_ref().is_some_and(|e| e.to_string().contains("an image dimension (cube or MSAA)")),
+            "{load:x?}: {err:?}"
+        );
+    }
+}
+
 /// A descriptor read only as data takes its dwords from the view addresses (`t1`), which hold a
 /// buffer's address, stride and record count and an image's size fields, and give every other
 /// field as 0: a program that can see a bit of those is refused naming the field, and one that

@@ -821,6 +821,86 @@ fn a_size_query_of_a_writable_image_reads_its_size() {
     drop(records);
 }
 
+/// A cube's descriptor dwords 1 to 4 read as data, and its size queried (`image_get_resinfo
+/// dim:CUBE`), from a table at user data 4: a raw UAV at dwords 0-3, the cube at dwords 8-15.
+const CS_CUBE_WORDS: &[u32] = &[
+    0xBE8A_0304, // s_mov_b32 s10, s4
+    0xBE8B_0380, // s_mov_b32 s11, 0
+    0xF408_0305, 0xFA00_0000, // s_load_dwordx4 s[12:15], s[10:11], 0x0
+    0xF40C_0405, 0xFA00_0020, // s_load_dwordx8 s[16:23], s[10:11], 0x20
+    0x7E00_0280, // v_mov_b32 v0, 0
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0xF038_1118, 0x0004_0200, // image_get_resinfo v2, v0, s[16:23] dmask:0x1 dim:CUBE unorm
+    0x7E06_0211, // v_mov_b32 v3, s17
+    0xE070_0000, 0x8003_0300, // buffer_store_dword v3, off, s[12:15], 0
+    0x7E06_0212, // v_mov_b32 v3, s18
+    0xE070_0004, 0x8003_0300, // buffer_store_dword v3, off, s[12:15], 0 offset:4
+    0x7E06_0213, // v_mov_b32 v3, s19
+    0xE070_0008, 0x8003_0300, // buffer_store_dword v3, off, s[12:15], 0 offset:8
+    0x7E06_0214, // v_mov_b32 v3, s20
+    0xE070_000C, 0x8003_0300, // buffer_store_dword v3, off, s[12:15], 0 offset:12
+    0xBF8C_3F70, // s_waitcnt vmcnt(0)
+    0xE070_0010, 0x8003_0200, // buffer_store_dword v2, off, s[12:15], 0 offset:16
+    0xBF81_0000, // s_endpgm
+];
+
+/// A cube's descriptor read as data holds its view's own fields in the GFX10 layout: an 8x8 cube
+/// of two levels is width and height 7 (dword 1 bits 30-31, dword 2), last level 1 and type 11
+/// (dword 3) and last face 5 (dword 4). The texture is the six-layer array the host makes for a
+/// cube; its view is the title's `TextureCube`.
+#[test]
+fn a_cubes_descriptor_read_as_data_holds_its_size_levels_and_faces() {
+    let record = |kind: u8, offset: u8, dwords: u8| {
+        let mut r = [0u8; 32];
+        r[0] = 0x41;
+        r[4..6].copy_from_slice(&[kind, 3]);
+        r[8] = offset;
+        r[16] = 1;
+        r[20..23].copy_from_slice(&[dwords, 4, 0]);
+        r
+    };
+    // A raw UAV (kind 3) at table dword 0 and a shader view (kind 2) at dword 8.
+    let c = crate::pipeline::test_compute_container(CS_CUBE_WORDS, &[record(3, 0, 4), record(2, 8, 8)], 7);
+    let cs = shaders::translate(&c).unwrap();
+    let Some(mut t) = title() else { return };
+    let f = super::addr_tests::Fixture::new(&t);
+    let records = vec![0u32; 8 * 2];
+    let start = records.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, start, 2).unwrap();
+    let mut resource = [0u32; 14];
+    resource[0] = 1;
+    let mut view = [0u32; 16];
+    (view[1], view[4], view[8]) = (1, 64, 1);
+    [view[10], view[11]] = super::addr_tests::halves(super::addr_tests::VA_A);
+    crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &view, start);
+    assert!(t.host.mirror(start).unwrap());
+    let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+    (desc.dim, desc.depth_or_layers, desc.mips) = (TexDim::D2Array, 6, 2);
+    let tex = t.host.texture(&desc).unwrap();
+    let key = texture_object((8, 8), 0);
+    t.host.register_texture(key, &tex);
+    // DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_SRV_DIMENSION_TEXTURECUBE, every level.
+    let mut srv = [0u32; 10];
+    (srv[0], srv[1], srv[5]) = (28, 9, u32::MAX);
+    crate::descriptor::create_srv(std::ptr::null(), key as _, &srv, start + 32);
+    assert!(t.host.mirror(start + 32).unwrap());
+    let Pipe::Compute(pso) = t.compute_pipe(&cs, "cube words") else { panic!("{:?}", t.shaders) };
+    let mut l = NativeList::default();
+    l.set_heaps(Some(&heap), None);
+    l.set_compute_pipeline(&pso);
+    l.set_compute_root_table(0, &heap, 0);
+    l.dispatch(1, 1, 1).unwrap();
+    super::run(&t.host, &[&l]);
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+    let got = f.get(0x2_0000, 5);
+    assert_eq!(
+        got,
+        [3 << 30, 7 << 14 | 1, 0xB000_0FAC | 1 << 16, 5, 8],
+        "{got:#x?}: dwords 1-4, then the queried width"
+    );
+    drop(records);
+}
+
 /// `buffer_store_format_xyzw` and `buffer_load_format_xyzw` with `idxen` through a 16-byte
 /// structured writable buffer view, an `R32G32B32A32_UINT` typed writable buffer view, an
 /// `R32G32B32A32_FLOAT` view, and an `R8G8B8A8_UNORM` view write and read back through the same

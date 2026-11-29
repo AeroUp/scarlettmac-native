@@ -221,12 +221,15 @@ pub(crate) fn lower_graphics(parts: &Parts, guessed: bool) -> Result<Lowered, Sh
     // never needs them (a value that keeps one only in lanes or a half nothing reads) translates
     // as it did before they could be loaded, with no SV_Barycentrics input.
     let mut eager_barycentrics = false;
+    // A cube's descriptor dwords read as data likewise (`Lower::cube_dwords`).
+    let mut cube_dwords = false;
     loop {
         #[cfg(test)]
         PASSES.set(PASSES.get() + 1);
         let mut lower = Lower::new(parts, &bad, console, guessed);
         lower.eager_image_dwords |= eager_image_dwords;
         lower.eager_barycentrics = eager_barycentrics;
+        lower.cube_dwords = cube_dwords;
         match lower.run() {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(phis)) => {
@@ -260,6 +263,13 @@ pub(crate) fn lower_graphics(parts: &Parts, guessed: bool) -> Result<Lowered, Sh
                 bad.retain(|_, w| *w != RAW_BARYCENTRIC);
                 eager_barycentrics = true;
             }
+            Err(Stop::Fail(ShaderError::Unsupported { what, .. }))
+                if !cube_dwords
+                    && (what == IMAGE_DIMENSION || bad.values().any(|&w| w == IMAGE_DIMENSION)) =>
+            {
+                bad.retain(|_, w| *w != IMAGE_DIMENSION);
+                cube_dwords = true;
+            }
             Err(Stop::Fail(e)) => return Err(e),
         }
     }
@@ -270,6 +280,9 @@ const TWO_PI: f32 = std::f32::consts::TAU;
 const GS_ALLOC_REQ: u16 = 9;
 /// DXIL semantic kind of `SV_Barycentrics`.
 pub(crate) const BARYCENTRICS: u8 = 28;
+/// An image descriptor read as data whose view kind the lowering has no fields for: a cube's
+/// before `Lower::cube_dwords`, a cube the program only loads from, or a multisampled image.
+const IMAGE_DIMENSION: Why = "an image dimension (cube or MSAA)";
 /// A barycentric input VGPR's value until something reads it as data (`Lower::barycentric`).
 const RAW_BARYCENTRIC: Why = "barycentrics read directly";
 
@@ -538,6 +551,10 @@ struct Lower<'a> {
     /// loads the attribute itself.
     raw_barycentrics: Map<Value, (Barycentric, u8)>,
     eager_barycentrics: bool,
+    /// A cube's descriptor dwords read as data are made from its view ([`Self::descriptor_data`]):
+    /// only on a pass after one they refused, so a program that never needs them (most load a
+    /// cube's descriptor for its samples alone) translates as it did before they could be made.
+    cube_dwords: bool,
     /// Active corner evaluation pass for `SV_VertexID`-driven rectangle lists (`lower/rect.rs`).
     rect_pass: Option<rect::RectPass>,
 }
@@ -1364,6 +1381,7 @@ impl<'a> Lower<'a> {
             loaded_inputs: Map::default(),
             raw_barycentrics: Map::default(),
             eager_barycentrics: false,
+            cube_dwords: false,
             rect_pass: None,
         }
     }
@@ -7792,7 +7810,8 @@ impl<'a> Lower<'a> {
     /// rebuilt from the host view's dimensions in the GFX10 layout (image
     /// dword 1 bits 30-31 and dword 2 bits 0-13 width - 1, dword 2 bits
     /// 14-29 height - 1, dword 3 identity swizzle, last level at 16, type at
-    /// 28, dword 4 depth or layers - 1, dword 5 the last level at 4 and the
+    /// 28 (11 for a cube), dword 4 depth or layers - 1 (a cube's last face,
+    /// 5), dword 5 the last level at 4 and the
     /// performance modulation at 20, dwords 6 and 7 no compression metadata;
     /// buffer dword 2 the record count).
     // shortcut: the base level reads 0 (the host view starts at its own
@@ -7875,9 +7894,19 @@ impl<'a> Lower<'a> {
                     0 => 1,
                     1 => 2,
                     2 => 4,
+                    // A cube the program samples or sizes: the `TextureCube` its image
+                    // instructions take (`image`), so the fields are that view's.
+                    3 if self.cube_dwords
+                        && !uav
+                        && (un.starts_with("image_sample")
+                            || un.starts_with("image_gather")
+                            || un == "image_get_resinfo") =>
+                    {
+                        5
+                    }
                     4 => 6,
                     5 => 7,
-                    _ => return Err("an image dimension (cube or MSAA)"),
+                    _ => return Err(IMAGE_DIMENSION),
                 };
                 ((kind | u, 0x409), Some(kind))
             }
@@ -7949,6 +7978,11 @@ impl<'a> Lower<'a> {
                     1 => (one, one),
                     2 => (field(self, 1), one),
                     6 => (one, field(self, 1)),
+                    // A cube's six faces are its array slices: dword 4 holds the last, 5.
+                    // guess: the console driver fills a cube view's depth field as Mesa's
+                    // GFX10 path does (the last array slice, faces counted), not with the
+                    // cube count; the program's view is one cube, as `cube_direction` takes it.
+                    5 => (field(self, 1), self.s.m.i32(6)),
                     _ => (field(self, 1), field(self, 2)),
                 };
                 let levels = if uav { one } else { field(self, 3) };
@@ -7972,7 +8006,7 @@ impl<'a> Lower<'a> {
                 let hi = self.s.m.bin(c, Bin::And, hi, mask);
                 let ht = self.s.m.bin(c, Bin::Shl, height, k14);
                 let d2 = self.s.m.bin(c, Bin::Or, hi, ht);
-                let ty = [0, 8, 9, 0, 10, 0, 12, 13][kind as usize];
+                let ty = [0, 8, 9, 0, 10, 11, 12, 13][kind as usize];
                 let base = k(self, 0xFAC | ty << 28);
                 let last = self.s.m.bin(c, Bin::Shl, levels, k16);
                 let d3 = self.s.m.bin(c, Bin::Or, base, last);

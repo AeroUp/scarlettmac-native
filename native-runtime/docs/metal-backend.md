@@ -812,6 +812,32 @@ and raises fence values.
   declared wave size means LDS and a group barrier per console wave. The 48 pixel and vertex
   programs read a join of masks with a vector instruction (a 64-bit shift by the lane,
   `v_lshrrev_b64`, 28; a `v_mov`, 20), which holds the console's lanes, not the host's.
+- **A cube's descriptor read as data** (29 November; issue #5, "an image dimension (cube or MSAA)").
+  All 26 kept programs refused for it on #40's branch (`34b2260aea58dc1f` among them) load a cube's
+  descriptor (MIMG dim 3) that an `image_sample_lz` uses; none is multisampled. The dwords are not
+  computed with: the console compiler spills the descriptor whole to VGPR lanes (`v_writelane_b32`),
+  and a `v_readlane` of another lane of that VGPR, a saved EXEC, reaches an `s_cbranch_execz`. A
+  scalar the host cannot make poisons the whole VGPR (see above), so the first dword spilled names
+  the refusal (dword 3 in 17, 0 in 4, 7 in 2, 1, 4 and 5 in one each). Now (`descriptor_data`) a
+  cube the program samples, gathers or sizes is the `TextureCube` its image instructions take, and
+  its dwords are that view's in the GFX10 layout, as for the other image kinds: width and height
+  from `getDimensions` (dwords 1 and 2), the last level and type 11 (dword 3), the address from the
+  view addresses (dword 0), dwords 5 to 7 as before; dword 4 is the last array slice, 5, the six
+  faces (a guess: Mesa's GFX10 descriptors count a cube's faces as slices so; the translation takes
+  every cube view as one cube already, `cube_direction`). They are made only on a pass after one
+  refused them (`Lower::cube_dwords`), so the thousands of programs that load a cube's descriptor
+  only for its samples translate as before (made at every load, 3,260 outputs changed and some
+  programs came to need the view addresses). Loads of a cube and multisampled images stay refused
+  with the old reason. The native host binds a cube view as the texture itself (a six-layer 2D
+  array; `native::descriptors` makes no cube views), under the program's `TextureCube`:
+  `victory-gpu` `heap_tests::a_cubes_descriptor_read_as_data_holds_its_size_levels_and_faces`
+  checks on Metal that the fields come out right through it (8x8, two levels: 7, 7, last level 1,
+  type 11, 5). Sweep against #40's branch with the change above: 3 newly translated, 0 regressions,
+  0 changed outputs; the other 23 move to "not written by a scalar ALU instruction" (17, the target
+  among them), "a constant buffer's descriptor read as data" (4) and "a descriptor read only as
+  data" (2). For a multisampled image (none seen) dword 3's last level would be the log2 of the
+  sample count, which `getDimensions` of a `Texture2DMS` gives as its fourth field, and types 14
+  and 15. Test: `gfx_refusal_tests::a_cubes_descriptor_read_as_data_is_its_views`.
 - **Title memory at computed addresses: the pool-offset contract** (`native/addr.rs`, compute shaders). A
   shader that reads or writes through a pointer it computes (`global_*`, `s_load` from a loaded address,
   atomics, BVH nodes) finds the memory through the translator's page table (`emit` "Title memory"): per
