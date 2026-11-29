@@ -38,6 +38,8 @@ mod split_wave_tests;
 mod stale_tests;
 #[path = "state_tests.rs"]
 mod state_tests;
+#[path = "stencil_tests.rs"]
+mod stencil_tests;
 #[path = "texture_tests.rs"]
 mod texture_tests;
 #[path = "title_tests.rs"]
