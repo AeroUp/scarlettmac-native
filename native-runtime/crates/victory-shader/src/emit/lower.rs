@@ -164,6 +164,8 @@ pub(crate) struct Parts<'a> {
     pub rect_list: bool,
     /// See [`Options::copy_params`](super::Options).
     pub copy_params: [u8; 32],
+    /// See [`Options::pair_spin_probe`](super::Options).
+    pub pair_spin_probe: Option<u64>,
 }
 
 enum Stop {
@@ -434,6 +436,8 @@ struct Lower<'a> {
     /// With `pair_sync`, the block between the function's entry and the program's first block
     /// where the program's inputs are exchanged.
     inputs_at: Option<usize>,
+    /// With `pair_sync`, the IR blocks in a loop: no pair barrier goes there ([`PAIR_LOOP`]).
+    pair_loops: Vec<bool>,
     /// Why the program cannot run on a 32-lane host.
     refuse: Option<Why>,
     /// The group's lane in console order, made in the entry block.
@@ -1308,6 +1312,7 @@ impl<'a> Lower<'a> {
             once,
             pair_sync,
             inputs_at: None,
+            pair_loops: if pair_sync { in_loops(p) } else { Vec::new() },
             console_flat: None,
             refuse,
             pops: matches!(x.native.io, StageIo::Ps { db_shader_control, .. }
@@ -2299,7 +2304,7 @@ impl<'a> Lower<'a> {
                         .op(at, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
                 }
                 if self.split_barriers.contains(&(b, i)) {
-                    self.split_barrier();
+                    self.split_barrier(b, p.blocks[b].insts[i].machine.offset)?;
                 }
                 self.inst(b, i)?;
                 self.mode16 = round16_after(&p.blocks[b].insts[i], self.mode16);
@@ -2313,7 +2318,8 @@ impl<'a> Lower<'a> {
                 i += 1;
             }
             if self.split_barriers.contains(&(b, p.blocks[b].insts.len())) {
-                self.split_barrier();
+                let offset = p.blocks[b].insts.last().map_or(0, |i| i.machine.offset);
+                self.split_barrier(b, offset)?;
             }
             self.mask_ok = self.mask_data == MaskData::Console;
             self.tail[b] = Some(self.cur);
@@ -6351,14 +6357,19 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// A barrier of [`Lower::split_barriers`]: the group's, or with [`Lower::pair_sync`] the two
-    /// host waves' of this console wave.
-    fn split_barrier(&mut self) {
+    /// A barrier of [`Lower::split_barriers`] in IR block `b` (at machine `offset`): the group's,
+    /// or with [`Lower::pair_sync`] the two host waves' of this console wave, which a loop does
+    /// not take ([`PAIR_LOOP`]).
+    fn split_barrier(&mut self, b: usize, offset: usize) -> Result<(), Stop> {
         if self.pair_sync {
+            if self.pair_loops[b] {
+                return Err(unsupported(offset, PAIR_LOOP));
+            }
             self.pair_barrier(self.cur);
         } else {
             self.group_barrier();
         }
+        Ok(())
     }
 
     /// Thread-group sync with a shared-memory fence, and a UAV fence when
@@ -16461,7 +16472,42 @@ impl<'a> Lower<'a> {
 }
 
 /// Tries a [`Lower::pair_barrier`] waits for the other host wave before it goes on regardless.
+/// Guess: past any wait for a partner that is coming. On an M4 Max with other work on the GPU,
+/// waits measured with `Options::pair_spin_probe` took up to about 17,000 tries (scalar loops of
+/// exchanges, 2,700 groups of 128 threads) and none reached the bound, so 2^14 would cut short
+/// partners that do come (`docs/metal-backend.md`, "Cross-lane operations in divergent code,
+/// groups of several console waves").
 const PAIR_SPINS: u32 = 1 << 20;
+
+/// The refusal of a pair barrier in a loop ([`Lower::pair_barrier`]): lockstep runs a console
+/// wave's loop until its last lane leaves, and the exchanges in it (a ballot for each test of a
+/// lane mask, each lane read) each cost two of these barriers on every trip, with each thread
+/// polling a shared counter. Guess: a loop of light or ray steps then runs for seconds
+/// (`docs/metal-backend.md`, "Cross-lane operations in divergent code, groups of several console
+/// waves"). Outside loops a thread passes each barrier at most once, so the cost is bounded by
+/// the program's length.
+pub(crate) const PAIR_LOOP: &str =
+    "a cross-lane operation between host waves in a loop of a group of several console waves";
+
+/// Per IR block of `p`: whether it is in a loop (it reaches itself).
+fn in_loops(p: &Program) -> Vec<bool> {
+    let n = p.blocks.len();
+    (0..n)
+        .map(|b| {
+            let mut seen = vec![false; n];
+            let mut stack = p.blocks[b].exit.successors();
+            while let Some(x) = stack.pop() {
+                if x == b {
+                    return true;
+                }
+                if !std::mem::replace(&mut seen[x], true) {
+                    stack.extend(p.blocks[x].exit.successors());
+                }
+            }
+            false
+        })
+        .collect()
+}
 
 /// The refusal of LDS a split console wave shares in divergent code.
 pub(crate) const SPLIT_LDS: &str = "LDS shared in a wave the host splits, in divergent code";
@@ -17046,6 +17092,7 @@ mod tests {
             zero_copy_memory: false,
             rect_list: false,
             copy_params: [0; 32],
+            pair_spin_probe: None,
             view_marks: false,
         })
     }
@@ -17130,6 +17177,7 @@ mod tests {
             zero_copy_memory: false,
             rect_list: false,
             copy_params: [0; 32],
+            pair_spin_probe: None,
             view_marks: false,
         })
     }
@@ -17358,6 +17406,7 @@ mod tests {
             zero_copy_memory: false,
             rect_list: false,
             copy_params: [0; 32],
+            pair_spin_probe: None,
             view_marks: false,
         })
         .unwrap();
@@ -18346,6 +18395,7 @@ mod tests {
             zero_copy_memory: false,
             rect_list: false,
             copy_params: [0; 32],
+            pair_spin_probe: None,
             view_marks: false,
         })
         .expect("lower")
@@ -18586,6 +18636,7 @@ mod tests {
                 zero_copy_memory: false,
                 rect_list: false,
                 copy_params: [0; 32],
+                pair_spin_probe: None,
             })
             .unwrap()
         };
@@ -18668,6 +18719,7 @@ mod tests {
             zero_copy_memory: false,
             rect_list: false,
             copy_params: [0; 32],
+            pair_spin_probe: None,
         })
         .expect("the section lowers");
         assert_eq!(

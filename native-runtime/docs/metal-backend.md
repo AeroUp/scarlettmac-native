@@ -931,6 +931,55 @@ default). All of these are refused before. `victory-shader`: `wave32_tests::lock
 (groups of one unchanged), `gfx_refusal_tests::divergent_readlane_in_groups_of_several_waves_runs_in_lockstep`
 and `divergent_readlane_in_a_two_wave_group_of_thread_counts_is_refused`.
 
+**Not in loops (29 November, after game runs).** In windowed Series S runs on an M4 Max this branch
+had command buffers of 9 to 10 s (14 in one run, 11 in another) and, in a quiet A/B against `main` (0
+slow buffers), one of 10.4 s followed by GPU timeouts. Three programs it newly translates did real work
+in the slow buffers of all three runs: `fa229615e5c05580` (indirect, 900 to 2,700 groups of 8x16),
+`e2a55bc9fd02a4ef` (indirect, 400 to 1,200 groups of 8x16) and `eee76bf6265f33bb` (80x45 groups of 16x16).
+Structurally (opcode names and counts only): all three are groups of whole console waves (128 or 256
+threads), with one `s_endpgm` and no early exit. `eee76bf6265f33bb` has 36 blocks, no loop, LDS writes and
+one `s_barrier` outside divergent code, 48 pair barriers in all. `e2a55bc9fd02a4ef` has 343 blocks, no loop,
+no LDS, 1,376 pair barriers. `fa229615e5c05580` has 401 blocks and six back edges: two nests of a scalar
+loop over a mask's set bits (`s_ff1_i32_b32`) around a loop its lanes leave on their own (SCC of
+`s_andn2_b64`, bounded by `s_min_u32` of a `v_readlane_b32` field), and two counted loops, with 20 to 30
+pair barriers on each trip of the inner loops (a ballot for each EXEC skip and mask test).
+
+What a missed partner would look like was looked for and not found. `Options::pair_spin_probe` (tests
+only) has each pair barrier add, at a title address, the threads that gave up waiting, the threads
+through it and the most tries a wait took. Over the targeted tests, 1,000 random programs (including
+branches on SCC of a mask operation and on a first-lane read's bit, `v_cmpx`, loops left on SCC and
+whole-wave reads), groups of 8x16 and 16x16 threads, a host wave held up by 15,000 guarded instructions
+of its own, and the six programs of the timed-out buffer run with zero inputs, no thread gave up. A
+legitimate wait took up to about 17,000 tries (scalar loops of exchanges, 2,700 groups, other work on the
+GPU), so the bound stays 2^20 (`PAIR_SPINS`; 2^14 would cut such waits short).
+
+Guess (the game's trip counts are not known here): the time is the barriers' own. Lockstep runs a
+console wave's loop until its last lane leaves, and each pair barrier is two fences, an atomic add and
+a poll by every thread of the console wave. A synthetic scalar loop of 32 x 64 trips with about two pair
+barriers a trip took some 300 ms for 2,700 groups of 128 threads (M4 Max); `fa229615e5c05580`'s 20 to
+30 a trip, in two such nests, comes to seconds per dispatch for trip counts of that order. Outside loops
+a thread passes each pair barrier at most once, so `e2a55bc9fd02a4ef` and `eee76bf6265f33bb` are bounded
+by their length (a chain of 800 pair barriers took 15 ms for 2,700 groups).
+
+So lockstep keeps groups of several console waves out of loops: an exchange (or a barrier around an LDS
+write) in an IR block on a cycle refuses the program, "a cross-lane operation between host waves in a
+loop of a group of several console waves" (`PAIR_LOOP`, checked in `exchange_site` and
+`split_barrier`). Groups of one console wave keep their group barriers in loops. Corpus (21,570
+containers, `-j 4`): against `origin/main`, 15 newly translated (`e2a55bc9fd02a4ef`, `eee76bf6265f33bb`,
+`898d9c1a5605ad81` among them; this branch before the change: 30) and 15 refused for the new reason
+(`fa229615e5c05580` and `ab95b63f73b77253` among them), 0 changed outputs, 0 regressions. Against this
+branch before the change: those 15 refused, 14 of the other 15 with the same output, and
+`61a6c35cf9a06a5a` with less: 19 instructions of its loop blocks (VALU results whose guard or operand
+needs an exchange there, `s_cselect_b32` of a mask operation's SCC) are no longer made, as for any
+refused value that no store, export or branch reads (one that is read refuses the program); its DXIL goes
+from 99,188 to 95,008 bytes. All 15 pass `metal-shaderconverter` (one process each). Tests: `victory-gpu` `crosslane_tests`:
+`console_waves_of_a_group_going_round_a_loop_with_lane_reads_are_refused`,
+`a_scalar_loop_of_exchanges_in_a_group_of_waves_is_refused_not_run_for_seconds`,
+`pair_barriers_never_give_up_waiting_over_many_groups` (1,000 groups each, 0 threads giving up, the pair
+barriers counted), and the random programs, which now check the probe too and accept only this refusal,
+of a program with a loop in a group of several waves; `victory-shader`:
+`gfx_refusal_tests::a_lane_read_in_a_loop_of_a_group_of_several_waves_is_refused`.
+
 Found on the way (not changed): the fast path takes `s_cbranch_vccz`/`vccnz` as each lane's own VCC bit
 (`structure.rs`: compiled code only skips work the lanes outside the mask would not change). A wave vote
 as a branch whose body changes lanes outside the vote (`if (WaveActiveAnyTrue(c)) x += 1`) is then wrong in

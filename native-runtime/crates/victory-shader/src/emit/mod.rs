@@ -547,6 +547,12 @@ pub struct Options {
     /// are declared uint and store the exported dwords' bits as they are. D3D12 wants a target's
     /// output type to match its format, and the console exports integer bits in float registers.
     pub integer_targets: u8,
+    /// A test's probe of the barriers between the two host waves of a console wave in lockstep
+    /// (`Lower::pair_barrier`): where title memory is the GPU's own ([`Self::zero_copy_memory`]),
+    /// each such barrier adds, at this title address, 1 for each thread that went on without its
+    /// partner (past the bound on its wait), at the next dword 1 for each thread through it, and
+    /// the dword after keeps the most tries a wait took. `None` (the host's): nothing is added.
+    pub pair_spin_probe: Option<u64>,
 }
 
 /// Metal's limit on a mesh shader's outputs per thread group, in bytes: the
@@ -867,6 +873,7 @@ fn emit_fast(
         zero_copy_memory: options.zero_copy_memory,
         rect_list: options.rect_list,
         copy_params: options.copy_params,
+        pair_spin_probe: options.pair_spin_probe,
     };
     let guessed = graphics::is_guessed(c);
     let l = match lower::lower_graphics(&parts(st, res), guessed) {

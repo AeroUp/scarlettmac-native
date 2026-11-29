@@ -600,6 +600,7 @@ fn build(wide: bool, memory: bool) -> HostShader {
         zero_copy_memory: false,
         rect_list: false,
         copy_params: [0; 32],
+        pair_spin_probe: None,
         view_marks: false,
     })
     .expect("lower");

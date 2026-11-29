@@ -155,11 +155,30 @@ impl Lower<'_> {
         self.s.m.terminate(spin, Term::CondBr(leave, at, spin));
         self.s
             .op(at, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
+        if let Some(probe) = self.x.pair_spin_probe.filter(|_| self.x.zero_copy_memory) {
+            // `Options::pair_spin_probe`: the threads that gave up waiting, and all of them.
+            let was = std::mem::replace(&mut self.cur, at);
+            let (lo, hi) = (self.s.m.i32(probe as u32), self.s.m.i32((probe >> 32) as u32));
+            let (h, off) = self.memory(lo, hi, 8, true, None);
+            let missed = self.s.m.select(at, there, z, one);
+            let (add, iu, four) = (self.s.m.i32(0), self.s.m.undef(i32t), self.s.m.i32(4));
+            let next = self.s.m.bin(at, Bin::Add, off, four);
+            let (umax, eight) = (self.s.m.i32(7), self.s.m.i32(8));
+            let third = self.s.m.bin(at, Bin::Add, off, eight);
+            for (op, off, x) in [(add, off, missed), (add, next, one), (umax, third, more)] {
+                self.s.op(at, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, op, off, iu, iu, x]);
+            }
+            self.cur = was;
+        }
     }
 
     /// Whether every thread of the group (both halves of a console wave)
     /// reaches IR block `ir` together.
     pub(super) fn exchange_site(&self, ir: usize) -> Result<(), Why> {
+        // In a lockstep group of several console waves, not in a loop (`PAIR_LOOP`).
+        if self.pair_sync && self.pair_loops[ir] {
+            return Err(super::PAIR_LOOP);
+        }
         // In lockstep every thread reaches every block together (`lockstep.rs`).
         if self.once[ir] || self.x.st.lockstep {
             return Ok(());

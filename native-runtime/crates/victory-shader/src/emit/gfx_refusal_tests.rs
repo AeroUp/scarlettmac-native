@@ -260,7 +260,7 @@ pub(super) fn computed_subword_test_shader(op: u32, bounds: u32) -> super::HostS
         inputs: vec![], outputs: vec![], prims: vec![], mesh_stride: 0,
         atomic_locks: false, bias_as_gradients: false, narrow_waves: false,
         wave32_host: false, zero_copy_memory: true, view_marks: false,
-        rect_list: false, copy_params: [0; 32],
+        rect_list: false, copy_params: [0; 32], pair_spin_probe: None,
     }).unwrap();
     super::HostShader {
         stage: HwStage::Cs, dxil: l.dxil, splits: l.splits, table_entries: l.table_entries,
@@ -350,6 +350,7 @@ fn lower_ps(
         view_marks: false,
         rect_list: false,
         copy_params: [0; 32],
+        pair_spin_probe: None,
     })
 }
 
@@ -396,6 +397,7 @@ fn lower_vs(
         view_marks: false,
         rect_list,
         copy_params: [0; 32],
+        pair_spin_probe: None,
     })
 }
 
@@ -1983,6 +1985,7 @@ fn store_cs(dwords: u8, setup: &[u32], store: [u32; 2]) -> Result<Lowered, Shade
         view_marks: false,
         rect_list: false,
         copy_params: [0; 32],
+        pair_spin_probe: None,
     })
 }
 
@@ -2399,6 +2402,7 @@ fn computed_descriptor_cs(computed: bool) -> Result<Lowered, ShaderError> {
         view_marks: false,
         rect_list: false,
         copy_params: [0; 32],
+        pair_spin_probe: None,
     })
 }
 
@@ -2491,6 +2495,7 @@ fn indexed_srv_cs(stride: u32) -> Result<Lowered, ShaderError> {
         view_marks: false,
         rect_list: false,
         copy_params: [0; 32],
+        pair_spin_probe: None,
     })
 }
 
@@ -3008,6 +3013,48 @@ fn divergent_readlane_in_groups_of_several_waves_runs_in_lockstep() {
     }
 }
 
+/// [`LOCKSTEP_READLANE`] with the lane read in a scalar loop of four trips.
+const LOCKSTEP_READLANE_LOOP: &[u32] = &[
+    0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+    0x4A06_00FF,
+    0x0000_03E8, // v_add_nc_u32 v3, 1000, v0
+    0x7D88_00A8, // v_cmp_gt_u32 vcc, 40, v0
+    0xBE84_246A, // s_and_saveexec_b64 s[4:5], vcc
+    0xBF88_000D, // s_cbranch_execz 13
+    0xBE87_0384, // s_mov_b32 s7, 4
+    0xD760_0006,
+    0x0001_4703, // loop: v_readlane_b32 s6, v3, 35
+    0x7E04_0206, // v_mov_b32 v2, s6
+    0x4A06_0681, // v_add_nc_u32 v3, 1, v3
+    0x8087_8107, // s_sub_u32 s7, s7, 1
+    0xBF07_8007, // s_cmp_lg_u32 s7, 0
+    0xBF85_FFF9, // s_cbranch_scc1 loop
+    0xDC70_8000,
+    0x0002_0201, // global_store_dword v1, v2, s[2:3]
+    0x7E04_027F, // v_mov_b32 v2, exec_hi
+    0xDC70_8100,
+    0x0002_0201, // global_store_dword v1, v2, s[2:3] offset:256
+    0x88FE_047E, // s_or_b64 exec, exec, s[4:5]
+    0xBF81_0000, // s_endpgm
+];
+
+#[test]
+fn a_lane_read_in_a_loop_of_a_group_of_several_waves_is_refused() {
+    // Each trip of a loop would sync each console wave's halves twice (`pair_barrier`), polling a
+    // count: a loop of light or ray steps took seconds (#48). A group of one console wave keeps
+    // lockstep's group barriers.
+    for threads in [128, 256, 96] {
+        let err = emit_wave64_cs(LOCKSTEP_READLANE_LOOP, threads, false).err();
+        assert!(
+            matches!(err, Some(ShaderError::Unsupported { what: super::lower::PAIR_LOOP, .. })),
+            "{threads} threads: {err:?}",
+        );
+    }
+    if let Err(e) = emit_wave64_cs(LOCKSTEP_READLANE_LOOP, 64, false) {
+        panic!("one console wave: {e}");
+    }
+}
+
 #[test]
 fn divergent_readlane_in_a_two_wave_group_of_thread_counts_is_refused() {
     // A dispatch of thread counts can launch a group short of threads, which a pair's barrier
@@ -3500,6 +3547,7 @@ fn lower_ms_wave(words: &[u32], threads: u32, wave64: bool) -> Result<Lowered, S
         view_marks: false,
         rect_list: false,
         copy_params: [0; 32],
+        pair_spin_probe: None,
     })
 }
 
