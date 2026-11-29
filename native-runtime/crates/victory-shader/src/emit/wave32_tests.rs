@@ -286,11 +286,13 @@ fn exchanges_in_a_loop_every_thread_runs_alike() {
         let l = host32(LOOP_BALLOT, threads);
         assert_eq!((l.barriers, l.exchanges), (2, true), "{threads} lanes");
     }
-    // A count read from a first lane differs between the halves: no barrier
-    // can go in the loop, so the read across them is left unknown.
+    // A count read from a first lane is not taken as the same in both halves
+    // (`split_scc`): no barrier goes in the loop, so the read across them is
+    // left unknown. The two barriers are the first-lane read's own, before the
+    // loop, where every thread runs (`Lower::wide_first_lane`).
     for threads in [64, 128, 256] {
         let l = host32(LOOP_READLANE_FIRST_LANE, threads);
-        assert_eq!((l.barriers, l.exchanges), (0, false), "{threads} lanes");
+        assert_eq!((l.barriers, l.exchanges), (2, true), "{threads} lanes");
     }
 }
 
@@ -327,8 +329,11 @@ fn lds_a_wave_shares_unsynced_in_divergent_code_is_refused() {
 
 #[test]
 fn a_branch_on_a_first_lane_read_is_not_uniform_across_the_halves() {
-    // `v_readfirstlane` reads each host wave's own first lane (0 and 32 here), so a branch on
-    // what it gives can split the console wave: the halves would not meet at a barrier.
+    // A branch on what `v_readfirstlane` gives is not taken as the same in both halves (each
+    // host wave reads its own first lane where the halves do not arrive together), so it can
+    // split the console wave: the halves would not meet at a barrier. The read itself runs
+    // where every thread does and is exchanged (its two barriers); the lane read behind the
+    // branch is not.
     const FIRST: [u32; 3] = [
         0x7E04_0500, // v_readfirstlane_b32 s2, v0
         0xBF06_8002, // s_cmp_eq_u32 s2, 0
@@ -342,7 +347,7 @@ fn a_branch_on_a_first_lane_read_is_not_uniform_across_the_halves() {
         S_ENDPGM,
     ]);
     let l = host32(&readlane, 64);
-    assert_eq!((l.barriers, l.exchanges), (0, false));
+    assert_eq!((l.barriers, l.exchanges), (2, true));
     // LDS written and read behind such a branch (over 6 words): no barrier fits.
     let mut lds = FIRST.to_vec();
     lds[2] = 0xBF84_0006; // s_cbranch_scc0 6

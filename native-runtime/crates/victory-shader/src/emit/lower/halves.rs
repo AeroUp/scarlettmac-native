@@ -7,10 +7,10 @@
 //! thread's console lane is its group index modulo 64 (`console_flat`, which
 //! also makes the host lane the console's). What stays inside 32 lanes is
 //! the host's own: DPP rows and quads, `ds_swizzle` (its masks keep bit 5),
-//! `ds_bpermute_b32`, `v_mbcnt`, `v_writelane`, lane-bit tests of masks held as numbers and
-//! `v_readfirstlane` (read per half: the console reads the first lane EXEC
-//! leaves on, and the translation has always read the first lane that runs,
-//! so a value that is not the same in both halves is where it differs).
+//! `ds_bpermute_b32`, `v_mbcnt`, `v_writelane` and lane-bit tests of masks held as numbers.
+//! `v_readfirstlane` reads the console wave's first lane on where both halves
+//! arrive together ([`Lower::wide_first_lane`]), and its own half's elsewhere:
+//! there the upper half reads its own first lane, not the lower half's.
 //!
 //! What reaches across the two halves goes through group-shared memory (the
 //! `xchg` array, one dword per thread) between two group barriers: a ballot
@@ -48,7 +48,7 @@
 //! ([`split_wave_barriers`](super::split_wave_barriers)), or is refused.
 
 use super::{Lower, Why};
-use crate::emit::bitcode::{Attr, Bin, V, pred};
+use crate::emit::bitcode::{Attr, Bin, Cast, V, pred};
 use crate::emit::shader::flags;
 use crate::emit::wave::Op;
 use crate::structure::{LaneExit, Structured};
@@ -70,6 +70,14 @@ impl Lower<'_> {
             return Ok(());
         }
         Err(super::DIVERGENT_EXCHANGE)
+    }
+
+    /// Whether an operation in IR block `ir` that reaches across the halves keeps its host
+    /// wave's own result instead: `halves` is on only for first-lane reads, and the halves do not
+    /// arrive together here. Without those reads the program had no `halves`, and such an
+    /// operation gave its host wave's result.
+    pub(super) fn host_fallback(&self, ir: usize) -> bool {
+        self.exchange_optional && self.exchange_site(ir).is_err()
     }
 
     /// The group-shared slot `index`.
@@ -110,7 +118,7 @@ impl Lower<'_> {
     /// low and high dwords.
     pub(super) fn wide_ballot(&mut self, at: usize, ir: usize, on: V) -> Result<(V, V), Why> {
         let (x, y) = self.host_ballot(at, on);
-        if !self.halves {
+        if !self.halves || self.host_fallback(ir) {
             return Ok((x, y));
         }
         self.exchange_site(ir)?;
@@ -154,8 +162,9 @@ impl Lower<'_> {
             return Ok(self.read_lane_at(c, x, lane));
         }
         let (k31, k32, z) = (self.s.m.i32(31), self.s.m.i32(32), self.s.m.i32(0));
-        if !self.halves {
-            // A group of 32 lanes or fewer: no thread holds a lane above 31.
+        if !self.halves || self.host_fallback(self.cur_ir) {
+            // A group of 32 lanes or fewer: no thread holds a lane above 31. (Or the halves do
+            // not arrive together where `halves` is only for first-lane reads: as without it.)
             self.s.flags |= flags::WAVE_OPS;
             let low = self.s.m.bin(c, Bin::And, lane, k31);
             let r = self.read_lane_at(c, x, low);
@@ -180,6 +189,60 @@ impl Lower<'_> {
             Some(there) => self.s.m.select(c, there, r, z),
             None => r,
         })
+    }
+
+    /// `v_readfirstlane_b32` of `x` where both host waves of the console wave arrive together
+    /// ([`Self::exchange_site`]): `x` in the first lane `on` holds (every lane that runs where
+    /// `on` is none) of all 64, or in lane 0 where it holds in none.
+    ///
+    /// Each half reads its own first lane on (lane 0 of the half where none is). Through the
+    /// exchange, every thread then takes the lower half's value if the lower half has a lane on,
+    /// else the upper half's: console lane 0 posts its half's value, lane 1 whether its half has a
+    /// lane on, and lane 32 its half's value. One round trip, two barriers.
+    pub(super) fn wide_first_lane(&mut self, x: V, on: Option<V>) -> V {
+        let c = self.cur;
+        let on = on.unwrap_or_else(|| self.s.m.bool(true));
+        let (lo, hi) = self.host_ballot(c, on);
+        let lane = self.lowest_lane(lo, hi);
+        let mine = self.read_lane(x, lane);
+        let (z, one, k32, k63, not63) = (
+            self.s.m.i32(0),
+            self.s.m.i32(1),
+            self.s.m.i32(32),
+            self.s.m.i32(63),
+            self.s.m.i32(!63),
+        );
+        let any = self.s.m.cmp(c, pred::NE, lo, z);
+        let any = self.s.m.cast(c, Cast::ZExt, any, self.s.t.i32);
+        let f = self.console_flat();
+        let me = self.s.m.bin(c, Bin::And, f, k63);
+        let is_one = self.s.m.cmp(c, pred::EQ, me, one);
+        let post = self.s.m.select(c, is_one, any, mine);
+        let slot = self.xchg_slot(c, f);
+        self.s.m.store(c, slot, post);
+        self.xchg_barrier(c);
+        let base = self.s.m.bin(c, Bin::And, f, not63);
+        let at1 = self.s.m.bin(c, Bin::Add, base, one);
+        let at32 = self.s.m.bin(c, Bin::Add, base, k32);
+        let (p_lo, p_any, p_hi) = (
+            self.xchg_slot(c, base),
+            self.xchg_slot(c, at1),
+            self.xchg_slot(c, at32),
+        );
+        let (r_lo, any_lo, r_hi) = (
+            self.s.m.load(c, p_lo),
+            self.s.m.load(c, p_any),
+            self.s.m.load(c, p_hi),
+        );
+        self.xchg_barrier(c);
+        // An upper half the group lacks has no lane on: the lower half's value (lane 0's where
+        // no lane is on).
+        let r_hi = match self.xchg_written(c, at32, 0) {
+            Some(there) => self.s.m.select(c, there, r_hi, r_lo),
+            None => r_hi,
+        };
+        let lower = self.s.m.cmp(c, pred::NE, any_lo, z);
+        self.s.m.select(c, lower, r_lo, r_hi)
     }
 
     /// The console lane `v_readfirstlane_b32` reads in lockstep (`lockstep.rs`): the lowest bit of

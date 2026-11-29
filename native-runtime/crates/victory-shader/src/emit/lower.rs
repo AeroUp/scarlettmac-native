@@ -480,6 +480,10 @@ struct Lower<'a> {
     /// While a lane-local instruction is lowered ([`Lower::lane_local`]): its guard, as a lane
     /// condition and as the DXIL value its writes are guarded with.
     run_guard: Option<(Bool, V)>,
+    /// While a `v_readfirstlane_b32` is lowered: the lanes EXEC holds as it reads (none: every
+    /// lane that runs the block). Its result is a scalar, written whatever EXEC holds, so it has
+    /// no guard of its own; the lane it reads is EXEC's first.
+    first_lane_on: Option<V>,
     /// Image descriptor dwords 5 to 7 read as data, with the view's level count (taken out of the
     /// dword's one field): made where the program reads them, so a dword it never lowers adds no
     /// instructions.
@@ -572,6 +576,10 @@ struct Lower<'a> {
     /// cross-lane operations: lanes are `flat & 63`, and what reaches across
     /// the halves goes through group-shared memory (`lower/halves.rs`).
     halves: bool,
+    /// `halves` only for first-lane reads: other operations that would reach across the halves
+    /// where they do not arrive together keep their host wave's own result, as without `halves`,
+    /// rather than refuse the program ([`Lower::host_fallback`]).
+    exchange_optional: bool,
     /// With `halves`, blocks where every thread of the group arrives together,
     /// the same number of times: [`in_step`], and in a group of one wave
     /// [`wave_blocks`] too.
@@ -1234,6 +1242,7 @@ impl<'a> Lower<'a> {
             || (x.zero_copy_memory && x.native.stage != HwStage::Cs);
         let mut console_lanes = console;
         let (mut host32, mut halves, mut once, mut refuse) = (false, false, Vec::new(), None);
+        let mut exchange_optional = false;
         let mut split_barriers = Set::default();
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
@@ -1305,7 +1314,23 @@ impl<'a> Lower<'a> {
             if host32 {
                 // Whole-wave sections are reductions over the console's
                 // 64 lanes (`halves.rs`).
-                halves = lanes > 32 && (console_lanes || super::wave::has_sections(p) || x.st.lockstep);
+                // A loop whose lanes leave together in a group of one console wave: both halves
+                // ask whether a lane of the wave is on (`Lower::any_lane`).
+                let needs = console_lanes
+                    || super::wave::has_sections(p)
+                    || x.st.lockstep
+                    || one_wave && !x.st.converged.is_empty();
+                // A first-lane read may read the other half's lane (`Lower::wide_first_lane`); a
+                // waterfall loop's reads each lane's own.
+                let first_lane = insts().any(|i| {
+                    i.name() == "v_readfirstlane_b32"
+                        && !i
+                            .writes
+                            .first()
+                            .is_some_and(|w| x.res.waterfall.reads.contains(&w.1))
+                });
+                halves = lanes > 32 && (needs || first_lane);
+                exchange_optional = halves && !needs;
                 // No host wave is 64 lanes: LDS a wave shares unsynced
                 // cannot run.
                 if one_wave && lanes > 32 && s.lds_dwords > 0 && !synced {
@@ -1320,14 +1345,14 @@ impl<'a> Lower<'a> {
                         // The console wave's own uniform branches count too
                         // (`wave_blocks`), and so do loops every lane of the
                         // wave runs the same number of times (`in_step`).
-                        let step = in_step(p, x.st);
+                        let step = in_step(p, x.st, true);
                         let mut blocks = wave_blocks(p, x.st);
                         for (b, s) in blocks.iter_mut().zip(step) {
                             *b |= s;
                         }
                         blocks
                     } else {
-                        in_step(p, x.st)
+                        in_step(p, x.st, false)
                     };
                     for (o, at_barrier) in once.iter_mut().zip(barrier_blocks(p, x.st)) {
                         *o |= at_barrier;
@@ -1393,6 +1418,7 @@ impl<'a> Lower<'a> {
             vals: Map::default(),
             guarded: Map::default(),
             run_guard: None,
+            first_lane_on: None,
             lanes: None,
             forms: Map::default(),
             image_dwords: Map::default(),
@@ -1448,6 +1474,7 @@ impl<'a> Lower<'a> {
             host32,
             halves,
             once,
+            exchange_optional,
             console_flat: None,
             refuse,
             pops: matches!(x.native.io, StageIo::Ps { db_shader_control, .. }
@@ -5120,7 +5147,28 @@ impl<'a> Lower<'a> {
             }
             Atom::Opaque(..) => Err("an opaque lane mask"),
             Atom::Constant(_) => Err("a constant lane mask"),
+            Atom::Any(m, b) => self.any_lane(m, b, at),
         }
+    }
+
+    /// [`Atom::Any`]: whether some lane of the console wave has its bit of `m` where IR block `b`
+    /// ends, in DXIL block `at` (the branch of a loop whose lanes leave together). Every lane of
+    /// the console wave that is in the loop runs this together. A host wave is a console wave,
+    /// or with `halves` both halves meet through the exchange where they arrive together
+    /// (`exchange_site`). Elsewhere each half asks its own lanes: its loop then goes round as
+    /// long as one of them is on, and the halves can leave at different iterations.
+    fn any_lane(&mut self, m: Bool, b: usize, at: usize) -> Result<V, Why> {
+        let care = self.x.st.reach[b];
+        let f = self.form(m, care);
+        let on = self.boolean(f, at)?;
+        let (lo, hi) = if self.halves && self.exchange_site(b).is_ok() {
+            self.wide_ballot(at, b, on)?
+        } else {
+            self.host_ballot(at, on)
+        };
+        let either = self.s.m.bin(at, Bin::Or, lo, hi);
+        let z = self.s.m.i32(0);
+        Ok(self.s.m.cmp(at, pred::NE, either, z))
     }
 
     /// The bit of lane `lane` in the mask `lo`, `hi`.
@@ -6358,6 +6406,56 @@ impl<'a> Lower<'a> {
     /// derivatives of computed values along every triangle edge).
     fn helpers_read(&self, quad: bool) -> bool {
         quad && self.s.pixel
+    }
+
+    /// `v_readfirstlane_b32` of `x` outside lockstep: `x` in the first lane `on` holds of those
+    /// that run (all of them where `on` is none), or in lane 0 where it holds in none (the
+    /// console reads lane 0 with EXEC empty).
+    ///
+    /// The host's `WaveReadLaneFirst` reads the first thread that runs, which is EXEC's first
+    /// only where EXEC was narrowed by a branch: under a guard with no branch every thread runs
+    /// the read. There the first lane is the lowest bit of the ballot of `on`.
+    fn first_lane(&mut self, x: V, on: Option<V>) -> Result<V, Why> {
+        let c = self.cur;
+        self.s.flags |= flags::WAVE_OPS;
+        // A console wave of two host waves: the first lane may be the other half's.
+        if self.halves && self.exchange_site(self.cur_ir).is_ok() {
+            return Ok(self.wide_first_lane(x, on));
+        }
+        let Some(on) = on else {
+            return Ok(self.s.op(
+                c,
+                "waveReadLaneFirst.i32",
+                Attr::NoUnwind,
+                self.s.t.i32,
+                118,
+                &[x],
+            ));
+        };
+        let (lo, hi) = self.host_ballot(c, on);
+        let lane = self.lowest_lane(lo, hi);
+        Ok(self.read_lane(x, lane))
+    }
+
+    /// The lowest bit set of a host ballot's words `lo` and `hi`, as a lane; 0 where none is.
+    fn lowest_lane(&mut self, lo: V, hi: V) -> V {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let z = self.s.m.i32(0);
+        let first = |l: &mut Self, w: V| l.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[w]);
+        let flo = first(self, lo);
+        let any_lo = self.s.m.cmp(c, pred::NE, lo, z);
+        // A host wave of 32 threads has no high word.
+        let none = if self.host32 || self.s.wave_size == Some(32) {
+            z
+        } else {
+            let fhi = first(self, hi);
+            let k32 = self.s.m.i32(32);
+            let fhi = self.s.m.bin(c, Bin::Add, fhi, k32);
+            let any_hi = self.s.m.cmp(c, pred::NE, hi, z);
+            self.s.m.select(c, any_hi, fhi, z)
+        };
+        self.s.m.select(c, any_lo, flo, none)
     }
 
     /// `v_readfirstlane_b32`'s result `first` of `own` in a pixel shader:
@@ -10285,6 +10383,21 @@ impl<'a> Lower<'a> {
             Some(Operand::Scalar { .. }) => None,
             _ => self.guard(b, i)?,
         };
+        // An EXEC narrowed without a branch: the lane read is EXEC's first, not the first that
+        // runs (`first_lane`; lockstep and a waterfall loop's reads have their own). A guard with
+        // no form reads the first that runs, as before.
+        self.first_lane_on = match name {
+            "v_readfirstlane_b32"
+                if !self.x.st.lockstep
+                    && !inst
+                        .writes
+                        .first()
+                        .is_some_and(|w| self.waterfall_reads.contains(&w.1)) =>
+            {
+                self.guard(b, i).ok().flatten()
+            }
+            _ => None,
+        };
         if let Some(d) = v.dpp {
             let (x, enable) = self.dpp(inst, d, self.x.st.guards[b][i])?;
             guard = match (guard, enable) {
@@ -10300,6 +10413,7 @@ impl<'a> Lower<'a> {
         }
         let r = self.valu_op(inst, guard);
         self.run_guard = None;
+        self.first_lane_on = None;
         self.src0 = None;
         r
     }
@@ -11390,15 +11504,8 @@ impl<'a> Lower<'a> {
             }
             "v_readfirstlane_b32" => {
                 let a = s(self, 0)?;
-                self.s.flags |= flags::WAVE_OPS;
-                let r = self.s.op(
-                    c,
-                    "waveReadLaneFirst.i32",
-                    Attr::NoUnwind,
-                    self.s.t.i32,
-                    118,
-                    &[a],
-                );
+                let on = self.first_lane_on;
+                let r = self.first_lane(a, on)?;
                 let r = self.helper_reads_own(a, r);
                 int(self, r)
             }
@@ -13308,6 +13415,48 @@ impl<'a> Lower<'a> {
             self.facts.never_taken.borrow_mut().insert((q, b), never);
             never
         })
+    }
+
+    /// Whether the data form of `v` is the register's number in every lane, so a lane-mask join
+    /// may take its lane's bit of it: not a join of `data_phis` (filled as data in
+    /// [`Lower::fill_phis`]) with an edge no reader takes (not in `live`) that brings a value with
+    /// no DXIL form, for which that join took 0. A lane-mask join reading the data as a number does
+    /// not make it live: a loop whose lanes leave together leaves by a uniform exit with the mask
+    /// its lanes gathered (`structure::converged_loops`), and the header's join of that mask, read
+    /// only so, was 0 on its back edge.
+/// Whether the structure gives the lane-mask join `v` a form of its own ([`Structured::other`])
+    /// and each edge of it brings a mask the structure tracks or a value with a DXIL form: the form
+    /// a join whose data is not made (`data_made`) is read by instead of the number. One level
+    /// only: a deeper join of a value with neither can still refuse.
+    fn join_has_form(&self, v: Value) -> bool {
+        let st = self.x.st;
+        let Some(&(b, i)) = self.phi_at.get(&v) else { return false };
+        st.other.contains_key(&v)
+            && self.x.p.blocks[b].phis[i].args.iter().all(|a| {
+                st.masks.contains_key(a) || matches!(self.vals.get(a), Some(Val::I32(_)))
+            })
+    }
+
+        fn data_made(&self, v: Value, data_phis: &Set<Value>, live: &Set<(Value, usize)>) -> bool {
+        let p = self.x.p;
+        let mut seen = Set::default();
+        let mut todo = vec![v];
+        while let Some(v) = todo.pop() {
+            if !data_phis.contains(&v) || !seen.insert(v) {
+                continue;
+            }
+            let Some(&(b, i)) = self.phi_at.get(&v) else { continue };
+            for (n, &arg) in p.blocks[b].phis[i].args.iter().enumerate() {
+                if live.contains(&(v, n)) {
+                    continue;
+                }
+                match self.vals.get(&arg) {
+                    Some(Val::I32(_)) => todo.push(arg),
+                    _ => return false,
+                }
+            }
+        }
+        true
     }
 
     /// Whether, at a per-lane join `b` of a lane mask whose register holds
@@ -16177,6 +16326,7 @@ impl<'a> Lower<'a> {
                 }
                 Atom::Opaque(lo, hi) => tainted.contains(&lo) || tainted.contains(&hi),
                 Atom::Constant(_) => false,
+                Atom::Any(m, _) => self.touches(m, env, tainted),
             } {
                 return true;
             }
@@ -16184,7 +16334,7 @@ impl<'a> Lower<'a> {
                 Atom::Phi(v) => self.joined_mask(env, v),
                 Atom::Lane(v) | Atom::Uniform(v) | Atom::Quad(v) => self.compared(env, v),
                 Atom::Opaque(lo, hi) if lo == hi => self.compared(env, lo),
-                Atom::Opaque(..) | Atom::Constant(_) => None,
+                Atom::Opaque(..) | Atom::Constant(_) | Atom::Any(..) => None,
             };
             match known {
                 Some(true) => stack.push(hi),
@@ -16324,7 +16474,8 @@ impl<'a> Lower<'a> {
     fn uniform_atom(&self, a: Atom) -> bool {
         let st = &self.x.st;
         match a {
-            Atom::Uniform(_) => true,
+            // The same in every lane of a host wave at least (`Lower::any_lane`).
+            Atom::Uniform(_) | Atom::Any(..) => true,
             Atom::Lane(v) => self.def_inst(v).is_some_and(|i| {
                 i.reads.iter().all(|&(r, x)| match r {
                     Reg::V(_) => false,
@@ -16841,6 +16992,10 @@ impl<'a> Lower<'a> {
             Some(self.live_edges(false).0)
         };
         let mut retry = Vec::new();
+        // The joins filled here as data: an edge no reader takes may bring 0 for a value with no
+        // DXIL form (below), so such a join is not the register's number there (`data_made`).
+        let data_phis: Set<Value> =
+            self.data_phis.iter().map(|&(_, b, i)| p.blocks[b].phis[i].value).collect();
         'phi: for (v, b, i) in std::mem::take(&mut self.data_phis) {
             let phi = &p.blocks[b].phis[i];
             let bit = phi.reg == Reg::Scc;
@@ -17038,7 +17193,12 @@ impl<'a> Lower<'a> {
                     (None, _) if self.unneeded_edges().contains(&(phi.value, n)) => {
                         self.s.m.bool(false)
                     }
-                    (None, Some(&Val::I32(word))) if number => {
+                    (None, Some(&Val::I32(word)))
+                        if number
+                            && (self.data_made(arg, &data_phis, &live)
+                                && high.is_none_or(|h| self.data_made(h.args[n], &data_phis, &live))
+                                || !self.join_has_form(arg)) =>
+                    {
                         let hi = if self.x.native.wave64 {
                             match high.and_then(|h| self.vals.get(&h.args[n])) {
                                 Some(&Val::I32(hi)) => Some(hi),
@@ -17084,6 +17244,21 @@ impl<'a> Lower<'a> {
                                 &mut Set::default(),
                             ) =>
                     {
+                        let hi = if self.x.native.wave64 {
+                            match high.and_then(|h| self.vals.get(&h.args[n])) {
+                                Some(&Val::I32(hi)) => Some(hi),
+                                _ => return Err(unsupported(offset, HIGH)),
+                            }
+                        } else {
+                            None
+                        };
+                        self.lane_bit(qb, word, hi)
+                    }
+                    // Known gap: data not made in every lane (`data_made`) whose join no case above
+                    // makes otherwise is read as the number all the same, 0 where an edge brought
+                    // none, as before such data was told apart; refusing it refused programs that
+                    // translate.
+                    (None, Some(&Val::I32(word))) if number => {
                         let hi = if self.x.native.wave64 {
                             match high.and_then(|h| self.vals.get(&h.args[n])) {
                                 Some(&Val::I32(hi)) => Some(hi),
@@ -17173,7 +17348,7 @@ pub(crate) fn once_blocks(p: &Program) -> Vec<bool> {
 /// Scalars are assumed alike until shown otherwise (a loop counter needs
 /// itself), and the regions and the scalars are narrowed together to a
 /// fixed point. With an indirect branch, the blocks each thread runs once.
-pub(crate) fn in_step(p: &Program, st: &Structured) -> Vec<bool> {
+pub(crate) fn in_step(p: &Program, st: &Structured, one_wave: bool) -> Vec<bool> {
     let Some(regions) = halves::branch_regions(st) else {
         return once_blocks(p);
     };
@@ -17220,11 +17395,14 @@ pub(crate) fn in_step(p: &Program, st: &Structured) -> Vec<bool> {
             let LaneExit::Branch { when, .. } = st.exits[*d] else {
                 continue;
             };
-            let together = st
-                .bools
-                .support(when)
-                .iter()
-                .all(|a| matches!(a, Atom::Uniform(v) if alike.contains(v)));
+            // A loop whose lanes leave together goes round as long as a lane of its console
+            // wave is on, which the group's other waves do not share; in a group of one console
+            // wave its halves ask together where they arrive together (`Lower::any_lane`).
+            let together = st.bools.support(when).iter().all(|a| match a {
+                Atom::Uniform(v) => alike.contains(v),
+                Atom::Any(..) => one_wave,
+                _ => false,
+            });
             if !together {
                 for (b, &r) in region.iter().enumerate() {
                     step[b] &= !r;
