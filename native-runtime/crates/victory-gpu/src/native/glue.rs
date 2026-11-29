@@ -3075,19 +3075,29 @@ fn guess(t: &mut MetalTitle, l: &MetalList, g: &Guessed<Metal>, rect: bool) -> P
         super::state::texcoords(&ps.dxil, victory_shader::FourCC::ISG1)
             & !super::state::texcoords(&base_vs.dxil, victory_shader::FourCC::OSG1)
     });
-    let widened = if extra != 0 {
+    // What the pixel shader reads of a mesh program's limited rows (32 KiB a group): the rows it
+    // reads are the ones the mesh stage must write, and the converter refuses the pipeline
+    // otherwise (`user(half16),user(half17)` not written by mesh shader).
+    let mesh_producer = base_vs.stage == victory_shader::native::HwStage::Ms;
+    let pixel_rows = match (&g.ps, mesh_producer) {
+        (Some(ps), true) => super::state::pixel_reads(&base_vs.dxil, &ps.dxil),
+        _ => None,
+    };
+    let widened = if extra != 0 || pixel_rows.is_some() {
         let mut copy = [0u8; 32];
         for &(orig, new) in g.ps.as_ref().map_or(&[][..], |ps| &ps.splits[..]) {
             if orig < 32 && new < 32 {
                 copy[new as usize] = orig as u8 + 1;
             }
         }
-        if g.vs_source.pool_has_it() && !g.vs_source.extra_cached(rect, extra, copy) {
+        if g.vs_source.pool_has_it() && !g.vs_source.extra_cached(rect, extra, copy, pixel_rows) {
             let s = g.vs_source.clone();
-            put_off(format!("{} {rect} {extra} {copy:?}", s.hash), move || drop(s.translate_extra(rect, extra, copy)));
+            put_off(format!("{} {rect} {extra} {copy:?} {pixel_rows:?}", s.hash), move || {
+                drop(s.translate_extra(rect, extra, copy, pixel_rows))
+            });
             return Pipe::Refused;
         }
-        match g.vs_source.translate_extra(rect, extra, copy) {
+        match g.vs_source.translate_extra(rect, extra, copy, pixel_rows) {
             Ok(h) => Some(h),
             Err(e) => {
                 t.refused_translation(&g.name, format!("extra outputs: {e}"));

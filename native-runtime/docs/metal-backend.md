@@ -1044,3 +1044,37 @@ The fault itself is not attributed to reuse. A reused view is the object the old
 from the same parent texture or `Buffer`. The host hands out a `Buffer` (pool, wrap of title pages, page range
 over holes) only while it holds it as current, so every heap entry names the same memory as on the old path.
 The kept views only lengthen the life of view objects, inside their parent. World runs fault on `main` too.
+
+## A mesh stage's rows, and what its pixel program reads (`Options::pixel_reads`, 29 November)
+
+Three of the title's pipelines lost every draw of a report window (~2,800-5,300, 1,900-2,600 and
+500-700 a window) to one conversion error: `Fragment input(s) user(half16),user(half17) mismatching
+mesh shader output type(s) or not written by mesh shader`.
+
+What the containers in the shader cache say (`native-shaders/containers/<hash>`, the translator's
+own `ISG1`/`OSG1`): all three producers are the same shape, a mesh program of nine parameters. Its
+`OSG1` is the position, `TEXCOORD 0..8` and `HALF 10..15` — sixteen rows of sixteen bytes, which at
+128 vertices is exactly Metal's 32,768 bytes a group, so the halves of `HALF 16` and `HALF 17`
+(the two halves of parameter 8) had no room and were left out. The pixel programs read
+`TEXCOORD 0..4` plus `HALF 10..17`: the rows of parameters 5, 6, 7 and 8 as halves. The vertex path
+has no such limit (31 rows), so the same convention works there and the mesh path alone lost the
+rows: the producer never learned which halves its pixel program was going to read.
+
+So the host now tells it. `state::pixel_reads(producer, pixel)` reads the pixel program's `ISG1`
+(`TEXCOORD` n, `HALF` i) and returns `Some(PixelReads)` only when the producer's `OSG1` lacks one of
+them, so every pipeline that already linked translates exactly as before. `glue::guess` passes it to
+`shaders::translate_extra` (`Options::pixel_reads`, part of the shader cache key), and `emit_fast`
+(`mesh_outputs_for_pixel`) adds the missing rows beside the ones the program exports, and only when
+the group's outputs would then exceed the limit, drops the rows the pixel program does not read to
+make room: the three pipelines above keep their position, the five `TEXCOORD`s and the eight `HALF`s
+it reads, 224 bytes a vertex (28,672 a group of 128), and link. The limit is measured with the same
+rule as `mesh_aligned_bytes`
+(`mesh_size`), so a translation never passes it.
+
+Behaviour is on by default; `VICTORY_NO_MESH_PIXEL_ROWS=1` (a `TRANSLATION_SWITCHES` entry, part of
+the cache key) translates as before. Verified: unit tests with hand-written GFX10
+(`emit/graphics.rs`, "a mesh producer writes the rows its pixel program reads" and "…drops rows its
+pixel program does not read") and a link on the device (`native/mesh_tests.rs`,
+"a_mesh_program_writes_the_halves_its_pixel_program_reads": the same pipeline is refused without the
+rows and draws the halves of parameter 8 with them). Not run: the game, so the three real pipelines
+are unverified on the device.

@@ -1671,6 +1671,82 @@ mod tests {
         assert_eq!(super::super::over_limit_mesh_output_bytes(&h.dxil), None);
     }
 
+    /// A mesh program of `params` parameters, each exported from v1 (1.0, a plain dword), by a
+    /// group of 128 lanes: the shape the title's nine-parameter programs have.
+    fn mesh_params(params: u32) -> Vec<u8> {
+        let mut code = vec![
+            0xBEFE_0481, // s_mov_b64 exec, 1
+            0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5 (128 threads)
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0x7E02_02F2, // v_mov_b32 v1, 1.0
+        ];
+        for n in 0..params {
+            // exp param<n> v1, v1, v1, v1
+            code.extend([0xF800_020F | n << 4, 0x0101_0101]);
+        }
+        code.extend([
+            0xF800_08CF,
+            0x0101_0101, // exp pos0 v1, v1, v1, v1 done
+            0xF800_0941,
+            0x0000_0001, // exp prim v1 done
+            ENDPGM,
+        ]);
+        words(&code)
+    }
+
+    /// The index of every row named `name` in a translated program's `OSG1`.
+    fn rows_named(dxil: &[u8], name: &str) -> Vec<u32> {
+        let container = crate::Container::parse(dxil).unwrap();
+        let outs = super::super::signature(container.part(FourCC::OSG1).unwrap().data).unwrap();
+        outs.iter().filter(|e| e.name == name).map(|e| e.index).collect()
+    }
+
+    /// The mesh program of [`mesh_params`], translated with `reads` as `Options::pixel_reads`.
+    fn mesh_with_reads(c: &[u8], reads: Option<super::super::PixelReads>) -> crate::emit::HostShader {
+        let options = super::super::Options {
+            wave32_host: true,
+            zero_copy_memory: true,
+            pixel_reads: reads,
+            ..Default::default()
+        };
+        super::super::translate_with(c, options).unwrap()
+    }
+
+    /// A mesh producer writes the rows its pixel program reads (`Options::pixel_reads`), beside
+    /// the ones it exports when they fit: the converter refuses a pipeline whose fragment inputs
+    /// the mesh stage does not write (`user(half16),user(half17)` not written by mesh shader:
+    /// three of the title's pipelines, ~5,200 draws a window).
+    #[test]
+    fn a_mesh_producer_writes_the_rows_its_pixel_program_reads() {
+        let c = container(HwStage::Vs, &mesh_params(8), &meta_with(&[rec(2, 0, 0, 0)])).unwrap();
+        // The pixel program reads parameters 0-2 as dwords and the halves of parameter 7: `HALF`
+        // 14 and 15 (the game's `user(half16),user(half17)` is one parameter later).
+        let reads = super::super::PixelReads { dwords: 0b111, halves: 0b11 << 14 };
+        let before = mesh_with_reads(&c, None);
+        assert!(rows_named(&before.dxil, HALF).is_empty(), "{:?}", rows_named(&before.dxil, HALF));
+        let after = mesh_with_reads(&c, Some(reads));
+        assert_eq!(rows_named(&after.dxil, HALF), [14, 15]);
+        // Room for them: nothing the program exports is dropped.
+        assert_eq!(rows_named(&after.dxil, "TEXCOORD"), (0..8).collect::<Vec<u32>>());
+        assert_eq!(super::super::over_limit_mesh_output_bytes(&after.dxil), None);
+    }
+
+    /// Where they do not fit, the rows the pixel program does not read make way: fourteen
+    /// parameters are fifteen rows with the position, and two more halves would pass the 32 KiB a
+    /// group Metal allows, so the nine dwords the pixel program does not read give the room.
+    #[test]
+    fn a_mesh_producer_drops_rows_its_pixel_program_does_not_read() {
+        let c = container(HwStage::Vs, &mesh_params(14), &meta_with(&[rec(2, 0, 0, 0)])).unwrap();
+        let before = mesh_with_reads(&c, None);
+        assert_eq!(rows_named(&before.dxil, "TEXCOORD"), (0..14).collect::<Vec<u32>>());
+        assert!(rows_named(&before.dxil, HALF).is_empty());
+        let reads = super::super::PixelReads { dwords: 0b11111, halves: 0b11 << 16 };
+        let after = mesh_with_reads(&c, Some(reads));
+        assert_eq!(rows_named(&after.dxil, HALF), [16, 17]);
+        assert_eq!(rows_named(&after.dxil, "TEXCOORD"), [0, 1, 2, 3, 4]);
+        assert_eq!(super::super::over_limit_mesh_output_bytes(&after.dxil), None);
+    }
+
     #[test]
     fn a_mesh_mask_join_reads_each_lanes_bit_of_the_scalar_pair() {
         let code = [

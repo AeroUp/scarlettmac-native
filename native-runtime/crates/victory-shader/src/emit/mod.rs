@@ -311,6 +311,7 @@ pub const TRANSLATION_SWITCHES: &[&str] = &[
     "VICTORY_DEBUG_VS_POS",
     "VICTORY_DEBUG_VS_TRI",
     "VICTORY_NO_LOCKSTEP",
+    "VICTORY_NO_MESH_PIXEL_ROWS",
 ];
 
 /// The [`TRANSLATION_SWITCHES`] that are set, as `NAME=value` lines in the
@@ -489,6 +490,16 @@ pub struct UserData {
     pub dword: u32,
 }
 
+/// What a pixel program reads of its producer's outputs, for a producer whose rows are limited:
+/// `dwords` (bit n: `TEXCOORD` n, the parameter's own 32 bits) and `halves` (bit i: the element
+/// named by `graphics::HALF`, index i — the half a 16-bit interpolation of parameter `i / 2`
+/// reads).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PixelReads {
+    pub dwords: u32,
+    pub halves: u64,
+}
+
 /// How a translation is made.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Options {
@@ -533,6 +544,13 @@ pub struct Options {
     /// A guessed graphics vertex shader that must also write these parameters (bit n: `TEXCOORD`
     /// n, undefined values) because its pixel shader reads them.
     pub extra_params: u32,
+    /// What the pipeline's pixel program reads of a guessed producer's output rows
+    /// ([`PixelReads`]), when the host knows it: a mesh program's rows are limited to 32 KiB a
+    /// group ([`METAL_MESH_OUTPUT_BYTES`]), so the rows it reads are the ones that must fit (the
+    /// converter refuses a pipeline whose fragment inputs the mesh stage does not write:
+    /// `user(half16),user(half17)` not written by mesh shader). `None`: every row the code can
+    /// export, as before.
+    pub pixel_reads: Option<PixelReads>,
     /// For the extra parameters: `copy_params[m] = n + 1` writes the values of `TEXCOORD` n to
     /// `TEXCOORD` m too (a pixel input split off one read two ways, [`HostShader::splits`]).
     pub copy_params: [u8; 32],
@@ -679,6 +697,104 @@ pub fn over_limit_mesh_output_bytes(dxil: &[u8]) -> Option<u32> {
     metal_mesh_output_bytes(dxil).filter(|&bytes| bytes > METAL_MESH_OUTPUT_BYTES)
 }
 
+/// A guessed program's parameter row: four channels whatever the code exports, an interpolated
+/// `TEXCOORD` or `HALF` (`graphics::HALF`).
+fn mesh_row(name: &str, index: u32, row: u32) -> container::SigElement {
+    container::SigElement {
+        name: name.into(),
+        index,
+        kind: 0,
+        comp: 9,
+        interp: 0,
+        row: Some(row),
+        col: 0,
+        cols: 4,
+        usage: 0,
+        half: false,
+    }
+}
+
+/// A mesh producer's outputs for the pixel program that reads `reads` ([`Options::pixel_reads`]):
+/// the rows it reads are added when they are missing, beside the ones the program writes, and
+/// when the group's outputs would then exceed Metal's limit ([`METAL_MESH_OUTPUT_BYTES`]) the
+/// rows it does not read are dropped to make room.
+///
+/// Measured on the title (three pipelines, ~5,200 draws a window): a mesh program that exports
+/// nine parameters is at the limit with its position and its nine dwords alone, so the halves of
+/// its last parameter were left out and the converter refused the pipeline
+/// (`user(half16),user(half17)` not written by mesh shader).
+fn mesh_outputs_for_pixel(
+    outputs: &mut Vec<container::SigElement>,
+    prims: &[container::SigElement],
+    reads: PixelReads,
+    ms: &crate::native::MeshIo,
+) {
+    let read = |e: &container::SigElement| {
+        e.kind == 0
+            && match e.name.as_str() {
+                "TEXCOORD" => e.index < 32 && reads.dwords >> e.index & 1 != 0,
+                name => name == graphics::HALF && e.index < 64 && reads.halves >> e.index & 1 != 0,
+            }
+    };
+    let mut wanted: Vec<(&'static str, u32)> = Vec::new();
+    for n in (0..32u32).filter(|n| reads.dwords >> n & 1 != 0) {
+        if !outputs.iter().any(|e| e.kind == 0 && e.name == "TEXCOORD" && e.index == n) {
+            wanted.push(("TEXCOORD", n));
+        }
+    }
+    for i in (0..64u32).filter(|i| reads.halves >> i & 1 != 0) {
+        if !outputs.iter().any(|e| e.kind == 0 && e.name == graphics::HALF && e.index == i) {
+            wanted.push((graphics::HALF, i));
+        }
+    }
+    if wanted.is_empty() {
+        return;
+    }
+    // The size Metal tests, as `mesh_aligned_bytes` measures a translation's own rows.
+    let fits = |els: &[container::SigElement]| {
+        let record = |els: &[container::SigElement]| {
+            let sizes: Vec<(u8, u8)> =
+                els.iter().filter(|e| e.row.is_some()).map(|e| (e.kind, e.cols)).collect();
+            mesh_size::record_bytes(&sizes)
+        };
+        mesh_size::total_bytes(
+            record(els),
+            record(prims),
+            ms.max_vertices.max(1).next_multiple_of(4),
+            ms.max_primitives,
+        ) <= METAL_MESH_OUTPUT_BYTES
+    };
+    let next_row = |els: &[container::SigElement]| {
+        els.iter().filter_map(|e| e.row).map(|r| r + 1).max().unwrap_or(0)
+    };
+    let add = |els: &[container::SigElement], rows: &[(&'static str, u32)]| {
+        let mut out = els.to_vec();
+        let mut row = next_row(els);
+        for &(name, index) in rows {
+            out.push(mesh_row(name, index, row));
+            row += 1;
+        }
+        out
+    };
+    let together = add(outputs, &wanted);
+    if fits(&together) {
+        *outputs = together;
+        return;
+    }
+    // No room beside them: the rows the pixel program does not read make way, and the rows it
+    // does read are added while the group's outputs still fit.
+    let mut kept: Vec<container::SigElement> =
+        outputs.iter().filter(|e| e.kind != 0 || read(e)).cloned().collect();
+    for &(name, index) in &wanted {
+        let candidate = add(&kept, &[(name, index)]);
+        if !fits(&candidate) {
+            break;
+        }
+        kept = candidate;
+    }
+    *outputs = kept;
+}
+
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container, without write marks.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
@@ -773,6 +889,14 @@ fn emit_fast(
     let pixel = native.stage == HwStage::Ps;
     let mut inputs = sig(FourCC::ISG1)?;
     let mut outputs = sig(FourCC::OSG1)?;
+    // Per-primitive outputs are constant. The console never exports a
+    // primitive id or cull flag a mesh shader writes (it culls with the
+    // primitive export), so those rows are left out.
+    let mut prims = sig(FourCC::PSG1)?;
+    prims.retain(|e| !matches!(e.kind, 10 | 30));
+    for e in &mut prims {
+        e.interp = 1;
+    }
     if pixel {
         for e in outputs.iter_mut().filter(|e| {
             e.kind == 16 && e.comp == 9 && e.index < 8 && options.integer_targets >> e.index & 1 != 0
@@ -787,20 +911,19 @@ fn emit_fast(
             if outputs.iter().any(|e| e.kind == 0 && e.index == n && e.name == "TEXCOORD") {
                 continue;
             }
-            outputs.push(container::SigElement {
-                name: "TEXCOORD".into(),
-                index: n,
-                kind: 0,
-                comp: 9,
-                interp: 0,
-                row: Some(row),
-                col: 0,
-                cols: 4,
-                usage: 0,
-                half: false,
-            });
+            outputs.push(mesh_row("TEXCOORD", n, row));
             row += 1;
         }
+    }
+    // A mesh producer writes the rows its pixel program reads, and only those where they do not
+    // fit (its rows are limited to 32 KiB a group): the converter refuses a pipeline whose
+    // fragment inputs the mesh stage does not write.
+    if !pixel
+        && std::env::var_os("VICTORY_NO_MESH_PIXEL_ROWS").is_none()
+        && let crate::native::StageIo::Ms(ms) = &native.io
+        && let Some(reads) = options.pixel_reads
+    {
+        mesh_outputs_for_pixel(&mut outputs, &prims, reads, ms);
     }
     // Interpolation as DXC declares it by default; pixel inputs that are
     // read get the mode their barycentrics say.
@@ -822,14 +945,6 @@ fn emit_fast(
         for e in inputs.iter_mut().filter(|e| e.kind == 3) {
             e.interp = 5;
         }
-    }
-    // Per-primitive outputs are constant. The console never exports a
-    // primitive id or cull flag a mesh shader writes (it culls with the
-    // primitive export), so those rows are left out.
-    let mut prims = sig(FourCC::PSG1)?;
-    prims.retain(|e| !matches!(e.kind, 10 | 30));
-    for e in &mut prims {
-        e.interp = 1;
     }
     // A mesh group's id arrives multiplied by max(threads, vertices,
     // primitives) (the code divides by that); the thread count is in PSV0

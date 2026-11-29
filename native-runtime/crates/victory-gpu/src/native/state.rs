@@ -808,6 +808,17 @@ pub fn vertex_inputs(dxil: &[u8]) -> Option<Vec<(String, u32)>> {
 
 /// The `TEXCOORD` indices of a translated shader's `ISG1` (inputs) or `OSG1` (outputs) as a mask.
 pub fn texcoords(dxil: &[u8], fourcc: victory_shader::FourCC) -> u32 {
+    inputs_named(dxil, fourcc, b"TEXCOORD") as u32
+}
+
+/// The `HALF` (`victory_shader::emit::graphics::HALF`) indices of a shader's inputs or outputs as
+/// a mask: the halves of the parameters a guessed program's 16-bit interpolation reads.
+pub fn halves(dxil: &[u8], fourcc: victory_shader::FourCC) -> u64 {
+    inputs_named(dxil, fourcc, b"HALF")
+}
+
+/// [`texcoords`] for any semantic name, as a 64-bit mask.
+fn inputs_named(dxil: &[u8], fourcc: victory_shader::FourCC, wanted: &[u8]) -> u64 {
     use victory_shader::Container;
     let Some(part) = Container::parse(dxil).ok().and_then(|c| c.part(fourcc).map(|p| p.data.to_vec())) else {
         return 0;
@@ -817,11 +828,26 @@ pub fn texcoords(dxil: &[u8], fourcc: victory_shader::FourCC) -> u32 {
     for i in 0..word(0) as usize {
         let at = 8 + 32 * i;
         let name = part.get(word(at + 4) as usize..).and_then(|t| t.split(|&b| b == 0).next()).unwrap_or(&[]);
-        if name == b"TEXCOORD" && word(at + 12) == 0 && word(at + 8) < 32 {
+        if name == wanted && word(at + 12) == 0 && word(at + 8) < 64 {
             mask |= 1 << word(at + 8);
         }
     }
     mask
+}
+
+/// What a pixel shader reads of its producer's rows, for the producer's translation
+/// (`Options::pixel_reads`): `dwords` (bit n: `TEXCOORD` n) and `halves` (bit i: `HALF` i) of its
+/// `ISG1`, and only when the producer does not declare one of them already (every other
+/// pipeline needs no different translation).
+pub fn pixel_reads(producer: &[u8], ps: &[u8]) -> Option<victory_shader::emit::PixelReads> {
+    use victory_shader::FourCC;
+    let reads = victory_shader::emit::PixelReads {
+        dwords: texcoords(ps, FourCC::ISG1),
+        halves: halves(ps, FourCC::ISG1),
+    };
+    let written = (texcoords(producer, FourCC::OSG1) as u64, halves(producer, FourCC::OSG1));
+    let missing = (reads.dwords as u64) & !written.0 != 0 || reads.halves & !written.1 != 0;
+    missing.then_some(reads)
 }
 
 /// The render targets a pixel shader writes (`SV_Target` index and write mask), from its DXIL
