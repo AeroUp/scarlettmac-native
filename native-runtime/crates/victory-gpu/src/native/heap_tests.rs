@@ -60,7 +60,7 @@ impl Heap {
 /// view's resource: the host reads each view's resource as a real object (a texture view's
 /// descriptor words, `descriptor::texture_words`), so a made-up key would be dereferenced. Its
 /// texels are those of the host texture a test registers for it, not read from its memory.
-fn texture_object(size: (u64, u32), flags: u32) -> usize {
+pub(super) fn texture_object(size: (u64, u32), flags: u32) -> usize {
     // Memory for the objects to stand at, kept for the run: they are never released.
     static MEMORY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let memory =

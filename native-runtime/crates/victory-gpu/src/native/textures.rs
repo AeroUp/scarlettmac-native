@@ -95,6 +95,10 @@ impl TextureInfo {
     pub fn desc(&self) -> Option<TextureDesc> {
         let depth = self.flags & DEPTH_STENCIL != 0;
         let mut format = format(self.format)?;
+        // A stencil view's format names no texture the host can make.
+        if format == Format::X32Stencil8 {
+            return None;
+        }
         // A typeless 32-bit float is a depth target when the texture is one.
         if depth && format == Format::R32Float {
             format = Format::D32Float;

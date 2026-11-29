@@ -3257,7 +3257,7 @@ Now a depth texture gets a colour twin (`TexDim::D2` or `TexDim::D2Array`, with 
 
 Guesses:
 * The title writes `k / 65535` through an `R16_UNORM` view of the 32-bit plane, the very float its draws rasterise for that depth. VIctory's D3D12 path converts `k` to `k * 0x37800080`; the host writes the float the shader stores.
-* The stencil plane's unordered views (`R8_UINT`) still reach nothing.
+* The stencil plane's unordered views (`R8_UINT`) reached nothing until the stencil twins (next section).
 
 Cost: one twin and one buffer of its size for each depth texture compute writes. One world run made 108 twins: the material depth, 3 other depth targets of 1280x720 to 1920x1080, and 104 shadow maps of 512x384 to 1536x1536. Had they all been alive at once, that would be about 97 MB of twins and as much in buffers.
 
@@ -3266,6 +3266,15 @@ Measured on one Mac (M4 Pro, 48 GB, Series S, warm cache), on a working branch (
 * With twins both ways (r164): 480 s with no GPU error, 1.8 to 1.9 world frames a second.
 
 Tests: `tests::a_draw_tests_against_the_depth_compute_wrote_through_an_unordered_view` (needs the Shader Converter: in one list, a depth clear, a `tex_fill` dispatch that writes x / 255 through an `R32_FLOAT` unordered view of a `D32_FLOAT` texture, then a full-screen draw at depth 0.02 tested `LessEqual`; it passes at columns 6 and up, and on main it passes nowhere), `texture_tests::an_unordered_view_of_a_depth_texture_writes_a_colour_twin`, and `texture_tests::a_depth_twin_and_its_depth_plane_hold_the_same_texels` (DXGI 118 and a 16-bit depth texture: what the twin holds goes into the depth plane and back bit for bit).
+
+## The stencil plane: stencil views and stencil twins (#11)
+
+The host mapped no stencil view format: DXGI 22 `X32_TYPELESS_G8X24_UINT`, 47 `X24_TYPELESS_G8_UINT` and the console's 120 `X16_TYPELESS_G8_UINT` (the stencil of its `D16_UNORM_S8_UINT`, 118) all gave `None`, so such a shader view showed the depth texture (whose channels read the depth) or its `R32Float` twin (green 0). In one traced world frame 529 view uses had format 22 and 12 had format 120. The RT lighting's tile classifier (`113a4779d954d6d2`) gathers the green channel of a 120 view of the 1280x720 material depth and tests it as an integer: every tile read stencil 0, none was counted, and the whole ray-traced lighting chain got `[0,1,1]` records.
+
+* **Stencil views.** 22, 47 and 120 decode to `Format::X32Stencil8` (`descriptors::format`; a title texture of that format is none the host makes, `TextureInfo::desc`). The Metal backend makes it an `X32_Stencil8` view of the `Depth32Float_Stencil8` texture with the swizzle (0, stencil, 0, 1) (`gfx::stencil_view`), so `image_load` and a gather of component 1 read the stencil where D3D has it. The translator declares every texture `float4`; Metal's texture unit hands the shader the integer's bits, which the console's programs test as integers. An `R8_UINT` view of a depth and stencil texture is the same view without the swizzle. Guess: the console's stencil views read 0 and 1 in the other channels, as D3D12 drivers return them; the programs seen read green alone.
+* **Stencil twins.** Metal cannot write a depth and stencil texture from a shader, so the first unordered `R8_UINT` view of a `D32FloatS8` texture's stencil plane makes an `R8Uint` twin (`NativeHost::depth_twin`, `Plane::Stencil`), as depth-plane views make the depth twins, with its own newer side. Its copies go through the staging buffer and a stencil view of the depth texture, whose copies to and from buffer rows move the stencil plane (`MTLBlitOptionStencilFromDepthStencil`, `gfx::plane_rows`). Draws and copies use both planes; a clear uses the planes it clears. Stencil views and `R8_UINT` views made after the twin read it (the swizzled `R8Uint` view). `VICTORY_DEPTH_TWINS=0` turns stencil twins off with the depth ones. Cost: a byte a texel per twin and per copy, 0.9 MB for the material depth.
+
+Tests (`native::tests::stencil_tests`, hand-assembled GFX10 compute programs translated as the title's, each failing on main): `a_draws_stencil_reads_through_an_x32_g8x24_view` (19 with a 22 view) and `a_draws_stencil_reads_through_the_consoles_x16_g8_view` (118 with a 120 view): a draw writes stencil 0x5A (REPLACE) left of x = 8 over a clear to 0x11, a compute program loads and gathers component 1 through the stencil view and reads 0x5A and 0x11, and the depth view (21, 119) still reads the draw's depth; on main every channel read the depth. `compute_writes_the_stencil_a_draw_tests_and_a_view_reads`: an `R8_UINT` unordered view writes 0x5A right of x = 8, an EQUAL 0x5A draw paints there alone (on main nowhere), and a stencil view reads what a later draw replaced.
 
 ## Command buffers of at most N passes
 

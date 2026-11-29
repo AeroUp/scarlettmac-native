@@ -335,7 +335,40 @@ fn pixel_format(f: Format) -> MTLPixelFormat {
         Format::R16Snorm => MTLPixelFormat::R16Snorm,
         Format::R8Snorm => MTLPixelFormat::R8Snorm,
         Format::Rgb10a2Uint => MTLPixelFormat::RGB10A2Uint,
+        Format::X32Stencil8 => MTLPixelFormat::X32_Stencil8,
     }
+}
+
+/// How a view of `source` shows `view`'s stencil, when it is a stencil view: the pixel format and
+/// channel swizzle it is made with, and the format it answers to. A stencil-plane view of a depth
+/// and stencil texture (`X32Stencil8`, or `R8Uint`, D3D's `R8_UINT` view of the stencil plane) is
+/// Metal's `X32_Stencil8` view of it, and a stencil view of an `R8Uint` texture (a stencil twin)
+/// is that texture; either reads the stencil as an unsigned integer in red. D3D reads the
+/// `*_G8*_UINT` formats' stencil in green, so an `X32Stencil8` view moves it there with a swizzle:
+/// (0, stencil, 0, 1). Guess: the console's stencil views read 0 and 1 in the other channels too,
+/// as D3D12 drivers return them; the title's programs seen read green alone.
+fn stencil_view(source: MTLPixelFormat, view: Format) -> Option<(MTLPixelFormat, MTLTextureSwizzleChannels)> {
+    let format = match (source, view) {
+        (MTLPixelFormat::Depth32Float_Stencil8, Format::X32Stencil8 | Format::R8Uint) => MTLPixelFormat::X32_Stencil8,
+        (MTLPixelFormat::R8Uint, Format::X32Stencil8) => MTLPixelFormat::R8Uint,
+        _ => return None,
+    };
+    let swizzle = if view == Format::X32Stencil8 {
+        MTLTextureSwizzleChannels {
+            red: MTLTextureSwizzle::Zero,
+            green: MTLTextureSwizzle::Red,
+            blue: MTLTextureSwizzle::Zero,
+            alpha: MTLTextureSwizzle::One,
+        }
+    } else {
+        MTLTextureSwizzleChannels {
+            red: MTLTextureSwizzle::Red,
+            green: MTLTextureSwizzle::Green,
+            blue: MTLTextureSwizzle::Blue,
+            alpha: MTLTextureSwizzle::Alpha,
+        }
+    };
+    Some((format, swizzle))
 }
 
 /// Whether a texture of `from` may be viewed as `to`: uncompressed formats of one texel size, or
@@ -1278,15 +1311,16 @@ impl ResourceBackend for Metal {
         // over a depth buffer): it keeps its own, and shaders read it as the
         // float it holds.
         let source = t.tex.pixelFormat();
-        let format = if is_depth(source) {
-            source
-        } else {
-            pixel_format(v.format)
+        let stencil = stencil_view(source, v.format);
+        let format = match stencil {
+            Some((f, _)) => f,
+            None if is_depth(source) => source,
+            None => pixel_format(v.format),
         };
-        let title_format = if is_depth(source) { t.format } else { v.format };
+        let title_format = if is_depth(source) && stencil.is_none() { t.format } else { v.format };
         // Metal asserts on a format it cannot cast the texture to, too: a title view left in a
         // heap over a resource object the title has since made anew, with another format.
-        if format != source && !castable(t.format, v.format) {
+        if stencil.is_none() && format != source && !castable(t.format, v.format) {
             return Err(format!("a {:?} view of a {:?} texture", v.format, t.format));
         }
         // Metal asserts (it does not return nil) on a range past the texture, which a
@@ -1310,8 +1344,12 @@ impl ResourceBackend for Metal {
         };
         // SAFETY: the ranges are inside the texture.
         let tex = unsafe {
-            t.tex
-                .newTextureViewWithPixelFormat_textureType_levels_slices(format, ty, levels, layers)
+            match stencil {
+                Some((_, swizzle)) => t.tex.newTextureViewWithPixelFormat_textureType_levels_slices_swizzle(
+                    format, ty, levels, layers, swizzle,
+                ),
+                None => t.tex.newTextureViewWithPixelFormat_textureType_levels_slices(format, ty, levels, layers),
+            }
         }
         .ok_or("newTextureView refused (format not view-compatible)")?;
         Ok(Texture {
@@ -2957,6 +2995,7 @@ impl Metal {
                     ) else {
                         continue;
                     };
+                    let (tex, option, mip0, slice0) = plane_rows(dst);
                     // SAFETY: buffer bounds, pitches, alignments, and texture region are validated above.
                     unsafe {
                         e.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
@@ -2965,11 +3004,11 @@ impl Metal {
                             *row_pitch,
                             slice_bytes,
                             size(*sz),
-                            &dst.tex,
-                            *dst_slice,
-                            *dst_mip,
+                            &tex,
+                            slice0 + *dst_slice,
+                            mip0 + *dst_mip,
                             origin(*dst_origin),
-                            depth_plane(dst),
+                            option,
                         )
                     };
                 }
@@ -2998,19 +3037,20 @@ impl Metal {
                     ) else {
                         continue;
                     };
+                    let (tex, option, mip0, slice0) = plane_rows(src);
                     // SAFETY: buffer bounds, pitches, alignments, and texture region are validated above.
                     unsafe {
                         e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
-                            &src.tex,
-                            *src_slice,
-                            *src_mip,
+                            &tex,
+                            slice0 + *src_slice,
+                            mip0 + *src_mip,
                             origin(*src_origin),
                             size(*sz),
                             &dst.0.buf,
                             dst_off,
                             *row_pitch,
                             slice_bytes,
-                            depth_plane(src),
+                            option,
                         )
                     };
                 }
@@ -3029,6 +3069,20 @@ impl Metal {
         e.endEncoding();
         Ok(())
     }
+}
+
+/// What a copy between `t` and buffer rows goes through: the texture, the blit option and the
+/// offsets of `t`'s levels and slices in it. A depth and stencil texture's rows are its depth
+/// plane; a stencil view's (`X32_Stencil8`, [`stencil_view`]) are the stencil plane of the depth
+/// and stencil texture it views, a byte a texel.
+fn plane_rows(t: &Texture) -> (Retained<ProtocolObject<dyn MTLTexture>>, MTLBlitOption, usize, usize) {
+    if t.tex.pixelFormat() == MTLPixelFormat::X32_Stencil8
+        && let Some(parent) = t.tex.parentTexture()
+    {
+        return (parent, MTLBlitOption::StencilFromDepthStencil, t.tex.parentRelativeLevel(), t.tex.parentRelativeSlice());
+    }
+    let option = if t.format == Format::D32FloatS8 { MTLBlitOption::DepthFromDepthStencil } else { MTLBlitOption::None };
+    (t.tex.clone(), option, 0, 0)
 }
 
 /// The blit option a copy between `t` and buffer rows takes: a depth and stencil texture's rows

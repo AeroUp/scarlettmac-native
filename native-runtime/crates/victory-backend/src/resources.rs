@@ -74,6 +74,12 @@ pub enum Format {
     R16Snorm,
     R8Snorm,
     Rgb10a2Uint,
+    /// The stencil plane of a [`Format::D32FloatS8`] texture as a shader reads it (DXGI
+    /// `X32_TYPELESS_G8X24_UINT`, `X24_TYPELESS_G8_UINT` and the console's `X16_TYPELESS_G8_UINT`):
+    /// a view, never a texture of its own. The 8-bit stencil reads in the green channel, as D3D
+    /// has it; a copy of such a view to or from buffer rows moves the stencil plane, a byte a
+    /// texel.
+    X32Stencil8,
 }
 
 impl Format {
@@ -88,7 +94,7 @@ impl Format {
             Rgba16Float | Rg32Float | Rgba16Unorm | Rgba16Snorm | Rg32Uint | Rgba16Uint => (1, 8),
             Bc1 | Bc1Srgb | Bc4 => (4, 8),
             Bc2 | Bc3 | Bc3Srgb | Bc5 | Bc6h | Bc6hSigned | Bc7 | Bc7Srgb => (4, 16),
-            R8Unorm | A8Unorm | R8Uint | R8Snorm => (1, 1),
+            R8Unorm | A8Unorm | R8Uint | R8Snorm | X32Stencil8 => (1, 1),
             R16Unorm | R16Float | R16Uint | R16Snorm | D16Unorm | Rg8Unorm | Rg8Uint | Rg8Snorm | Bgr5a1Unorm | Abgr4Unorm => (1, 2),
             Rgba32Float | Rgba32Uint => (1, 16),
         }
@@ -109,6 +115,7 @@ impl Format {
                 | R16Uint
                 | Rgba16Uint
                 | Rgb10a2Uint
+                | X32Stencil8
         )
     }
 
