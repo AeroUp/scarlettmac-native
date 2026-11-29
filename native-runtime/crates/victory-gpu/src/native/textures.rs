@@ -2131,6 +2131,9 @@ impl<B: PresentBackend> Title<B> {
             self.released.remove(&key);
             self.unloaded.insert(key);
         }
+        if self.target_sync_named {
+            self.read_held_change(key);
+        }
         if let Some(t) = self.textures.get_mut(&key) {
             // Sampled and written straight in title memory: the GPU writes the title's pages.
             if t.zero_copy {
@@ -3485,12 +3488,12 @@ impl SyncCost {
         if since.elapsed().as_secs() >= 1 {
             let take = |a: &std::sync::atomic::AtomicU64| a.swap(0, std::sync::atomic::Ordering::Relaxed);
             tracing::info!(
-                "texture sync in the last {:.1} s: {} batches, {} textures ({} for the first time, {} unchanged, {} blank, {} partly unreadable), {} MiB; under the lock: probes of {} hot textures {} ms ({} read whole, {} MiB), of blank ones {} ms, uploads {} ms; off it: {} ms (on its threads: read {} ms, hash {} ms, detile {} ms); placements replaced {} ({} by one that was there before); changes under targets nothing wrote left for a submission that names them {} ({} MiB)",
+                "texture sync in the last {:.1} s: {} batches, {} textures ({} for the first time, {} unchanged, {} blank, {} partly unreadable), {} MiB; under the lock: probes of {} hot textures {} ms ({} read whole, {} MiB), of blank ones {} ms, uploads {} ms; off it: {} ms (on its threads: read {} ms, hash {} ms, detile {} ms); placements replaced {} ({} by one that was there before); changes under targets nothing wrote left for a submission that names them {} ({} MiB), read at the GPU's first write {}",
                 since.elapsed().as_secs_f32(), s[0], s[1], s[2], s[3], s[4], s[5], s[6] >> 20,
                 take(&HOT), s[7] / 1000, take(&WHOLE_PROBES[0]), take(&WHOLE_PROBES[1]) >> 20, s[8] / 1000, s[9] / 1000,
                 s[10] / 1000, s[11] / 1000, s[12] / 1000, s[13] / 1000,
                 take(&REPLACED[0]), take(&REPLACED[1]),
-                take(&TARGET_WAITS[0]), take(&TARGET_WAITS[1]) >> 20
+                take(&TARGET_WAITS[0]), take(&TARGET_WAITS[1]) >> 20, take(&HELD_READ_AT_WRITE)
             );
             *sum = None;
         }
@@ -4700,7 +4703,50 @@ impl<B: PresentBackend> Title<B> {
         for &key in &named {
             *self.budget.named.entry(key).or_default() += 1;
         }
+        // `VICTORY_TARGET_SYNC_NAMED`: a target the submission's commands use outside its tables
+        // (drawn on, cleared, copied or resolved from or into) is named too, so a change held for
+        // a name is read before that use. Its budget standing is left as it was.
+        if self.target_sync_named {
+            for key in self.used_by_commands(&all) {
+                if let Some(t) = self.textures.get_mut(&key) {
+                    t.last_named = naming;
+                }
+            }
+        }
         named
+    }
+
+    /// The textures whose change [`waits_for_name`] may hold that `lists`' commands use outside
+    /// their tables ([`command_textures`]): the host texture itself, or one of its target views.
+    fn used_by_commands(&self, lists: &[&NativeList<B>]) -> Vec<usize> {
+        let used = command_textures(lists);
+        if used.is_empty() {
+            return Vec::new();
+        }
+        let at = |t: &Rc<B::Texture>| Rc::as_ptr(t) as *const () as usize;
+        self.textures
+            .iter()
+            .filter(|(_, t)| for_the_gpu(&t.info) && !t.gpu_written)
+            .filter(|(_, t)| used.contains(&at(&t.texture)) || t.target_views.iter().any(|(_, v)| used.contains(&at(v))))
+            .map(|(&key, _)| key)
+            .collect()
+    }
+
+    /// `VICTORY_TARGET_SYNC_NAMED`: a change held for a name under `key` ([`waits_for_name`]) is
+    /// read now, before the GPU first writes the texture: from then on its host copy is no longer
+    /// filled from title memory ([`Tracked::kept_from_memory`]), and the draw that loads or blends
+    /// onto it, or the partial clear or copy into it, must start from the title's bytes. A draw is
+    /// made the GPU's at the first submission after it is recorded, which need not be the one
+    /// that submits it, so naming alone does not cover it.
+    fn read_held_change(&mut self, key: usize) {
+        let held = !self.released.contains_key(&key)
+            && self.textures.get(&key).is_some_and(|t| for_the_gpu(&t.info) && !t.gpu_written)
+            && watch(|w| w.dirty.remove(&key));
+        if held {
+            HELD_READ_AT_WRITE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let jobs = self.jobs(vec![key]);
+            self.sync(jobs);
+        }
     }
 
     /// The submission that [`Self::keep_named`] returned `named` for is with its queue: what only
@@ -4969,8 +5015,12 @@ impl<B: PresentBackend> Title<B> {
 static TARGET_WAITS: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
+/// For the same trace: changes held for a name that were read when the GPU first wrote the
+/// texture instead ([`Title::read_held_change`]).
+static HELD_READ_AT_WRITE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// With `VICTORY_TARGET_SYNC_NAMED=1`: whether a change the scanner or a probe found in the title
-/// memory of `info` waits for a submission whose tables name it rather than being read at
+/// memory of `info` waits for a submission that names it rather than being read at
 /// submission `serial`, which did not ([`Tracked::last_named`]).
 ///
 /// A texture the title made for the GPU to write (render target, depth, unordered access) whose
@@ -4978,15 +5028,52 @@ static TARGET_WAITS: [std::sync::atomic::AtomicU64; 2] =
 /// drew or cleared were read and uploaded whole about 1.5 times a frame, every read finding new
 /// bytes (the title places transient buffers over that heap memory), some 370 MiB a frame
 /// (docs/native-host.md, "What a world frame's texture reads are"). Their memory is only worth
-/// reading when a submission samples them. A texture sampled or written through a table is named
-/// by it and still reads its change before that submission's work; textures filled only from title
-/// memory (streamed, CPU written) are unaffected.
+/// reading when a submission uses them. A texture sampled or written through a table, or that a
+/// command uses outside the tables (drawn on, cleared, copied or resolved from or into:
+/// [`command_textures`]), is named by that submission and still reads its change before its work;
+/// the GPU's first write reads it too ([`Title::read_held_change`]). Textures filled only from
+/// title memory (streamed, CPU written) are unaffected.
 ///
 /// shortcut: a shader that indexes the heap itself is not a name ([`Title::keep_named`]), so a
-/// target it samples keeps the content of its last read until a table names it or the GPU writes it.
+/// target it samples keeps the content of its last read until a table or a command names it or
+/// the GPU writes it.
 pub(super) fn waits_for_name(info: &TextureInfo, gpu_written: bool, last_named: u64, serial: u64) -> bool {
-    let for_the_gpu = info.render_target() || info.flags & UNORDERED_ACCESS != 0;
-    for_the_gpu && !gpu_written && last_named != serial
+    for_the_gpu(info) && !gpu_written && last_named != serial
+}
+
+/// A texture the title made for the GPU to write (render target, depth, unordered access): what
+/// [`waits_for_name`] holds a change of.
+fn for_the_gpu(info: &TextureInfo) -> bool {
+    info.render_target() || info.flags & UNORDERED_ACCESS != 0
+}
+
+/// The host textures (by address) `lists`' commands themselves use, apart from what their tables
+/// name: draws' colour and depth targets, clears, copy and resolve sources and destinations, and
+/// the ambient stand-in's light. Each reads or keeps the texture's content.
+fn command_textures<B: GraphicsBackend>(lists: &[&NativeList<B>]) -> HashSet<usize> {
+    use super::list::Cmd;
+    let at = |t: &Rc<B::Texture>| Rc::as_ptr(t) as *const () as usize;
+    let mut out = HashSet::new();
+    for cmd in lists.iter().flat_map(|l| &l.cmds) {
+        match cmd {
+            Cmd::Draw { targets, .. } => out.extend(targets.color.iter().chain(&targets.depth).map(at)),
+            Cmd::Clear { color, depth, .. } => {
+                out.extend(color.iter().map(|(t, _)| at(t)).chain(depth.iter().map(|(t, ..)| at(t))))
+            }
+            Cmd::CopyTexture { src, dst, .. } => out.extend([at(src), at(dst)]),
+            Cmd::CopyBufferToTexture { dst, .. } => {
+                out.insert(at(dst));
+            }
+            Cmd::CopyTextureToBuffer { src, .. } => {
+                out.insert(at(src));
+            }
+            Cmd::Ambient { light, .. } => {
+                out.insert(at(light));
+            }
+            Cmd::Dispatch { .. } | Cmd::Copy { .. } | Cmd::Fill { .. } => {}
+        }
+    }
+    out
 }
 
 fn keys_to_sync(unloaded: &HashSet<usize>, dirty: &HashSet<usize>) -> Vec<usize> {

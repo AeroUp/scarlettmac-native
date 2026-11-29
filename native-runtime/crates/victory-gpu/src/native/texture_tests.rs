@@ -2806,6 +2806,13 @@ fn host_bytes(t: &mut Title<victory_metal::metal::Metal>, key: usize) -> Vec<u8>
     out
 }
 
+/// Held by the tests that run the scanner ([`crate::native::textures::scan_now`]): its marks and
+/// what it has seen are the process's, and one test's round would take another's change.
+fn scanning() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// `VICTORY_TARGET_SYNC_NAMED=1`: a change under a render target the GPU has not written is not
 /// read by a submission that does not name the target (in a world, 3840x2160 targets nothing drew
 /// were read and uploaded whole every frame); it stays marked, and the first submission whose
@@ -2815,6 +2822,7 @@ fn host_bytes(t: &mut Title<victory_metal::metal::Metal>, key: usize) -> Vec<u8>
 #[test]
 fn a_change_under_an_unwritten_target_waits_for_a_submission_that_names_it() {
     use crate::native::textures::{marked_changed, scan_now};
+    let _scanning = scanning();
     let Some((mut t, pool)) = budget_title() else { return };
     let quiet = NativeList::<victory_metal::metal::Metal>::default();
     // D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET: its first sight is the scanner's baseline.
@@ -2844,6 +2852,96 @@ fn a_change_under_an_unwritten_target_waits_for_a_submission_that_names_it() {
     assert_eq!(submit_listing(&mut t, &naming, key), (true, 1), "read when named");
     assert!(host_bytes(&mut t, key).iter().all(|&b| b == 0x66), "with the title's bytes");
     drop(records);
+}
+
+/// Submits `l` on `queue` of `t` as the host does, its draws' targets made the GPU's (`drew`)
+/// between the textures' sync and the encoding (`glue::submit`), and waits for it.
+fn submit_and_wait(t: &mut Title<victory_metal::metal::Metal>, l: NativeList<victory_metal::metal::Metal>, queue: usize, drew: &[usize]) {
+    let fence = queue + 100;
+    t.ensure_queue(queue).unwrap();
+    let named = t.keep_named(std::iter::once(&l));
+    t.sync_dirty();
+    for &key in drew {
+        t.gpu_written(key);
+    }
+    t.submit_synced(queue, vec![(l, vec![])]);
+    t.let_named_go(named);
+    t.signal_queue(queue, fence, 0, 1);
+    let start = std::time::Instant::now();
+    while !t.try_wait(fence, 0, 1) {
+        assert!(start.elapsed().as_secs() < 10, "the work did not complete");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// A render target (16x16 RGBA8, never drawn) at `at` of `pool` holding `0x22`, whose memory the
+/// title then fills with `byte` (a CPU or DMA write), and a submission that does not name it:
+/// with `VICTORY_TARGET_SYNC_NAMED=1` the change is held.
+fn held_change(t: &mut Title<victory_metal::metal::Metal>, pool: &Pool, at: usize, byte: u8) -> usize {
+    use crate::native::textures::{marked_changed, scan_now};
+    let key = budget_texture(t, pool, at, 1, 0x22);
+    scan_now();
+    let size = crate::resource::texture_info(key as This).unwrap().size;
+    pool.write(at, &vec![byte; size]);
+    scan_now();
+    assert!(marked_changed(key), "the scanner saw the change");
+    let quiet = NativeList::<victory_metal::metal::Metal>::default();
+    assert_eq!(submit_listing(t, &quiet, key), (false, 0), "held for a name");
+    key
+}
+
+/// `VICTORY_TARGET_SYNC_NAMED=1`: a held change under a target that a copy then reads (no table
+/// names a copy's source) is read before the copy, which copies the title's bytes.
+#[test]
+fn a_held_change_under_a_target_reaches_a_copy_from_it() {
+    let _scanning = scanning();
+    let Some((mut t, pool)) = budget_title() else { return };
+    t.target_sync_named = true;
+    let dst = t.host.texture(&TextureDesc::d2(Format::Rgba8Unorm, 16, 16)).unwrap();
+    let key = held_change(&mut t, &pool, 0x4000, 0x5a);
+    let src = t.texture_of(key).unwrap();
+    let mut l = NativeList::default();
+    l.copy_texture_region(&src, 0, 0, [0; 3], [16, 16, 1], &dst, 0, 0, [0; 3]);
+    submit_and_wait(&mut t, l, 61, &[]);
+    assert_eq!(t.uploads_of(key), 1, "read for the copy");
+    let mut out = vec![0u8; 16 * 16 * 4];
+    t.host.backend.read_texture(&dst, 0, 0, &mut out, 16 * 4, 0);
+    assert!(out.iter().all(|&b| b == 0x5a), "the copy has the title's bytes");
+}
+
+/// `VICTORY_TARGET_SYNC_NAMED=1`: a held change under a target that a draw then renders onto
+/// (loaded, not cleared) is read before the draw, which starts from the title's bytes, rather
+/// than lost when the draw makes the target the GPU's.
+#[test]
+fn a_held_change_under_a_target_is_what_a_draw_onto_it_starts_from() {
+    let _scanning = scanning();
+    let Some((mut t, pool)) = budget_title() else { return };
+    t.target_sync_named = true;
+    let sampled = budget_texture(&mut t, &pool, 0x8000, 0, 0xff);
+    let key = held_change(&mut t, &pool, 0x4000, 0x6b);
+    let target = t.texture_of(key).unwrap();
+    let (l, _color, records) = sampling_list_onto(&mut t, &pool, sampled, Some(target));
+    submit_and_wait(&mut t, l, 62, &[key]);
+    assert_eq!(t.uploads_of(key), 1, "read for the draw");
+    let out = host_bytes(&mut t, key);
+    assert_eq!(out[..4], [0x6b; 4], "outside the triangle: the title's bytes");
+    assert_ne!(out[(8 * 16 + 8) * 4..][..4], [0x6b; 4], "the triangle was drawn");
+    drop(records);
+}
+
+/// `VICTORY_TARGET_SYNC_NAMED=1`: a target is made the GPU's at the first submission after a draw
+/// onto it is recorded, which may not be the one that submits the draw: a change held for a name
+/// is read then, before the host copy stops being filled from title memory.
+#[test]
+fn a_held_change_is_read_before_the_gpu_first_writes_the_target() {
+    let _scanning = scanning();
+    let Some((mut t, pool)) = budget_title() else { return };
+    t.target_sync_named = true;
+    let key = held_change(&mut t, &pool, 0x4000, 0x7c);
+    t.gpu_written(key);
+    assert!(!crate::native::textures::marked_changed(key));
+    assert_eq!(t.uploads_of(key), 1);
+    assert!(host_bytes(&mut t, key).iter().all(|&b| b == 0x7c), "with the title's bytes");
 }
 
 /// With `VICTORY_TEXTURE_IDLE_FRAMES` set, a copy nothing has used for that many frames is given
@@ -3049,6 +3147,17 @@ fn sampling_list(
     pool: &Pool,
     key: usize,
 ) -> (NativeList<victory_metal::metal::Metal>, std::rc::Rc<<victory_metal::metal::Metal as ResourceBackend>::Texture>, (Vec<u32>, Vec<u32>)) {
+    sampling_list_onto(t, pool, key, None)
+}
+
+/// [`sampling_list`], drawing onto `onto` as it is (loaded, not cleared) when given.
+#[allow(clippy::type_complexity)]
+fn sampling_list_onto(
+    t: &mut Title<victory_metal::metal::Metal>,
+    pool: &Pool,
+    key: usize,
+    onto: Option<std::rc::Rc<<victory_metal::metal::Metal as ResourceBackend>::Texture>>,
+) -> (NativeList<victory_metal::metal::Metal>, std::rc::Rc<<victory_metal::metal::Metal as ResourceBackend>::Texture>, (Vec<u32>, Vec<u32>)) {
     const W: usize = SAMPLED;
     let v = |x: f32, y: f32| [x, y, 0.5, 0.5, 1.0, 0.0, 0.0, 1.0];
     pool.write(0x20000, &[v(-0.5, -0.5), v(0.5, -0.5), v(0.0, 0.5)]);
@@ -3073,9 +3182,12 @@ fn sampling_list(
             ..Default::default()
         })
         .unwrap();
-    let mut rt = TextureDesc::d2(Format::Rgba8Unorm, W, W);
-    rt.render_target = true;
-    let color = t.host.texture(&rt).unwrap();
+    let loaded = onto.is_some();
+    let color = onto.unwrap_or_else(|| {
+        let mut rt = TextureDesc::d2(Format::Rgba8Unorm, W, W);
+        rt.render_target = true;
+        t.host.texture(&rt).unwrap()
+    });
     let (views, smp) = (vec![0u32; 8], vec![0u32; 4]);
     let (vstart, sstart) = (views.as_ptr() as u64, smp.as_ptr() as u64);
     let vheap = t.host.heap(HeapKind::Resource, vstart, 1).unwrap();
@@ -3090,7 +3202,9 @@ fn sampling_list(
 
     let mut l = NativeList::default();
     l.set_render_targets(std::slice::from_ref(&color), None);
-    l.clear_render_target(&color, [0.0, 0.0, 1.0, 1.0]);
+    if !loaded {
+        l.clear_render_target(&color, [0.0, 0.0, 1.0, 1.0]);
+    }
     l.set_graphics_pipeline(&pso, Topology::Triangles);
     l.set_heaps(Some(&vheap), Some(&sheap));
     l.set_graphics_root_constants(0, &[0.5f32.to_bits(), 0, 0, 0]);
