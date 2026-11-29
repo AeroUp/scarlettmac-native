@@ -6679,6 +6679,55 @@ impl<'a> Lower<'a> {
         v.is_some_and(|v| self.x.st.masks.contains_key(&v) || self.x.st.highs.contains_key(&v))
     }
 
+    /// The last XOR of a 64-bit swap by three in a 32-lane program whose pair holds a lane mask
+    /// in one dword and data in the other (the console compiler swaps SGPR pairs with
+    /// `s_xor_b64` whatever their dwords hold): each dword of the result is the dword it XORs
+    /// back out ([`Self::xor_copies`]), on its own, because a 64-bit XOR is two 32-bit ones and a
+    /// 32-lane mask is one dword. The data dword is that data; the mask dword stays a mask,
+    /// numbered where it is read ([`Self::mask_dword`]), which needs the structure pass to have
+    /// taken it as one. Whether it applied.
+    fn mixed_swap(&mut self, inst: &Inst, scc: Option<Value>) -> bool {
+        if self.x.native.wave64 || inst.name() != "s_xor_b64" {
+            return false;
+        }
+        let Some(copies) = self.xor_copies(inst) else {
+            return false;
+        };
+        let mut data = vec![];
+        let mut masks = 0;
+        for &(w, a) in &copies {
+            match (self.is_mask(Some(a)), self.is_mask(Some(w))) {
+                (true, true) => masks += 1,
+                (false, false) => match self.i32_data(a) {
+                    Ok(x) => data.push((w, x)),
+                    Err(_) => return false,
+                },
+                _ => return false,
+            }
+        }
+        if masks == 0 || data.is_empty() {
+            return false;
+        }
+        for &(w, x) in &data {
+            self.vals.insert(w, Val::I32(x));
+        }
+        for &(w, a) in &copies {
+            if self.is_mask(Some(a)) {
+                self.vals.insert(w, Val::Missing(LANE_MASK));
+            }
+        }
+        if let Some(scc) = scc {
+            // Whether the pair is not zero: the mask's number (made where read) or the data's.
+            self.vals.insert(scc, Val::Missing(LANE_MASK));
+            if self.mask_data != MaskData::None
+                && let [(lo, _), (hi, _)] = copies[..]
+            {
+                self.mask_scc.insert(scc, (lo, Some(hi)));
+            }
+        }
+        true
+    }
+
     fn sop(&mut self, inst: &Inst) -> Result<(), Why> {
         let Fields::Sop { dst, src, imm } = &inst.fields else {
             unreachable!()
@@ -6712,18 +6761,24 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
+        if self.mixed_swap(inst, scc) {
+            return Ok(());
+        }
         if inst.write(Reg::S(EXEC)).is_some()
             || (self.x.native.wave64 && inst.write(Reg::S(EXEC + 1)).is_some())
             || self.is_mask(lo)
         {
             if let Some(scc) = scc {
-                // The result is EXEC when written, else the destination.
+                // The result is EXEC when written, else the destination. SCC is whether the
+                // whole result is not 0: in a 32-lane program a 64-bit operation's high dword
+                // too (a mask of its own, or data), which the SCC read takes as a number.
+                let wide = self.x.native.wave64 || name.ends_with("_b64");
                 let pair = |l: u8| {
                     let lo = inst.write(Reg::S(l))?;
                     if !self.is_mask(Some(lo)) {
                         return None;
                     }
-                    let hi = inst.write(Reg::S(l + 1)).filter(|_| self.x.native.wave64);
+                    let hi = inst.write(Reg::S(l + 1)).filter(|_| wide);
                     Some((lo, hi))
                 };
                 if self.mask_data != MaskData::None {

@@ -28,6 +28,8 @@ mod heap_tests;
 mod legacy_fma_tests;
 #[path = "mask_join_tests.rs"]
 mod mask_join_tests;
+#[path = "mask_swap_tests.rs"]
+mod mask_swap_tests;
 #[path = "mesh_tests.rs"]
 mod mesh_tests;
 #[path = "scaled_vertex_tests.rs"]

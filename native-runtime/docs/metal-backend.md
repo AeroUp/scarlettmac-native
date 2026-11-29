@@ -772,6 +772,46 @@ and raises fence values.
   (`Lower::write_placed` takes the old value as 0); and the translation takes a join of two data
   values per lane, which the console compiler never needs (it keeps such a value in a VGPR), so the
   random programs avoid both.
+- **A 64-bit swap of a pair holding a mask and data, in a 32-lane program** (29 November; issue #5,
+  "a lane mask read as data"). Of the 374 kept programs refused for it on #40's branch, 293 are
+  mesh, hull or geometry programs (`MaskData::None`, all 64-lane), 48 64-lane pixel or vertex
+  programs (`MaskData::Host`) and 33 32-lane compute programs (`82029f7e40b0b430` and
+  `07ed7f09e1a3a099` among them). In all 33 the number missing is a dword of an `s_xor_b64`: the
+  console compiler swaps SGPR pairs by three 64-bit XORs whatever they hold, and in a 32-lane
+  program a mask is one dword, so a pair can hold a mask (a `v_cmp` result, a saved EXEC, a
+  `v_readlane` restore of one) in one dword and data in the other. The last XOR was taken whole as a
+  mask operation, so its data dword had no value; it reached a branch through a `v_writelane` spill
+  and a restore into EXEC, or a join with a saved EXEC. Now (`Lower::mixed_swap`) each dword of such
+  an XOR is the dword it XORs back out (`xor_copies`), on its own: a 64-bit XOR is two 32-bit ones,
+  bit for bit, so the data dword is that data and the mask dword stays the mask (numbered where it is
+  read, `mask_pair32_number`); it applies only where the structure pass takes each result dword as
+  what its source is. Its SCC is whether either dword is not 0. That also holds for a 64-bit mask
+  operation in a 32-lane program whose two dwords are masks: its SCC read as data took the low dword
+  alone (`mask_scc` dropped the high one outside wave64), which the random programs below found
+  (a pair of masks whose low one had no lane read SCC 0); now both. Sweep of the 31,597 kept
+  containers against #40's branch: 8 newly translated, 0 regressions, the other 25 to "not written
+  by a scalar ALU instruction" (18, both targets: the `v_readlane` restore #37 takes), "a
+  descriptor read only as data" (5) and "a constant buffer's descriptor read as data" (2). 85 that
+  translated change output, each a 32-lane program with such a swap whose data dword was given up
+  on and never needed (spilled to a lane nobody reads); it now has its value. The 96 new or changed
+  programs pass `metal-shaderconverter`. Tests:
+  `mask_tests::a_64_bit_swap_of_a_mask_and_data_pair_gives_back_both_dwords`, and on the GPU `victory-gpu` `mask_swap_tests` (the wave model of
+  `mask_join_tests.rs`, given four SGPR pairs): 10,000 random programs of 64- and 32-bit swaps of
+  masks and data in 32- and 64-lane waves, read as data, as masks, as counts and through SCC, at the
+  top level and in arms some lanes skip (`VICTORY_TEST_MASK_SWAP_PROGRAMS=5000`), match the console
+  (69 refused). Not changed, seen there: in a 64-lane program on the 32-lane host whose only need of
+  the console's lanes is a mask operation's SCC read as data (`s_cselect`, `src_scc`),
+  `reads_mask_as_data` does not count that read, so "some lane" is taken over the host wave's 32
+  lanes (a mask with lanes only in the other half reads 0); counting it moved 3 compute programs to
+  "a cross-lane operation between host waves in divergent code" and changed about 240 more outputs
+  (exchanges added), so it is
+  left for a change of its own (the random programs read SCC in 32-lane waves only). Left: the 293
+  mesh, hull and geometry programs have no ballot (`MaskData::None`): 129 read back a spilled mask
+  (`v_readlane`), 129 keep a 64-bit mask operation's SCC as a number (`s_mov_b32 s, src_scc`, then
+  `s_cmp_lg`), 35 a join; each needs a whole console wave's "some lane" or ballot, which without a
+  declared wave size means LDS and a group barrier per console wave. The 48 pixel and vertex
+  programs read a join of masks with a vector instruction (a 64-bit shift by the lane,
+  `v_lshrrev_b64`, 28; a `v_mov`, 20), which holds the console's lanes, not the host's.
 - **Title memory at computed addresses: the pool-offset contract** (`native/addr.rs`, compute shaders). A
   shader that reads or writes through a pointer it computes (`global_*`, `s_load` from a loaded address,
   atomics, BVH nodes) finds the memory through the translator's page table (`emit` "Title memory"): per

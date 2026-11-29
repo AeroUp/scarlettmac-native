@@ -1101,6 +1101,32 @@ fn a_64_bit_swap_in_a_32_lane_program_numbers_each_dword() {
     assert!(r.is_ok(), "{:?}", r.err());
 }
 
+/// A 64-bit swap by three in a 32-lane program whose pair holds a mask in one dword and data
+/// in the other gives each dword back on its own (`Lower::mixed_swap`): the data dword is read
+/// as data and the mask dword as a mask. The data dword was refused as "a lane mask read as
+/// data" because the instruction's other dword is a mask.
+#[test]
+fn a_64_bit_swap_of_a_mask_and_data_pair_gives_back_both_dwords() {
+    const BODY: &[u32] = &[
+        0x7D82_0085, // v_cmp_lt_u32_e32 vcc_lo, 5, v0
+        0xBE82_036A, // s_mov_b32 s2, vcc_lo
+        0xBE83_0387, // s_mov_b32 s3, 7
+        0xBE84_03FF,
+        0x0F0F_0F0F, // s_mov_b32 s4, 0x0f0f0f0f
+        0xBE85_0389, // s_mov_b32 s5, 9
+        0x8982_0402, // s_xor_b64 s[2:3], s[2:3], s[4:5]
+        0x8984_0402, // s_xor_b64 s[4:5], s[2:3], s[4:5] (gives back the mask and 7)
+        0x8982_0402, // s_xor_b64 s[2:3], s[2:3], s[4:5]
+        0x7E02_0205, // v_mov_b32 v1, s5 (the data dword, read as data)
+        0xD501_0002,
+        0x0011_0280, // v_cndmask_b32_e64 v2, 0, 1, s4 (the mask dword, used as a mask)
+        0xBE87_0F04, // s_bcnt1_i32_b32 s7, s4 (and read as data)
+        0x7E0A_0207, // v_mov_b32 v5, s7
+    ];
+    let r = lowered32(BODY, 32);
+    assert!(r.is_ok(), "{:?}", r.err());
+}
+
 /// A mask join read as data whose number fails on one edge leaves a phi with no incoming
 /// values: `Lower::mask_phi_number` caches the join's phi before filling it (for a back edge
 /// that reads it), the first read fails on the data edge (a hardware register the translation
