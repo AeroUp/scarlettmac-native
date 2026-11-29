@@ -2054,3 +2054,77 @@ fn split_32bit_wave64_mask_halves_and_partial_updates_run_on_the_gpu() {
         assert_eq!(val, header | (b2 << 2) | (b1 << 1) | b0, "lane {lane}");
     }
 }
+
+#[test]
+fn a_mask_spilled_to_a_vgpr_lane_and_read_back_is_the_mask_it_was_filled_with_on_the_gpu() {
+    // Lanes 0..39 have VCC set (`vcc_lo = 0xffff_ffff`, `vcc_hi = 0xff`). The wave narrows EXEC to
+    // lanes 0..19, spills both dwords to VGPR lanes 7 and 8 (`v_writelane_b32`) and reads them back
+    // as numbers (`v_readlane_b32`) once every lane runs again: each is the mask it was filled
+    // with, which no ballot where it is read and no scalar operation gives (refused as "not written
+    // by a scalar ALU instruction" before). Both dwords across the two host waves of the group.
+    let w = [
+        0x7D88_00A8, // v_cmp_gt_u32 vcc, 40, v0 (lanes 0..39)
+        0xBE86_047E, // s_mov_b64 s[6:7], exec
+        0xBE88_04FF,
+        0x000F_FFFF, // s_mov_b64 s[8:9], 0xfffff
+        0x87FE_087E, // s_and_b64 exec, exec, s[8:9] (lanes 20..31 leave)
+        0xD761_0005,
+        0x0201_0E6A, // v_writelane_b32 v5, vcc_lo, 7
+        0xD761_0005,
+        0x0201_106B, // v_writelane_b32 v5, vcc_hi, 8
+        0xD760_0014,
+        0x0201_0F05, // v_readlane_b32 s20, v5, 7
+        0xD760_0015,
+        0x0201_1105, // v_readlane_b32 s21, v5, 8
+        0xBEFE_0406, // s_mov_b64 exec, s[6:7] (every lane runs again)
+        0x7E04_0214, // v_mov_b32 v2, s20
+        0x7E06_0215, // v_mov_b32 v3, s21
+        V_LSHLREV_V1_2_V0,
+        GLOBAL_STORE_V2_AT_V1[0],
+        GLOBAL_STORE_V2_AT_V1[1], // dst[i] = the low dword
+        0xDC70_8100,
+        0x0002_0301, // global_store_dword v1, v3, s[2:3] offset:256 (dst[64 + i] = the high one)
+        S_ENDPGM,
+    ];
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let cs = translate_io(&w, 5, 0, 64, shaders::options());
+    let [c, d] = halves(VA_A + 0x4_0000);
+    dispatch(&mut t, &cs, &[0, 0, c, d, 0], false);
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+    let got = f.get(DST, 128);
+    assert_eq!(got[..64], [0xffff_ffff; 64], "the low dword is vcc_lo");
+    assert_eq!(got[64..], [0xff; 64], "the high dword is vcc_hi");
+}
+
+/// EXEC narrowed to a constant stripe of lanes by `s_pack_ll_b32_b16` (the console's form for an
+/// LDS transpose: `exec_lo` and `exec_hi` become 0x0001_0001, lanes 0 and 16 of each half), read
+/// as data: the number is the four lanes the mask holds, in every lane of both host waves of the
+/// group. Refused as "a lane mask whose lanes depend on its own value" before.
+#[test]
+fn a_mask_narrowed_to_a_constant_stripe_by_a_pack_is_its_number_on_the_gpu() {
+    let w = [
+        0x7E04_02C1, // v_mov_b32 v2, -1 (every lane's value before the stripe)
+        0xBE88_047E, // s_mov_b64 s[8:9], exec
+        0x997E_8181, // s_pack_ll_b32_b16 exec_lo, 1, 1 (lanes 0 and 16 of the low half)
+        0x997F_8181, // s_pack_ll_b32_b16 exec_hi, 1, 1
+        0xBE86_107E, // s_bcnt1_i32_b64 s6, exec (the mask read as data: 4)
+        0x7E04_0206, // v_mov_b32 v2, s6 (the stripe's lanes only)
+        0xBEFE_0408, // s_mov_b64 exec, s[8:9] (every lane runs again)
+        V_LSHLREV_V1_2_V0,
+        GLOBAL_STORE_V2_AT_V1[0],
+        GLOBAL_STORE_V2_AT_V1[1], // dst[i] = the number
+        S_ENDPGM,
+    ];
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let cs = translate_io(&w, 5, 0, 64, shaders::options());
+    let [c, d] = halves(VA_A + 0x4_0000);
+    dispatch(&mut t, &cs, &[0, 0, c, d, 0], false);
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+    let mut want = [0xffff_ffff; 64];
+    for lane in [0, 16, 32, 48] {
+        want[lane] = 4;
+    }
+    assert_eq!(f.get(DST, 64), want, "four lanes, counted where the stripe is");
+}

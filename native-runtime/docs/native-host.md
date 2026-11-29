@@ -930,23 +930,40 @@ console's one register and a lane's own path need not agree on. Refusals of the 
 join of an untracked mask: data, at a join of several edges" were this shape (48 in the Series S
 log of 27 November, `runs/20261127-152918-xcTgcw`).
 
+A mask the structurisation knows only as the lane's bit of its own number (`Atom::Opaque` of it:
+a scalar operation it does not model wrote the mask) cannot be balloted, because that ballot reads
+the number it is making. The scalar operation's own result is the number instead, as on the
+console's lanes (`Lower::mask_number`). The console compiler narrows EXEC to a stripe of lanes this
+way around an LDS transpose -- `s_bitreplicate_b64_b32 exec, lit(...)` and `s_pack_ll_b32_b16
+exec_lo, 1, 1`, so that each `ds_read_b64` lands in fewer lanes than the write before it -- and the
+store after it then reads EXEC as data (its guard is the stripe) and was refused as "a lane mask
+whose lanes depend on its own value". `mask_number` models `s_pack_ll/lh/hh_b32_b16` for it; the
+title's sky pass (`20db23d0b37f4e9e`, refused at 0x1358) is one such program, 16x4 threads
+transposing RGBA16 texels through LDS. Test:
+`mask_tests::a_mask_narrowed_to_a_constant_stripe_with_s_pack_is_read_as_data`.
+
 A phi read as a number is a phi of its edges' numbers (`Lower::mask_phi_number`): a mask edge
 contributes its number (a ballot, or the scalar operation's result as before), a data edge its
 value, and a loop's back edge the phi itself. The number phi goes in first, so a cycle reads it.
 This is what a register joined as a mask on one path and data on another holds for each lane.
-A join of masks and data is numbered per edge only where every lane sees one edge (a uniform
-join) or no lane reads the data edges (an EXEC skip): a per-lane loop's join stays refused as
-"a register joining a lane mask and data, read as data", because there the console's one register
-and the lane's own path differ. The "a lane mask holding lanes elsewhere read as data: a program
-input" refusals (26 in that log) were joins whose edges are masks themselves and have no writing
-instruction, which this numbers.
+A join of masks and data is numbered per edge wherever every one of its edges has a number: with a
+uniform join (every lane sees one edge) and a per-lane one alike (a branch on EXEC, whose lanes run
+their own paths in this model), the join of the edges' numbers is what the register holds on each
+lane's own path. The "a lane mask holding lanes elsewhere read as data: a program input" refusals
+(26 in that log) were joins whose edges are masks themselves and have no writing instruction, which
+this numbers; the "a register joining a lane mask and data, read as data" refusals (142 over the
+2,911 containers of 29 November) were per-lane joins, and 50 of them translate now (see
+`mask_tests::a_mask_joined_with_data_at_a_per_lane_branch_is_the_join_of_their_numbers`).
 
 The number phi is cached (`ballots`) before its edges are numbered, so when an edge fails the empty
 phi stays cached and a later read of the same join can use it. The Metal Shader Converter segfaults
 (SimplifyCFG) on such DXIL, so `Lower::unfilled_phis` refuses a function with a written phi lacking
 an incoming value per edge ("a join whose incoming values were not all made"): 6 kept compute
-programs, 4 of which crashed it (docs/metal-backend.md, "Shader path"). Tests:
-`mask_tests::a_mask_joins_number_left_unmade_is_not_read_from_the_cache`,
+programs, 4 of which crashed it (docs/metal-backend.md, "Shader path"). An edge with no number now
+fills the phi with 0 and is remembered in `Lower::join_fail`, which every later read of that join
+refuses with that edge's reason: the phi stays well formed and the read still refuses, so a join
+reached for the first time by a per-lane numbering cannot turn a translating program into that
+refusal. Tests: `mask_tests::a_mask_joins_number_left_unmade_is_not_read_from_the_cache`,
 `bitcode::tests::a_written_phi_without_an_entry_per_edge_is_found`.
 
 A 64-bit scalar instruction in a 32-lane program works on its register pair's two dwords on their

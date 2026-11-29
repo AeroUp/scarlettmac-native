@@ -1101,12 +1101,12 @@ fn a_64_bit_swap_in_a_32_lane_program_numbers_each_dword() {
     assert!(r.is_ok(), "{:?}", r.err());
 }
 
-/// A mask join read as data whose number fails on one edge leaves a phi with no incoming
-/// values: `Lower::mask_phi_number` caches the join's phi before filling it (for a back edge
-/// that reads it), the first read fails on the data edge (a hardware register the translation
-/// does not make) and is not needed, and a second read of the same join finds the empty phi in
-/// the cache. The Metal Shader Converter crashed in SimplifyCFG on such functions, so the
-/// lowering refuses them (`Lower::unfilled_phis`); they translated before.
+/// A mask join read as data whose number fails on one edge: `Lower::mask_phi_number` caches the
+/// join's phi before filling it (for a back edge that reads it), the read fails on the data edge
+/// (a hardware register the translation does not make), the phi takes 0 for it and the join is
+/// remembered in `Lower::join_fail`, and a second read of the same join refuses with that edge's
+/// reason rather than reading the cached phi. An empty phi would crash the Metal Shader Converter
+/// in SimplifyCFG (`Lower::unfilled_phis`), which refuses such a function.
 #[test]
 fn a_mask_joins_number_left_unmade_is_not_read_from_the_cache() {
     let body = |data: &[u32], reads: &[u32]| -> Vec<u32> {
@@ -1140,16 +1140,120 @@ fn a_mask_joins_number_left_unmade_is_not_read_from_the_cache() {
     ];
     let r = lowered(&body(CONSTANT, TWO_READS), 64, false);
     assert!(r.is_ok(), "{:?}", r.err());
-    let r = lowered(&body(HW_ID, ONE_READ), 64, false).err();
+    let one = lowered(&body(HW_ID, ONE_READ), 64, false).err();
     assert!(
-        matches!(&r, Some(crate::ShaderError::Unsupported { what, .. })
+        matches!(&one, Some(crate::ShaderError::Unsupported { what, .. })
             if !what.contains("not all made")),
-        "{r:?}"
+        "{one:?}"
     );
-    let r = lowered(&body(HW_ID, TWO_READS), 64, false).err();
+    // The second read refuses where the first did, not with an empty phi.
+    let two = lowered(&body(HW_ID, TWO_READS), 64, false).err();
     assert!(
-        matches!(&r, Some(crate::ShaderError::Unsupported { what, .. })
-            if what.contains("a join whose incoming values were not all made")),
-        "{r:?}"
+        matches!(&two, Some(crate::ShaderError::Unsupported { what, .. })
+            if !what.contains("not all made")),
+        "{two:?}"
     );
+    let what = |e: &Option<crate::ShaderError>| match e {
+        Some(crate::ShaderError::Unsupported { what, .. }) => Some(*what),
+        _ => None,
+    };
+    assert_eq!(what(&one), what(&two));
+}
+
+/// A lane mask the console compiler spilled to a VGPR lane and read back (`v_writelane_b32` of
+/// `vcc_lo`, then `v_readlane_b32` of that lane) is written by a vector instruction, so no ballot
+/// of its own lanes (it was written where EXEC left lanes out) and no scalar operation gives its
+/// number. It holds the mask it was filled with on every path, so its number is that mask's:
+/// `vcc_lo`, whose ballot where the compare writes it is `0xffff_ffff`. Refused as "a lane mask
+/// holding lanes elsewhere read as data: not written by a scalar ALU instruction" before.
+#[test]
+fn a_mask_spilled_to_a_vgpr_lane_and_read_back_is_the_mask_it_was_filled_with() {
+    const BODY: &[u32] = &[
+        0x7D88_00A8, // v_cmp_gt_u32 vcc, 40, v0 (lanes 0..39)
+        0xBE86_047E, // s_mov_b64 s[6:7], exec
+        0xBE88_04FF,
+        0x000F_FFFF, // s_mov_b64 s[8:9], 0xfffff (lanes 20..31 leave)
+        0x87FE_087E, // s_and_b64 exec, exec, s[8:9]
+        0xD761_0005,
+        0x0201_0E6A, // v_writelane_b32 v5, vcc_lo, 7
+        0xD760_0014,
+        0x0201_0F05, // v_readlane_b32 s20, v5, 7
+        0xBEFE_0406, // s_mov_b64 exec, s[6:7]
+        0x7E04_0214, // v_mov_b32 v2, s20 (read as data)
+    ];
+    for host32 in [false, true] {
+        let r = lowered(BODY, 64, host32);
+        assert!(r.is_ok(), "{host32}: {:?}", r.err());
+    }
+}
+
+/// The same spill with a different value on each arm of a branch: the lane holds one or the
+/// other, so no mask is known and the read stays refused.
+#[test]
+fn a_lane_spilled_with_a_different_value_each_arm_stays_refused() {
+    const BODY: &[u32] = &[
+        0x7D88_00A8, // v_cmp_gt_u32 vcc, 40, v0
+        0xBE86_036A, // s_mov_b32 s6, vcc_lo
+        0xBEFE_03FF,
+        0x000F_FFFF, // s_mov_b32 exec_lo, 0xfffff
+        0xBE82_03FF,
+        0x0000_1234, // s_mov_b32 s2, 0x1234 (data)
+        0xBE84_246A, // s_and_saveexec_b64 s[4:5], vcc
+        0xBF88_0003, // s_cbranch_execz L1
+        0xD761_0005,
+        0x0201_0E6A, // v_writelane_b32 v5, vcc_lo, 7
+        0xBF82_0002, // s_branch L2
+        0xD761_0005,
+        0x0201_0E02, // L1: v_writelane_b32 v5, s2, 7
+        0xBEFE_0404, // L2: s_mov_b64 exec, s[4:5]
+        0xD760_0014,
+        0x0201_0F05, // v_readlane_b32 s20, v5, 7
+        0x7E04_0214, // v_mov_b32 v2, s20 (read as data)
+    ];
+    for host32 in [false, true] {
+        let r = lowered(BODY, 64, host32);
+        assert!(r.is_err(), "{host32}: {:?}", r.ok().map(|_| ()));
+    }
+}
+
+/// The console compiler narrows EXEC to a stripe of lanes by packing two 16-bit halves of a
+/// constant (`s_pack_ll_b32_b16 exec_lo, 1, 1`) for an LDS transpose: the mask is then one the
+/// structurisation knows only as the lane's own bit of its number (`Atom::Opaque`), so a ballot
+/// of its lanes would read the number it is making. The scalar operation that wrote it gives the
+/// number instead. Refused as "a lane mask whose lanes depend on its own value" before (the sky
+/// pass of the title's compute work, its translate at 0x1358).
+#[test]
+fn a_mask_narrowed_to_a_constant_stripe_with_s_pack_is_read_as_data() {
+    const BODY: &[u32] = &[
+        0xBEFE_04C1, // s_mov_b64 exec, -1
+        0x997E_8181, // s_pack_ll_b32_b16 exec_lo, 1, 1 (lanes 0 and 16 of the half)
+        0x997F_8181, // s_pack_ll_b32_b16 exec_hi, 1, 1
+        0xBE89_107E, // s_bcnt1_i32_b64 s9, exec (the mask read as data)
+        0x7E02_0209, // v_mov_b32 v1, s9
+    ];
+    for host32 in [false, true] {
+        let r = lowered(BODY, 64, host32);
+        assert!(r.is_ok(), "{host32}: {:?}", r.err());
+    }
+}
+
+/// A register holding a lane mask on the fallthrough and data on an edge a per-lane branch takes,
+/// read as data: each lane takes one edge, so the number is the join of the edges' numbers (a
+/// ballot for the mask, the value for the data). Refused as "a register joining a lane mask and
+/// data, read as data" before.
+#[test]
+fn a_mask_joined_with_data_at_a_per_lane_branch_is_the_join_of_their_numbers() {
+    const BODY: &[u32] = &[
+        0x7D82_0085, // v_cmp_lt_u32_e32 vcc, 5, v0
+        0xBE82_046A, // s_mov_b64 s[2:3], vcc (the mask the fallthrough brings)
+        0xBE84_246A, // s_and_saveexec_b64 s[4:5], vcc (EXEC narrowed to those lanes)
+        0xBF88_0001, // s_cbranch_execz L1 (a per-lane branch: the lanes it brings skip)
+        0xBE82_0480, // s_mov_b64 s[2:3], 0 (data)
+        0xBE88_1002, // L1: s_bcnt1_i32_b64 s8, s[2:3] (the join read as data)
+        0x7E02_0208, // v_mov_b32 v1, s8
+    ];
+    for host32 in [false, true] {
+        let r = lowered(BODY, 64, host32);
+        assert!(r.is_ok(), "{host32}: {:?}", r.err());
+    }
 }
