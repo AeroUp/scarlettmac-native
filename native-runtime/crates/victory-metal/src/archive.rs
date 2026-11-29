@@ -1,12 +1,18 @@
-//! Compiled pipeline states kept across runs in an `MTLBinaryArchive` (one file in the library
+//! Compiled pipeline states kept across runs in an `MTLBinaryArchive` (files in the library
 //! cache's folder, `disk::use_dir`). A pipeline is looked up in the archive first (failing on a
-//! miss); a miss is compiled as before and added. The archive is written back every few seconds
-//! while pipelines are being added (on a thread of its own: a write takes about half a second
-//! and the frame's thread used to wait for it), and when the backend is dropped, so a run that
-//! is killed loses at most the last few seconds' pipelines. A file Metal refuses (another GPU or
-//! OS) is kept beside it as `<name>.rejected` (`VICTORY_NO_ARCHIVE_REJECTED=1` deletes it, as runs
-//! did before) and the run starts from an empty archive; a write that fails keeps its pipelines
-//! counted for the next one, so neither loses a run's compiles without a line in the log.
+//! miss); a miss is compiled as before and added. Each pipeline goes in a file of its own,
+//! `<cache>/native-shaders/metal/pipelines-<gpu>-pipelines/<key>.metalarchive`, written as soon as
+//! it is added (`VICTORY_NO_ARCHIVE_FIX=1`: one archive for the run, written whole every few
+//! seconds, as runs did before). A game run's one archive loses its pipelines' compiled bodies
+//! after a few minutes (in a run measured here: 66 MB of 539 entries came back as 4.4 MB of 1,179,
+//! 3.7 KB an entry, and every one of those missed on the next run), and a body that was written
+//! when its pipeline was compiled cannot be lost that way. The run-wide file, when it is used, is
+//! written on a thread of its own (a write takes about half a second, and the frame's thread used
+//! to wait for it) and when the backend is dropped, so a run that is killed loses at most the last
+//! few seconds' pipelines. A file Metal refuses (another GPU or OS) is kept beside it as
+//! `<name>.rejected` (`VICTORY_NO_ARCHIVE_REJECTED=1` deletes it, as runs did before); a write that
+//! fails keeps its pipelines counted for the next one, so neither loses a run's compiles without a
+//! line in the log.
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -38,6 +44,10 @@ pub(crate) struct Archive {
     archive: Retained<ProtocolObject<dyn MTLBinaryArchive>>,
     list: Retained<NSArray<ProtocolObject<dyn MTLBinaryArchive>>>,
     path: std::path::PathBuf,
+    /// The files of earlier runs lookups also look in ([`per_pipeline`]: kept for their sake).
+    layers: Vec<Retained<ProtocolObject<dyn MTLBinaryArchive>>>,
+    /// The folder of one file per pipeline ([`per_pipeline`]); `None` keeps the run's own file.
+    keyed: Option<std::path::PathBuf>,
     added: AtomicU32,
     /// Held for writing to add a pipeline, for reading to look one up or to write the file.
     /// Guess: Apple does not say an archive may be added to while another thread uses it.
@@ -70,6 +80,19 @@ fn rejected_kept() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     !*OFF.get_or_init(|| {
         std::env::var_os("VICTORY_NO_ARCHIVE_REJECTED").is_some_and(|v| !v.is_empty() && v != "0")
+    })
+}
+
+/// Whether each pipeline goes in a file of its own as soon as it is added
+/// (`VICTORY_NO_ARCHIVE_FIX=1`: the run's own file, written whole every few seconds). A game run
+/// that keeps one archive for minutes watches it lose its pipelines' compiled bodies and shrink
+/// (a 66 MB file of 539 entries came back as 4.4 MB of 1,179: 3.7 KB an entry), so the last write
+/// of such a run is a file of keys that serves nothing. One file a pipeline, written right after
+/// its add, cannot lose another pipeline's body and is never rewritten.
+fn per_pipeline() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !*OFF.get_or_init(|| {
+        std::env::var_os("VICTORY_NO_ARCHIVE_FIX").is_some_and(|v| !v.is_empty() && v != "0")
     })
 }
 
@@ -164,6 +187,11 @@ impl Archive {
             }
             dev.newBinaryArchiveWithDescriptor_error(&d)
         };
+        // One file a pipeline (a folder of its own, so the per-run files beside it stay apart):
+        // looked up when that pipeline is asked for, written when it is added.
+        let keyed = per_pipeline().then(|| dir.join(format!("{stem}-pipelines"))).filter(|d| {
+            std::fs::create_dir_all(d).map_err(|e| eprintln!("metal: no pipeline archives at {}: {e}", d.display())).is_ok()
+        });
         // Every file this GPU's pipelines may be in: the single one runs wrote before layers, and
         // one per run since. Each is looked in; only this run's is written.
         let found: Vec<std::path::PathBuf> = if layers() {
@@ -186,24 +214,42 @@ impl Archive {
         }
         if logging() {
             eprintln!(
-                "metal: pipeline archive {} held {bytes} bytes in {} files",
-                stem,
-                loaded.len()
+                "metal: pipeline archive {stem} held {bytes} bytes in {} files{}",
+                loaded.len(),
+                match &keyed {
+                    Some(d) => format!(
+                        ", {} pipeline files in {}",
+                        std::fs::read_dir(d).map(|e| e.count()).unwrap_or(0),
+                        d.display()
+                    ),
+                    None => String::new(),
+                }
             );
         }
         let archive = make(None).ok()?;
-        let mut all: Vec<Retained<ProtocolObject<dyn MTLBinaryArchive>>> = loaded;
+        let mut all: Vec<Retained<ProtocolObject<dyn MTLBinaryArchive>>> = loaded.clone();
         all.push(archive.clone());
         let list = NSArray::from_retained_slice(&all);
-        let archive = Arc::new(Archive { archive, list, path, added: AtomicU32::new(0), changing: RwLock::new(()) });
-        let weak = Arc::downgrade(&archive);
-        let _ = std::thread::Builder::new().name("pipeline-archive".into()).spawn(move || {
-            loop {
-                std::thread::sleep(save_every());
-                let Some(a) = weak.upgrade() else { return };
-                a.save();
-            }
+        let archive = Arc::new(Archive {
+            archive,
+            list,
+            layers: loaded,
+            path,
+            keyed,
+            added: AtomicU32::new(0),
+            changing: RwLock::new(()),
         });
+        // The run's own file is written every few seconds; a pipeline's own file already is.
+        if archive.keyed.is_none() {
+            let weak = Arc::downgrade(&archive);
+            let _ = std::thread::Builder::new().name("pipeline-archive".into()).spawn(move || {
+                loop {
+                    std::thread::sleep(save_every());
+                    let Some(a) = weak.upgrade() else { return };
+                    a.save();
+                }
+            });
+        }
         Some(archive)
     }
 
@@ -211,13 +257,54 @@ impl Archive {
         self.changing.read().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The archives to look a pipeline up in: its own file, once it has one ([`per_pipeline`]),
+    /// else every file this run opened of its GPU's.
+    fn lookup(
+        &self,
+        dev: &Dev,
+        key: &str,
+    ) -> Result<Retained<NSArray<ProtocolObject<dyn MTLBinaryArchive>>>, String> {
+        let Some(dir) = &self.keyed else {
+            return Ok(self.list.clone());
+        };
+        // Its own file first (the newest copy of this pipeline), then the run-written files that
+        // were in the folder already: a cache made before this, they cost nothing when they miss.
+        let mut found = Vec::with_capacity(1 + self.layers.len());
+        let file = dir.join(format!("{key}.metalarchive"));
+        if file.exists() {
+            let d = MTLBinaryArchiveDescriptor::new();
+            d.setUrl(Some(&url(&file)));
+            match dev.newBinaryArchiveWithDescriptor_error(&d) {
+                Ok(a) => found.push(a),
+                Err(e) => rejected(&file, &e),
+            }
+        }
+        found.extend(self.layers.iter().cloned());
+        if found.is_empty() {
+            return Err("no archive of its own yet".into());
+        }
+        Ok(NSArray::from_retained_slice(&found))
+    }
+
     /// Counts a pipeline `add` put in the archive.
-    fn add(&self, what: &str, key: &str, add: impl FnOnce() -> Result<(), String>) {
+    fn add(
+        &self,
+        dev: &Dev,
+        what: &str,
+        key: &str,
+        add: impl FnOnce(&ProtocolObject<dyn MTLBinaryArchive>) -> Result<(), String>,
+    ) {
         let started = Instant::now();
         let _changing = self.changing.write().unwrap_or_else(|e| e.into_inner());
-        match add() {
+        let added = match &self.keyed {
+            Some(dir) => Self::add_keyed(dev, dir, key, add),
+            None => add(&self.archive),
+        };
+        match added {
             Ok(()) => {
-                self.added.fetch_add(1, Ordering::Relaxed);
+                if self.keyed.is_none() {
+                    self.added.fetch_add(1, Ordering::Relaxed);
+                }
                 ADDED.fetch_add(1, Ordering::Relaxed);
                 if logging() {
                     added_this_run().lock().unwrap_or_else(|e| e.into_inner()).insert(key.to_owned());
@@ -230,6 +317,30 @@ impl Archive {
             }
         }
         note(started, what);
+    }
+
+    /// `add` into an archive of its own, written to `<dir>/<key>.metalarchive`: the pipeline's
+    /// compiled body is on disk as soon as it is added, and nothing else can take it away.
+    fn add_keyed(
+        dev: &Dev,
+        dir: &std::path::Path,
+        key: &str,
+        add: impl FnOnce(&ProtocolObject<dyn MTLBinaryArchive>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let fresh = dev
+            .newBinaryArchiveWithDescriptor_error(&MTLBinaryArchiveDescriptor::new())
+            .map_err(|e| e.localizedDescription().to_string())?;
+        add(&fresh)?;
+        let file = dir.join(format!("{key}.metalarchive"));
+        let tmp = dir.join(format!("{key}.tmp"));
+        let written = fresh
+            .serializeToURL_error(&url(&tmp))
+            .map_err(|e| e.localizedDescription().to_string())
+            .and_then(|()| std::fs::rename(&tmp, &file).map_err(|e| e.to_string()));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        written
     }
 
     /// Counts a pipeline the archive served, and logs the first few (a hit is fast, so the
@@ -267,29 +378,32 @@ impl Archive {
         crash_key: &str,
     ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>, String> {
         let started = Instant::now();
-        d.setBinaryArchives(Some(&self.list));
-        let reading = self.read();
-        let why = match dev.newRenderPipelineStateWithDescriptor_options_reflection_error(
-            d,
-            MTLPipelineOption::FailOnBinaryArchiveMiss,
-            None,
-        ) {
-            Ok(p) => {
-                note(started, "render pipeline from the archive");
-                self.hit("render pipeline from the archive");
-                return Ok(p);
+        let why = match self.lookup(dev, crash_key) {
+            Err(why) => why,
+            Ok(list) => {
+                d.setBinaryArchives(Some(&list));
+                let _reading = self.read();
+                match dev.newRenderPipelineStateWithDescriptor_options_reflection_error(
+                    d,
+                    MTLPipelineOption::FailOnBinaryArchiveMiss,
+                    None,
+                ) {
+                    Ok(p) => {
+                        note(started, "render pipeline from the archive");
+                        self.hit("render pipeline from the archive");
+                        return Ok(p);
+                    }
+                    Err(e) => e.localizedDescription().to_string(),
+                }
             }
-            Err(e) => e.localizedDescription().to_string(),
         };
-        drop(reading);
         self.miss("render", crash_key, &why, &render_fields(d));
         // No archive to look in this time: the miss is known, and the compile would read the
         // archive without holding `changing`.
         d.setBinaryArchives(None);
         let p = compile_render(dev, d, crash_key)?;
-        self.add("render pipeline added to the archive", crash_key, || {
-            self.archive
-                .addRenderPipelineFunctionsWithDescriptor_error(d)
+        self.add(dev, "render pipeline added to the archive", crash_key, |a| {
+            a.addRenderPipelineFunctionsWithDescriptor_error(d)
                 .map_err(|e| e.localizedDescription().to_string())
         });
         Ok(p)
@@ -299,7 +413,7 @@ impl Archive {
     /// again on the frame that first draws with it: seconds each at the first frame of the world.
     pub(crate) fn mesh(&self, dev: &Dev, d: &MTLMeshRenderPipelineDescriptor, crash_key: &str) -> Result<RenderPso, String> {
         let started = Instant::now();
-        match self.archived_mesh(dev, d) {
+        match self.archived_mesh(dev, d, crash_key) {
             Ok(p) => {
                 note(started, "mesh pipeline from the archive");
                 self.hit("mesh pipeline from the archive");
@@ -309,16 +423,21 @@ impl Archive {
         }
         d.setBinaryArchives(None);
         let p = compile_mesh(dev, d, crash_key)?;
-        self.add("mesh pipeline added to the archive", crash_key, || {
-            self.archive
-                .addMeshRenderPipelineFunctionsWithDescriptor_error(d)
+        self.add(dev, "mesh pipeline added to the archive", crash_key, |a| {
+            a.addMeshRenderPipelineFunctionsWithDescriptor_error(d)
                 .map_err(|e| e.localizedDescription().to_string())
         });
         Ok(p)
     }
 
-    fn archived_mesh(&self, dev: &Dev, d: &MTLMeshRenderPipelineDescriptor) -> Result<RenderPso, String> {
-        d.setBinaryArchives(Some(&self.list));
+    fn archived_mesh(
+        &self,
+        dev: &Dev,
+        d: &MTLMeshRenderPipelineDescriptor,
+        key: &str,
+    ) -> Result<RenderPso, String> {
+        let list = self.lookup(dev, key)?;
+        d.setBinaryArchives(Some(&list));
         let _reading = self.read();
         dev.newRenderPipelineStateWithMeshDescriptor_options_reflection_error(
             d,
@@ -336,34 +455,41 @@ impl Archive {
         crash_key: &str,
     ) -> Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String> {
         let started = Instant::now();
-        d.setBinaryArchives(Some(&self.list));
-        let reading = self.read();
-        let why = match dev.newComputePipelineStateWithDescriptor_options_reflection_error(
-            d,
-            MTLPipelineOption::FailOnBinaryArchiveMiss,
-            None,
-        ) {
-            Ok(p) => {
-                note(started, "compute pipeline from the archive");
-                self.hit("compute pipeline from the archive");
-                return Ok(p);
+        let why = match self.lookup(dev, crash_key) {
+            Err(why) => why,
+            Ok(list) => {
+                d.setBinaryArchives(Some(&list));
+                let _reading = self.read();
+                match dev.newComputePipelineStateWithDescriptor_options_reflection_error(
+                    d,
+                    MTLPipelineOption::FailOnBinaryArchiveMiss,
+                    None,
+                ) {
+                    Ok(p) => {
+                        note(started, "compute pipeline from the archive");
+                        self.hit("compute pipeline from the archive");
+                        return Ok(p);
+                    }
+                    Err(e) => e.localizedDescription().to_string(),
+                }
             }
-            Err(e) => e.localizedDescription().to_string(),
         };
-        drop(reading);
         self.miss("compute", crash_key, &why, &compute_fields(d));
         d.setBinaryArchives(None);
         let p = compile_compute(dev, d, crash_key)?;
-        self.add("compute pipeline added to the archive", crash_key, || {
-            self.archive
-                .addComputePipelineFunctionsWithDescriptor_error(d)
+        self.add(dev, "compute pipeline added to the archive", crash_key, |a| {
+            a.addComputePipelineFunctionsWithDescriptor_error(d)
                 .map_err(|e| e.localizedDescription().to_string())
         });
         Ok(p)
     }
 
-    /// Writes the archive back (to a temporary name, then renamed) if pipelines were added.
+    /// Writes the archive back (to a temporary name, then renamed) if pipelines were added. With
+    /// one file a pipeline there is nothing to write: each was written when it was added.
     fn save(&self) {
+        if self.keyed.is_some() {
+            return;
+        }
         // One writer at a time: the temporary name is the process's.
         static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
@@ -736,13 +862,13 @@ mod tests {
         let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
         let dir = tempfile::tempdir().unwrap();
         let first = Archive::open_in(&dev, dir.path()).unwrap();
-        assert!(first.archived_mesh(&dev, &mesh_descriptor(&dev)).is_err());
+        assert!(first.archived_mesh(&dev, &mesh_descriptor(&dev), "mesh").is_err());
         first.mesh(&dev, &mesh_descriptor(&dev), "mesh").unwrap();
         // Written here, not left to the drop: the writing thread may hold the archive just then.
         first.save();
         drop(first);
         let second = Archive::open_in(&dev, dir.path()).unwrap();
-        assert!(second.archived_mesh(&dev, &mesh_descriptor(&dev)).is_ok());
+        assert!(second.archived_mesh(&dev, &mesh_descriptor(&dev), "mesh").is_ok());
     }
 
     /// Two runs where the second opens the file before the first adds anything: the first run's
@@ -756,15 +882,33 @@ mod tests {
         // The second run opens before the first has written anything: its picture of the folder is
         // an empty one, as a game run that starts while another is running has.
         let second = Archive::open_in(&dev, dir.path()).unwrap();
-        first.mesh(&dev, &mesh_descriptor(&dev), "first").unwrap();
+        first.mesh(&dev, &mesh_descriptor(&dev), "mesh").unwrap();
         first.save();
         second.mesh(&dev, &mesh_descriptor_named(&dev, "second"), "second").unwrap();
         second.save();
         let third = Archive::open_in(&dev, dir.path()).unwrap();
-        assert!(third.archived_mesh(&dev, &mesh_descriptor(&dev)).is_ok(), "the first run's pipeline survives");
+        assert!(third.archived_mesh(&dev, &mesh_descriptor(&dev), "mesh").is_ok(), "the first run's pipeline survives");
         assert!(
-            third.archived_mesh(&dev, &mesh_descriptor_named(&dev, "second")).is_ok(),
+            third.archived_mesh(&dev, &mesh_descriptor_named(&dev, "second"), "second").is_ok(),
             "and so does the second's"
+        );
+    }
+
+    /// A pipeline is written to its own file as soon as it is added, so a run that is killed before
+    /// it ever saves keeps what it compiled (`VICTORY_NO_ARCHIVE_FIX=1`: nothing is on disk until
+    /// the run's next save, and a kill loses it).
+    #[test]
+    fn a_pipeline_survives_a_run_that_is_killed_before_it_saves() {
+        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let killed = Archive::open_in(&dev, dir.path()).unwrap();
+        killed.mesh(&dev, &mesh_descriptor(&dev), "mesh").unwrap();
+        // No save, no drop: the run ended here, the way a title that is killed does.
+        std::mem::forget(killed);
+        let next = Archive::open_in(&dev, dir.path()).unwrap();
+        assert!(
+            next.archived_mesh(&dev, &mesh_descriptor(&dev), "mesh").is_ok(),
+            "the killed run's pipeline is there for the next run"
         );
     }
 
@@ -817,7 +961,9 @@ mod tests {
         // What the `pipeline-archive` thread does every `SAVE_EVERY`, with no drop (`Title` is in a static).
         a1.save();
         assert_eq!(a1.added.load(Ordering::Relaxed), 0);
-        assert!(a1.path.exists());
+        let stored = a1.path.exists()
+            || a1.keyed.as_ref().is_some_and(|d| d.join("affine.metalarchive").exists());
+        assert!(stored, "the pipeline reached the disk");
 
         // Reload the converted metallib from a fresh temporary URL (as a second run does)
         // and verify FailOnBinaryArchiveMiss hits on the reopened archive.
@@ -827,7 +973,8 @@ mod tests {
         let d2 = MTLComputePipelineDescriptor::new();
         d2.setComputeFunction(Some(&f2));
         let a2 = Archive::open_in(&m.dev, dir.path()).unwrap();
-        d2.setBinaryArchives(Some(&a2.list));
+        let list = a2.lookup(&m.dev, "affine").expect("the reopened archive holds this pipeline");
+        d2.setBinaryArchives(Some(&list));
         m.dev
             .newComputePipelineStateWithDescriptor_options_reflection_error(
                 &d2,
