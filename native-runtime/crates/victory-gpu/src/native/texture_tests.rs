@@ -4280,3 +4280,107 @@ fn a_frames_texture_work_is_bounded_in_wall_time() {
         }
     });
 }
+
+/// A depth target's description and that of a same-shaped placed view over its memory, and
+/// another description (an R8G8B8A8 texture) to copy to other memory. No title texture is made.
+fn alias_infos(pool: &Pool) -> (super::super::textures::TextureInfo, super::super::textures::TextureInfo, super::super::textures::TextureInfo) {
+    let info = |format, flags| {
+        let object = crate::resource::test_texture_at(pool.va(0), (16, 16), 1, format, Swizzle::SW_4KB_S.0, flags);
+        crate::resource::texture_info(object).unwrap()
+    };
+    // DXGI 53 (D16_UNORM): flags 2 is DEPTH_STENCIL. DXGI 28: R8G8B8A8_UNORM.
+    (info(53, 2), info(53, 0), info(28, 0))
+}
+
+/// `info` moved to `memory`.
+fn at_memory(info: &super::super::textures::TextureInfo, memory: u64) -> super::super::textures::TextureInfo {
+    let mut i = info.clone();
+    i.memory = memory as *const u8;
+    i
+}
+
+/// A new placed view's search for the title texture at its memory (a depth target the shadow
+/// compute samples, an R32_UINT object read as R9G9B9E5) looks at the objects that start there,
+/// not at every texture the title made: in the world that was 55,000 of them for each new placed
+/// view, under the host's lock (`Title::object_twin`). `VICTORY_ALIAS_SCAN=1` walks them all.
+#[test]
+fn a_placed_views_search_looks_only_at_the_objects_at_its_memory() {
+    let Some(pool) = pool(9330, 1) else { return };
+    let (depth, view, other) = alias_infos(&pool);
+    let mut t = Title::new(victory_metal::metal::Metal::new().unwrap(), std::sync::Arc::new(Default::default()));
+    for n in 0..2000u64 {
+        t.texture_created(0x10_0000 + 16 * n as usize, at_memory(&other, 0x7100_0000_0000 + (n << 16)));
+    }
+    let target = 0x20_0000usize;
+    t.texture_created(target, depth);
+    let matches = |i: &super::super::textures::TextureInfo| i.flags & 2 != 0 && i.memory == view.memory;
+    // A search that finds nothing (most do: few placed views have a twin) looks at what is there.
+    let nothing = |_: &super::super::textures::TextureInfo| false;
+    t.alias_scan = false;
+    let before = t.alias_examined;
+    assert_eq!(t.object_twin(&view, matches), Some(target));
+    assert_eq!(t.object_twin(&view, nothing), None);
+    assert_eq!(t.alias_examined - before, 2, "the one object at the view's memory, twice");
+    // The walk it replaces looks at everything until it finds a match: all of them for none.
+    t.alias_scan = true;
+    assert_eq!(t.object_twin(&view, matches), Some(target));
+    let before = t.alias_examined;
+    assert_eq!(t.object_twin(&view, nothing), None);
+    assert_eq!(t.alias_examined - before, 2001, "every texture");
+}
+
+/// The search over the objects by memory finds what the walk over every texture finds, as the
+/// objects are made, realized, given up to pending again, shared, released and made again at
+/// another memory under the same key.
+#[test]
+fn a_placed_views_search_finds_what_the_walk_over_every_texture_finds() {
+    let Some(pool) = pool(9331, 1) else { return };
+    let (depth, view, other) = alias_infos(&pool);
+    let mut t = Title::new(victory_metal::metal::Metal::new().unwrap(), std::sync::Arc::new(Default::default()));
+    let here = view.memory as u64;
+    let matches = |i: &super::super::textures::TextureInfo| i.flags & 2 != 0 && i.memory == view.memory;
+    let both = |t: &mut Title<victory_metal::metal::Metal>| {
+        t.alias_scan = false;
+        let by_memory = t.object_twin(&view, matches);
+        t.alias_scan = true;
+        let walked = t.object_twin(&view, matches);
+        (by_memory, walked)
+    };
+    // Nothing at the view's memory yet, only elsewhere.
+    t.texture_created(0x30_0000, at_memory(&depth, here + 0x1_0000));
+    t.texture_created(0x30_0010, at_memory(&other, here));
+    assert_eq!(both(&mut t), (None, None));
+    // A depth target there, pending, then with a host texture.
+    let a = 0x30_0020usize;
+    t.texture_created(a, depth.clone());
+    assert_eq!(both(&mut t), (Some(a), Some(a)));
+    assert!(t.realize(a));
+    assert_eq!(both(&mut t), (Some(a), Some(a)));
+    // Given up under the budget: pending again, still found.
+    t.host.evict_texture(a);
+    t.texture_released(a);
+    t.pending.insert(a, depth.clone());
+    assert_eq!(both(&mut t), (Some(a), Some(a)));
+    // Released by the title: gone from both, and from the list at once.
+    t.object_released(a);
+    assert!(!t.objects_at[&here].contains(&a), "a released key is dropped");
+    t.host.release_resource(a);
+    t.texture_released(a);
+    assert_eq!(both(&mut t), (None, None));
+    // One released without a word to the list goes at the next search there.
+    let c = 0x30_0040usize;
+    t.texture_created(c, depth.clone());
+    t.texture_released(c);
+    assert_eq!(both(&mut t), (None, None));
+    assert!(!t.objects_at[&here].contains(&c), "a key that has gone is dropped by the search");
+    // The key made again at other memory is not found here; made again here, it is.
+    t.texture_created(a, at_memory(&depth, here + 0x2_0000));
+    assert_eq!(both(&mut t), (None, None));
+    t.texture_created(a, depth.clone());
+    assert_eq!(both(&mut t), (Some(a), Some(a)));
+    // A second object there: one with a host texture is taken before one still pending.
+    let b = 0x30_0030usize;
+    t.texture_created(b, depth.clone());
+    assert!(t.realize(b));
+    assert_eq!(both(&mut t), (Some(b), Some(b)));
+}

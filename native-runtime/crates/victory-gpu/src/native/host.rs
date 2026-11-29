@@ -1063,6 +1063,14 @@ impl<B: GraphicsBackend> NativeHost<B> {
         })
     }
 
+    /// Whether the record at `handle` is the one its entry was last mirrored from
+    /// (`VICTORY_TRACE_LOCK`'s `writes_same`: what writing the same bytes again costs).
+    pub(crate) fn mirrored_as_now(&self, handle: u64) -> bool {
+        let Some((heap, index)) = self.heap_at(handle) else { return false };
+        let seen = heap.mirrored.borrow().get(index);
+        seen.is_some_and(|r| r == record_at(handle))
+    }
+
     #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn is_mirrored(&self, handle: u64) -> bool {
         self.heaps.borrow().iter().any(|h| {

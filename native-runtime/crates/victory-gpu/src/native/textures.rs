@@ -1540,6 +1540,14 @@ impl<B: PresentBackend> Title<B> {
             e.0 += 1;
             e.1 += info.size as u64;
         }
+        // Objects only (placed keys have the top bit set): what a placed view over this memory
+        // searches ([`Self::object_twin`]).
+        if key >> 63 == 0 {
+            let at = self.objects_at.entry(info.memory as u64).or_default();
+            if !at.contains(&key) {
+                at.push(key);
+            }
+        }
         self.pending.insert(key, info);
     }
 
@@ -2463,6 +2471,7 @@ impl<B: PresentBackend> Title<B> {
     /// shared ([`Self::alias_rgb9e5`], [`Self::alias_depth`]); `VICTORY_PLACED_TWIN=1` adds every
     /// other written texture the view could read ([`Self::alias_written_twin`]).
     pub fn alias_placed(&mut self, address: u64, key: usize, info: &TextureInfo) -> bool {
+        let _timed = super::locktime::time(super::locktime::Part::Alias);
         self.alias_rgb9e5(address, key, info)
             || self.alias_depth(address, key, info)
             || (placed_twin() && self.alias_written_twin(address, key, info))
@@ -2479,15 +2488,7 @@ impl<B: PresentBackend> Title<B> {
     /// would ever show. The target and the view describe the same memory, so one host texture is
     /// what both need. `false` (nothing done) for any other placed texture.
     fn alias_depth(&mut self, address: u64, key: usize, info: &TextureInfo) -> bool {
-        // Object keys are addresses; placed keys have the top bit set ([`placed_key`]).
-        let object = |k: usize| k >> 63 == 0;
-        let Some(depth) = self
-            .textures
-            .iter()
-            .map(|(&k, t)| (k, &t.info))
-            .chain(self.pending.iter().map(|(&k, i)| (k, i)))
-            .find(|&(k, i)| object(k) && i.flags & DEPTH_STENCIL != 0 && same_shape_and_element(info, i))
-            .map(|(k, _)| k)
+        let Some(depth) = self.object_twin(info, |i| i.flags & DEPTH_STENCIL != 0 && same_shape_and_element(info, i))
         else {
             return false;
         };
@@ -2520,19 +2521,10 @@ impl<B: PresentBackend> Title<B> {
     /// for any other placed texture.
     fn alias_rgb9e5(&mut self, address: u64, key: usize, info: &TextureInfo) -> bool {
         let over = |o: &TextureInfo| o.format == 42 && same_shape_and_element(info, o);
-        // Object keys are addresses; placed keys have the top bit set ([`placed_key`]).
-        let object = |k: usize| k >> 63 == 0;
         if info.format != 67 {
             return false;
         }
-        let Some(obj) = self
-            .textures
-            .iter()
-            .map(|(&k, t)| (k, &t.info))
-            .chain(self.pending.iter().map(|(&k, i)| (k, i)))
-            .find(|&(k, i)| object(k) && over(i))
-            .map(|(k, _)| k)
-        else {
+        let Some(obj) = self.object_twin(info, over) else {
             return false;
         };
         if !self.share_texture(obj, address, key) {
@@ -2564,16 +2556,10 @@ impl<B: PresentBackend> Title<B> {
         if info.layout_word != 0 {
             return false;
         }
-        // Object keys are addresses; placed keys have the top bit set ([`placed_key`]).
-        let object = |k: usize| k >> 63 == 0;
-        let Some((twin, written)) = self
-            .textures
-            .iter()
-            .map(|(&k, t)| (k, &t.info))
-            .chain(self.pending.iter().map(|(&k, i)| (k, i)))
-            .find(|&(k, i)| object(k) && written_twin(info, i))
-            .map(|(k, i)| (k, i.clone()))
-        else {
+        let Some(twin) = self.object_twin(info, |i| written_twin(info, i)) else {
+            return false;
+        };
+        let Some(written) = self.object_info(twin).cloned() else {
             return false;
         };
         if !self.share_texture(twin, address, key) {
@@ -2591,6 +2577,82 @@ impl<B: PresentBackend> Title<B> {
             );
         }
         true
+    }
+
+    /// The description of title texture object `key` as the searches below see it: its host
+    /// texture's, or the one no view has named yet.
+    fn object_info(&self, key: usize) -> Option<&TextureInfo> {
+        self.textures.get(&key).map(|t| &t.info).or_else(|| self.pending.get(&key))
+    }
+
+    /// A title texture object (not a placed view) whose description `matches`, among those that
+    /// start at placed view `view`'s memory: one with a host texture first, then one no view has
+    /// named yet. Every caller's `matches` requires that memory ([`same_shape_and_element`]).
+    ///
+    /// The title has tens of thousands of textures in the world (44,000 pending and 11,000 with a
+    /// host texture at 4 minutes, the run of 29 November 05:18), and each new placed view walked
+    /// all of them, under the host's lock, from the title's descriptor writes. The objects at one
+    /// address are a handful, kept by [`Self::texture_created`] (the one way an object's
+    /// description reaches `textures` or `pending`). The title's release takes a key out
+    /// ([`Self::object_released`]); one listed there that has gone otherwise (in neither map nor
+    /// `copies_of`, which only `texture_created` undoes) or moved (made again at another address)
+    /// is dropped here. Among several matches the walk took whichever its hash maps gave first,
+    /// as arbitrary as this.
+    /// `VICTORY_ALIAS_SCAN=1` walks every texture as before.
+    pub(super) fn object_twin(&mut self, view: &TextureInfo, matches: impl Fn(&TextureInfo) -> bool) -> Option<usize> {
+        // Object keys are addresses; placed keys have the top bit set ([`placed_key`]).
+        let object = |k: usize| k >> 63 == 0;
+        let mut examined = 0u64;
+        let found = if self.alias_scan {
+            self.textures
+                .iter()
+                .map(|(&k, t)| (k, &t.info))
+                .chain(self.pending.iter().map(|(&k, i)| (k, i)))
+                .inspect(|_| examined += 1)
+                .find(|&(k, i)| object(k) && matches(i))
+                .map(|(k, _)| k)
+        } else {
+            let memory = view.memory as u64;
+            let Title { objects_at, textures, pending, copies_of, .. } = self;
+            let keys = objects_at.get_mut(&memory)?;
+            keys.retain(|k| {
+                let now = textures
+                    .get(k)
+                    .map(|t| &t.info)
+                    .or_else(|| pending.get(k))
+                    .or_else(|| copies_of.get(k).map(|(_, i)| i));
+                now.is_some_and(|i| i.memory as u64 == memory)
+            });
+            if keys.is_empty() {
+                objects_at.remove(&memory);
+                return None;
+            }
+            let keys = &objects_at[&memory];
+            examined = keys.len() as u64;
+            let held = keys.iter().copied().find(|k| textures.get(k).is_some_and(|t| matches(&t.info)));
+            held.or_else(|| keys.iter().copied().find(|k| pending.get(k).is_some_and(&matches)))
+        };
+        self.alias_examined += examined;
+        super::locktime::count(super::locktime::Count::AliasExamined, examined);
+        found
+    }
+
+    /// The title released object `key`: it leaves [`Self::objects_at`] now, rather than at the
+    /// next search at its memory, which may never come (the list would grow with every object
+    /// the title makes and releases).
+    pub fn object_released(&mut self, key: usize) {
+        let memory = self
+            .object_info(key)
+            .or_else(|| self.copies_of.get(&key).map(|(_, i)| i))
+            .map(|i| i.memory as u64);
+        if let Some(memory) = memory
+            && let Some(keys) = self.objects_at.get_mut(&memory)
+        {
+            keys.retain(|&k| k != key);
+            if keys.is_empty() {
+                self.objects_at.remove(&memory);
+            }
+        }
     }
 
     /// Registers title texture `object`'s host texture under placed `key`, which views it too

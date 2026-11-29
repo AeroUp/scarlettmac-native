@@ -914,6 +914,54 @@ logs at. `VICTORY_HEAP_ONLY_EVERY_SUBMISSION=1` restores the walk at every submi
   and could then take only the list's own lock. That shortens the title threads' waits more than the hold (`hold_record_ms`,
   `record_calls`).
 
+### The timer and the resource site (29 November)
+
+**The timer holds the lock to run held work, not to poll.** The thread `glue::start_timer` makes wakes every
+millisecond and takes the lock for `glue::refresh`: `Title::pump` (queue heads whose memory or fence waits now
+hold are prepared and encoded, `NativeHost::execute`), the HUD's texture figures, `Title::stuck` every 5 s, and
+`Title::completed` (fence values, then `copy_back`). A world frame's held work is mostly segments behind a
+cross-queue barrier word the GPU writes, so whichever thread takes the lock first after the write runs it: the
+timer (`hold_timer_ms`), a submission (`hold_encode_ms`) or a queue call (`hold_queue_ms`). Over the world frames
+(`hold_encode_ms` > 100) of four runs from 29 November, those three sites add up to the pumps' time:
+
+| run | frames | `hold_encode_ms` | `hold_timer_ms` (calls) | `pump_ms` | encode + timer + queue − pump |
+|---|---|---|---|---|---|
+| 03:36 (d9e74aa) | 275 | 234 | 90 (199) | 324 | 2 |
+| 03:41 (d9e74aa) | 97 | 190 | 117 (248) | 306 | 3 |
+| 05:18 (94043dc + mirror reuse) | 65 | 306 | 50 (374) | 352 | 5 |
+| 05:23 (94043dc + mirror reuse) | 60 | 227 | 75 (299) | 300 | 3 |
+
+A tick that runs nothing holds the lock 3 to 6 µs (menu frames: 0.1 ms over 20 to 30 ticks), 1 to 3 ms of a world
+frame. Polling less often, or letting the timer skip a tick when the lock is taken, would only move the held work
+to the next submission or queue call, later, and leave the GPU idle meanwhile; the work itself, `execute`'s
+preparation (`remirror_ms` is 40 to 50% of `execute_ms` in those runs), is what to cut. The lock line now has
+`pump_timer_ms` and `pump_timer_n`, the pumps the timer ran: `hold_timer_ms` − `pump_timer_ms` is the timer's own
+cost.
+
+**The resource site.** 14,000 to 18,000 calls a world frame: descriptor writes and copies (`glue::mirror`, one lock
+each), resource creation and release, heaps. In the 05:18 run they held the lock 343 ms a frame, of which the
+records written (`mirror_ms` less the remirror's) explain about 150 ms. The lock line splits it further:
+`write_ms`/`write_n` (each descriptor written or copied, whole), of that `write_textures_ms` (the texture its view
+names made, placed or deferred) and `alias_ms`/`alias_n` (below), `released_ms`/`released_n`
+(`resource_released`), and the counts `alias_examined` and `writes_same` (writes of the record the entry was last
+mirrored from, whose mirror changes nothing unless the resources or pools moved since: what skipping them would
+save, not done).
+
+**A new placed view searched every texture.** The first view of a placed texture looks for a title texture object
+at its memory whose host texture it should name instead of a copy of its own (`Title::alias_placed`: a depth
+target, an R32_UINT object read as R9G9B9E5, the written twins of `VICTORY_PLACED_TWIN`). Each search walked all
+of `textures` and `pending`: 55,000 entries at 4 minutes of the 05:18 run (`pending` 44,000, growing 100 a second,
+as textures no view names are never dropped), under the lock, from the title's descriptor writes. A walk of that
+size takes 290 µs natively and 330 µs under Rosetta with cold caches (a stand-alone benchmark of the same maps and
+predicate). Every match must start at the view's memory (`same_shape_and_element`), so the objects are now kept by
+the memory they start at (`Title::objects_at`, filled by `texture_created`) and the search looks at the few there
+(`Title::object_twin`). The title's release of an object takes it out (`Title::object_released`); a key that has
+gone otherwise (in neither map nor `copies_of`) or was made again elsewhere is dropped when a search meets it. One with a host texture is still
+taken before one pending; among several, the walk's choice was its hash maps' order. `VICTORY_ALIAS_SCAN=1`
+restores the walk for a same-build comparison: compare `alias_ms`, `alias_examined` over `alias_n`, `write_ms` and
+`hold_resource_ms`. Tests: `texture_tests::a_placed_views_search_looks_only_at_the_objects_at_its_memory` and
+`a_placed_views_search_finds_what_the_walk_over_every_texture_finds`.
+
 ## Ray tracing: findings and plan (29 November)
 
 Goal item [AeroUp/scarlettmac-native#11](https://github.com/AeroUp/scarlettmac-native/issues/11). What the

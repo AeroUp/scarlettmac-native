@@ -1266,6 +1266,8 @@ pub(crate) fn pipeline_released(pipeline: This) {
 pub(crate) fn resource_released(res: This) {
     let _site = super::locktime::at(super::locktime::Site::Resource);
     with_title(|t| {
+        let _timed = super::locktime::time(super::locktime::Part::Released);
+        t.object_released(res as usize);
         t.host.release_resource(res as usize);
         t.texture_released(res as usize);
     });
@@ -1523,6 +1525,8 @@ fn heap_of(t: &mut MetalTitle, handle: u64) -> Option<(Rc<super::list::NativeHea
 pub(crate) fn mirror(handle: u64) {
     let _site = super::locktime::at(super::locktime::Site::Resource);
     with_title(|t| {
+        let _write = super::locktime::time(super::locktime::Part::Write);
+        let textures = super::locktime::time(super::locktime::Part::WriteTextures);
         match crate::descriptor::view(handle) {
             // A texture the title placed in its own memory has no resource object: the host
             // makes one the first time a view names it.
@@ -1550,6 +1554,10 @@ pub(crate) fn mirror(handle: u64) {
                 t.realize(r);
             }
             _ => {}
+        }
+        drop(textures);
+        if super::locktime::enabled() && t.host.mirrored_as_now(handle) {
+            super::locktime::count(super::locktime::Count::WritesSame, 1);
         }
         if let Err(e) = t.host.mirror(handle) {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

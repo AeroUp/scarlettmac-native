@@ -327,6 +327,15 @@ pub struct Title<B: PresentBackend> {
     pub(super) evicted: std::collections::HashMap<usize, (u64, u64)>,
     /// Title textures no view has named yet.
     pub(super) pending: HashMap<usize, super::textures::TextureInfo>,
+    /// Title texture objects (not placed views) by the title memory their description starts at:
+    /// every key [`Self::texture_created`] was given there, until a search finds it gone or moved
+    /// ([`Self::object_twin`]). What a new placed view's search looks at instead of every texture.
+    pub(super) objects_at: HashMap<u64, Vec<usize>>,
+    /// `VICTORY_ALIAS_SCAN=1`: a placed view's search walks every texture and every pending one,
+    /// as before [`Self::objects_at`] (for a same-build comparison).
+    pub(super) alias_scan: bool,
+    /// Textures the placed views' searches looked at so far (tests; the lock line counts them too).
+    pub(super) alias_examined: u64,
     /// Textures placed in title memory (no resource object), by address: their key and pool.
     pub(super) placed: std::collections::BTreeMap<u64, (usize, usize)>,
     /// The largest placed texture's size: how far before an address a placed texture over it can
@@ -423,6 +432,9 @@ impl<B: PresentBackend> Title<B> {
             released: Default::default(),
             evicted: Default::default(),
             pending: HashMap::new(),
+            objects_at: HashMap::new(),
+            alias_scan: crate::switch::on("VICTORY_ALIAS_SCAN"),
+            alias_examined: 0,
             placed: Default::default(),
             shared: HashMap::new(),
             placed_reach: 0,
