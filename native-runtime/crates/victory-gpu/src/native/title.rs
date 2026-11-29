@@ -153,6 +153,9 @@ pub struct Stats {
     pub waited: u64,
     /// Segment heads the safety valve ran without their waits (`VALVE`): a wait nothing wrote.
     pub forced: u64,
+    /// Fence signals raised on the CPU because the GPU never reached them (`FENCE_VALVE`): the
+    /// command buffer that carried them was never reported on.
+    pub fences_forced: u64,
     /// Empty segments left out with `VICTORY_SKIP_EMPTY_LISTS`: each would have cost a command
     /// buffer and its fence, and done nothing.
     pub skipped: u64,
@@ -209,7 +212,8 @@ pub struct Guessed<B: GraphicsBackend> {
 
 /// An operation that must keep its place between list submissions in the held FIFO.
 enum QueuedAction<B: PresentBackend> {
-    Signal(Rc<B::Queue>, Rc<B::Fence>, u64),
+    /// A fence signal: the title fence's key, its queue and its fence.
+    Signal(usize, Rc<B::Queue>, Rc<B::Fence>, u64),
     /// A present: what to show, and when it was queued (a present may not hold the queue for the
     /// display; see [`Title::pump`]).
     Present(Rc<B::Queue>, Rc<B::Surface>, Vec<Rc<B::Texture>>, std::time::Instant),
@@ -371,8 +375,9 @@ pub struct Title<B: PresentBackend> {
     /// Operations held behind work, indexed by the token in a FIFO Signal item.
     actions: HashMap<usize, QueuedAction<B>>,
     next_action: usize,
-    /// The highest value each fence was told to reach, and when that changed (diagnostics).
-    requested: HashMap<usize, (u64, std::time::Instant)>,
+    /// The highest value each fence was told to reach, and when the GPU was given that signal
+    /// (`None` while the signal is still ours to hand over, behind work this title holds).
+    requested: HashMap<usize, (u64, Option<std::time::Instant>)>,
     /// Unique wait tokens retain fence instances independently of title address reuse.
     waiting: HashMap<usize, Rc<B::Fence>>,
     pub stats: Stats,
@@ -546,15 +551,16 @@ impl<B: PresentBackend> Title<B> {
     /// `ID3D12CommandQueue::Signal`: behind work the queue still holds, else on the GPU at once
     /// (after the work already submitted to its queue).
     pub fn signal_queue(&mut self, queue: usize, fence: usize, initial: u64, value: u64) {
-        let r = self.requested.entry(fence).or_insert((0, std::time::Instant::now()));
+        let r = self.requested.entry(fence).or_insert((0, None));
         if value > r.0 {
-            *r = (value, std::time::Instant::now());
+            // Stamped when the GPU is given it: `signal_gpu`, or the held Signal item.
+            *r = (value, None);
         }
         if self.held.holds_work(queue) {
             let n = self.next_action;
             self.next_action += 1;
             let (Ok(q), Ok(f)) = (self.queue(queue), self.fence(fence, initial)) else { return };
-            self.actions.insert(n, QueuedAction::Signal(q, f, value));
+            self.actions.insert(n, QueuedAction::Signal(fence, q, f, value));
             self.held.push(queue, Item::Signal(n, 0));
         } else {
             self.signal_gpu(queue, fence, initial, value);
@@ -568,6 +574,18 @@ impl<B: PresentBackend> Title<B> {
         };
         if let Err(e) = self.host.execute(&q, &[], &[], &[(&*f, value)]) {
             tracing::warn!(error = %e, "a fence signal was not queued");
+        } else {
+            self.handed_over(fence);
+        }
+    }
+
+    /// Stamps title fence `key` as handed to the GPU now: the deadline
+    /// [`Self::release_stalled_fences`] measures starts here, not when the title asked for the
+    /// signal, because a signal that waits behind work this title holds reaches the GPU only once
+    /// that work has run.
+    fn handed_over(&mut self, key: usize) {
+        if let Some(request) = self.requested.get_mut(&key) {
+            request.1 = Some(std::time::Instant::now());
         }
     }
 
@@ -585,6 +603,9 @@ impl<B: PresentBackend> Title<B> {
 
     /// Runs the heads of held queues that may run, until none can.
     pub fn pump(&mut self) {
+        // Before the early return: a signal whose command buffer the GPU never reported on leaves
+        // nothing held, and holds the title's frame thread instead.
+        self.release_stalled_fences(Self::FENCE_VALVE);
         if self.held.is_empty() {
             return;
         }
@@ -595,6 +616,7 @@ impl<B: PresentBackend> Title<B> {
             waiting,
             held,
             actions,
+            requested,
             stats,
             back,
             budget,
@@ -649,9 +671,11 @@ impl<B: PresentBackend> Title<B> {
         // not hold the queue (see the arm below).
         let mut signal = |n: usize, _: u64| {
             match actions.get(&n) {
-                Some(QueuedAction::Signal(q, f, value)) => {
+                Some(QueuedAction::Signal(key, q, f, value)) => {
                     if let Err(e) = host.execute(q, &[], &[], &[(&**f, *value)]) {
                         tracing::warn!(error = %e, "a held fence signal was not queued");
+                    } else if let Some(request) = requested.get_mut(key) {
+                        request.1 = Some(std::time::Instant::now());
                     }
                 }
                 Some(QueuedAction::Present(queue, surface, planes, since)) => {
@@ -733,6 +757,67 @@ impl<B: PresentBackend> Title<B> {
     /// runs of 28 November), far short of the title's 300 s watchdog scope.
     pub const VALVE: Duration = Duration::from_secs(60);
 
+    /// How long a fence signal the title queued may stay unreached before [`Self::pump`] raises it
+    /// on the CPU ([`Self::release_stalled_fences`]), counted from the moment the GPU was given it:
+    /// a signal that waits behind work this title holds has not started its deadline, however long
+    /// the wait lasts (a queue's wait for a value the CPU signals 5 s later, `title_tests.rs`).
+    ///
+    /// The 60 s valve is too late for this one: while a signal the GPU never reaches stays
+    /// unreached nothing is held, so nothing is even reported as held -- the title's frame thread
+    /// waits on that fence instead, and its 30 s watchdog ends the run. `gfx::recover_lost` pays
+    /// such a command buffer too, but only once it has gone unreported for 30 s: the same 30 s, so
+    /// it always arrives after the watchdog. Runs of 28 November (four of ten) died there with
+    /// `fence ...: signal of 113 queued 5.2s ago, GPU at 112` and nothing held. Well above the
+    /// longest command buffer these runs complete (under a second) and well below the watchdog.
+    pub const FENCE_VALVE: Duration = Duration::from_secs(4);
+
+    /// Raises the signals the GPU has not reached for `limit` on the CPU, as `signal_cpu` raises
+    /// one the title signals itself, and returns what it raised: (fence, the value queued, the
+    /// value the GPU had reached).
+    ///
+    /// Nothing is raised while this title holds a list segment: the signal then waits behind our
+    /// own work, which [`Self::VALVE`] releases, not behind a command buffer that will never run.
+    /// A fence wait or a signal left at a held queue's head does not stop it: those are there only
+    /// because the signal never arrived, and raising it is the way their queue goes on.
+    // shortcut: our recovery, not console behaviour -- the console has no command buffer the GPU
+    // never reports on. The frame that owed the signal runs on with the memory that submission
+    // would have written, so its picture can be wrong; the alternative is the title's death.
+    fn release_stalled_fences(&mut self, limit: Duration) -> Vec<(usize, u64, u64)> {
+        if self.held.segments().next().is_some() {
+            return Vec::new();
+        }
+        let stalled: Vec<(usize, u64, u64)> = self
+            .requested
+            .iter()
+            // Not `None`: a signal still queued behind our own work has not been given to the GPU
+            // at all, so there is no command buffer of its that could be lost yet.
+            .filter(|(_, (_, handed))| matches!(handed, Some(handed) if handed.elapsed() >= limit))
+            .filter_map(|(key, (want, _))| {
+                let done = self.host.backend.completed(self.fences.get(key)?);
+                (done < *want).then_some((*key, *want, done))
+            })
+            .collect();
+        if stalled.is_empty() {
+            return stalled;
+        }
+        for (key, want, _) in &stalled {
+            if let Ok(fence) = self.fence(*key, 0) {
+                self.host.backend.signal(&fence, *want);
+            }
+            // Stamped again: it is raised once per deadline, not on every pump (this one runs a
+            // thousand times a second while the title waits).
+            if let Some(request) = self.requested.get_mut(key) {
+                *request = (*want, Some(std::time::Instant::now()));
+            }
+        }
+        self.stats.fences_forced += stalled.len() as u64;
+        tracing::warn!(
+            ?stalled,
+            "fence signals the GPU never reached after {limit:?} are raised on the CPU (safety valve: a command buffer it never reported on)"
+        );
+        stalled
+    }
+
     /// The backend queue of each title queue made so far.
     pub fn backend_queues(&self) -> impl Iterator<Item = (usize, &B::Queue)> {
         self.queues.iter().map(|(k, q)| (*k, &**q))
@@ -745,7 +830,8 @@ impl<B: PresentBackend> Title<B> {
         let mut out: Vec<String> = self
             .requested
             .iter()
-            .filter_map(|(k, &(want, since))| {
+            .filter_map(|(k, &(want, handed))| {
+                let since = handed?;
                 let f = self.fences.get(k)?;
                 let done = self.host.backend.completed(f);
                 (done < want && since.elapsed() >= limit)
@@ -864,6 +950,103 @@ mod scheduling_tests {
     use super::*;
     use victory_backend::backend::ComputeBackend;
     use victory_metal::metal::Metal;
+
+    /// A signal the title queued and the GPU never reached is owed by a command buffer it will
+    /// never report on: `recover_lost` pays that 30 s after it was committed, the same 30 s the
+    /// title's watchdog gives the whole run, so without the fence valve the frame thread waits for
+    /// the fence until the watchdog ends the run. Runs of 28 November died there (three of ten):
+    /// `fence 0x...: signal of 113 queued 5.2s ago, GPU at 112`, nothing held, no frame for 20 s.
+    #[test]
+    fn a_fence_signal_the_gpu_never_reaches_is_raised_by_the_pump() {
+        let Ok(metal) = Metal::new() else { return };
+        let mut title = Title::new(metal, Arc::new(PoolTable::default()));
+        title.fence(10, 0).expect("a backend fence");
+        // Queued, and the GPU has not reached it: no command buffer of ours holds it.
+        title.requested.insert(10, (5, Some(std::time::Instant::now() - Duration::from_secs(10))));
+        title.pump();
+        assert_eq!(
+            title.fence_value(10, 0),
+            5,
+            "past the valve the title's wait is satisfied on the CPU"
+        );
+    }
+
+    /// Inside the deadline the GPU is given its time: a command buffer that legitimately runs for
+    /// a few seconds must not have its signal raised under it.
+    #[test]
+    fn the_fence_valve_leaves_a_signal_inside_its_deadline_to_the_gpu() {
+        let Ok(metal) = Metal::new() else { return };
+        let mut title = Title::new(metal, Arc::new(PoolTable::default()));
+        title.fence(10, 0).expect("a backend fence");
+        title.requested.insert(10, (5, Some(std::time::Instant::now())));
+        title.pump();
+        assert_eq!(title.fence_value(10, 0), 0, "the GPU has the deadline to reach it");
+        assert_eq!(title.stats.fences_forced, 0);
+    }
+
+    /// A raised signal is counted and raised once per deadline, not on every pump: the pump runs
+    /// about a thousand times a second while the title waits.
+    #[test]
+    fn the_fence_valve_raises_a_stalled_signal_once_per_deadline() {
+        let Ok(metal) = Metal::new() else { return };
+        let mut title = Title::new(metal, Arc::new(PoolTable::default()));
+        title.fence(10, 0).expect("a backend fence");
+        title.requested.insert(10, (5, Some(std::time::Instant::now() - Duration::from_secs(10))));
+        let forced = title.release_stalled_fences(Duration::ZERO);
+        assert_eq!(forced, vec![(10, 5, 0)], "what was queued, and what the GPU had reached");
+        assert_eq!(title.stats.fences_forced, 1);
+        assert!(
+            title.release_stalled_fences(Duration::ZERO).is_empty(),
+            "the same signal is not paid twice in a row"
+        );
+        assert_eq!(title.stats.fences_forced, 1);
+        assert_eq!(title.fence_value(10, 0), 5);
+    }
+
+    /// A list segment we hold carries the signal behind it: that head is `VALVE`'s to release, and
+    /// raising the fence early would let the title read what that segment writes before it ran.
+    #[test]
+    fn the_fence_valve_leaves_a_signal_that_waits_behind_a_held_segment() {
+        let Ok(metal) = Metal::new() else { return };
+        let mut title = Title::new(metal, Arc::new(PoolTable::default()));
+        title.ensure_queue(1).expect("a backend queue");
+        title.fence(10, 0).expect("a backend fence");
+        title.skip_empty_lists = false;
+        title.wait_queue(1, 20, 0, 1);
+        title.submit_synced(1, vec![(NativeList::default(), Vec::new())]);
+        assert!(title.held.segments().next().is_some(), "the segment waits for its fence");
+        title.requested.insert(10, (5, Some(std::time::Instant::now() - Duration::from_secs(10))));
+        assert!(
+            title.release_stalled_fences(Duration::ZERO).is_empty(),
+            "held work comes first"
+        );
+        assert_eq!(title.fence_value(10, 0), 0);
+    }
+
+    /// A signal the title queued behind its own wait has not reached the GPU at all, however long
+    /// that wait lasts: the valve counts from when the GPU is given the signal, not from when the
+    /// title asked for it, or it would raise a fence under a submission that is still to come.
+    #[test]
+    fn the_fence_valve_counts_a_signal_from_when_the_gpu_is_given_it() {
+        let Ok(metal) = Metal::new() else { return };
+        let mut title = Title::new(metal, Arc::new(PoolTable::default()));
+        title.ensure_queue(1).expect("a backend queue");
+        title.fence(10, 0).expect("a backend fence");
+        title.fence(11, 0).expect("a backend fence");
+        // Our own wait holds the queue; the signal queued behind it is still ours to hand over.
+        title.wait_queue(1, 10, 0, 1);
+        title.signal_queue(1, 11, 0, 1);
+        assert!(
+            title.release_stalled_fences(Duration::ZERO).is_empty(),
+            "a signal behind our own wait has no command buffer that could be lost"
+        );
+        assert_eq!(title.stats.fences_forced, 0);
+        // Handed to the GPU when the wait is satisfied: its deadline starts here, so it is not
+        // raised at once however long it waited for the CPU.
+        title.signal_cpu(10, 0, 1);
+        assert_eq!(title.stats.fences_forced, 0, "the GPU was given it just now");
+        assert!(title.release_stalled_fences(Title::<Metal>::FENCE_VALVE).is_empty());
+    }
 
     /// A present waits for a drawable only its window, and a starved display none: while it held
     /// the queue for 7-9 s (run of 27 November 22:08) the frame's fence signal and its cross-queue

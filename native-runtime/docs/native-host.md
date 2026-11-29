@@ -2198,6 +2198,37 @@ four minutes, 21 world frames each) had no failed command buffer. That is fewer 
 set-mode runs reached before stalling (31 and 54), so it does not show that per-encoder naming
 survives pressure better.
 
+#### Without memory pressure too: a fence signal raised past 4 s
+
+Observed (28 November, ten runs of the title on a 24 GiB Mac, memory comfortable): seven ended on
+the title's watchdog, and four of those with `work held for a wait that does not hold` naming
+nothing but fences, each exactly one value short of a signal it had queued -- `fence 0x...: signal
+of 113 queued 5.2s ago, GPU at 112` -- and no `queue ...` line at all, so nothing was held. One run
+still had the same three signals unreached 17, 22 and 27 s after they were queued. The whole host
+was silent for 14 to 30 s with audio running, then the fail-fast marker. No command buffer had
+failed in any of them.
+
+The signal then sits in a command buffer the GPU never reports on, exactly the case above -- but
+`recover_lost` waits 30 s to pay one, the same 30 s the title's watchdog gives the run, so it
+always arrives at or after the death. Which command buffer it was cannot be named from those runs:
+they had no `VICTORY_TRACE_COMMITS`.
+
+Now: `Title::FENCE_VALVE` (`native/title.rs`, 4 s) and `Title::release_stalled_fences`, run at the
+top of `Title::pump` and so before its `held.is_empty()` early return. A fence signal the title
+queued that the GPU has not reached for 4 s is raised on the CPU, as `signal_cpu` raises one the
+title signals itself, logged with the value queued and the value the GPU had reached and counted
+in `Stats::fences_forced`. The 4 s count from when the GPU is given the signal, not from when the
+title queued it (`the_fence_valve_counts_a_signal_from_when_the_gpu_is_given_it`): a signal that
+waits behind work the title itself holds has not started its deadline, and raising it there would
+put a fence under a submission still to come. A signal still behind a held list segment is not
+handed over at all, so it is left to the 60 s `Title::VALVE`: there the title holding back is
+right, and running ahead would read what that segment writes. Guess, as with the other recoveries: a submission that legitimately runs past 4 s
+has its frame's signal raised under it, and that frame can read memory it has not written yet
+(a world submission of 72 to 80 passes ran 6 to 21 s on an M4 Pro, "What a GPU time-out is").
+Against that: today the run ends. Tests:
+`native::title::scheduling_tests::a_fence_signal_the_gpu_never_reaches_is_raised_by_the_pump` and
+the three `the_fence_valve_*` beside it.
+
 #### A refused submission still pays its value writes
 
 Observed on 16 GB Macs (tester reports #265 and #280): after Metal failed command buffers with
