@@ -231,29 +231,31 @@ fn packed_half_parameters_reach_the_pixel_program() {
     assert!(pixels(&t, &color).iter().all(|p| *p == [128, 255, 191, 64]), "{:?}", pixels(&t, &color));
 }
 
-/// Nine parameters on one mesh program are 160 of the 256 bytes a vertex may take (a group of
-/// 128), so the six rows left took the halves of three parameters and the fourth's did not fit:
-/// the converter refused the pipeline (`user(half16),user(half17)` not written by mesh shader,
-/// three of the title's pipelines). Translated with what its pixel program reads
-/// (`Options::pixel_reads`), the mesh stage writes them, and the pixel program's 16-bit
+/// Thirteen parameters on one mesh program are fourteen rows with the position, 224 of the 256
+/// bytes a vertex may take (a group of 128), and the pair of halves left fits one parameter: the
+/// halves of the eighth are written by nothing, and the converter refused the pipeline
+/// (`user(half16),user(half17)` not written by mesh shader: the title's shape, nine parameters
+/// with more than one parameter's halves). Translated with what its pixel program reads
+/// (`Options::pixel_reads`), the mesh stage writes them and the pixel program's 16-bit
 /// interpolation of the eighth parameter reaches mrt0.
 #[test]
 fn a_mesh_program_writes_the_halves_its_pixel_program_reads() {
     let mut words = TRIANGLE.to_vec();
     let at = words.iter().position(|&w| w == 0xF800_08CF).unwrap(); // before exp pos0
+    // A literal that is no normal f32 (as halves read), so every parameter may hold halves: the
+    // program is at the limit with two rows of them.
     let mut exports = vec![
         0x7E18_02FF, 0x3C00_3800, // v_mov_b32 v12, 0x3c003800 (1.0 high, 0.5 low)
     ];
-    for n in 0..8u32 {
-        exports.extend([0xF800_020F | n << 4, 0x0606_0606]); // exp param<n> v6 (1.0)
+    for n in 0..13u32 {
+        exports.extend([0xF800_020F | n << 4, 0x0C0C_0C0C]); // exp param<n> v12
     }
-    exports.extend([0xF800_020F | 8 << 4, 0x0C0C_0C0C]); // exp param8 v12
     words.splice(at..at, exports);
     let ps_words = [
-        0xD742_0003, 0x0202_0008, // v_interp_p1ll_f16 v3, v0, attr8.x
-        0xD75A_0004, 0x040A_0208, // v_interp_p2_f16 v4, v1, attr8.x, v3
-        0xD742_0003, 0x0202_0108, // v_interp_p1ll_f16 v3, v0, attr8.x high
-        0xD75A_0005, 0x040A_0308, // v_interp_p2_f16 v5, v1, attr8.x high, v3
+        0xD742_0002, 0x0202_0008, // v_interp_p1ll_f16 v2, v0, attr8.x
+        0xD75A_0004, 0x040A_0208, // v_interp_p2_f16 v4, v1, attr8.x, v2
+        0xD742_0002, 0x0202_0108, // v_interp_p1ll_f16 v2, v0, attr8.x high
+        0xD75A_0005, 0x040A_0308, // v_interp_p2_f16 v5, v1, attr8.x high, v2
         0x7E08_1704, // v_cvt_f32_f16 v4, v4
         0x7E0A_1705, // v_cvt_f32_f16 v5, v5
         0xF800_180F, 0x0404_0504, // exp mrt0 v4, v5, v4, v4 done vm
@@ -272,7 +274,7 @@ fn a_mesh_program_writes_the_halves_its_pixel_program_reads() {
         matches!(t.render_pipe(&plain, Some(&ps), &state, "mesh"), Pipe::Refused),
         "the pipeline linked without the pixel program's rows"
     );
-    let reads = super::state::pixel_reads(&plain.dxil, &ps.dxil).expect("the rows it lacks");
+    let reads = crate::native::state::pixel_reads(&plain.dxil, &ps.dxil).expect("the rows it lacks");
     let ms = shaders::translate_extra(&c, false, 0, [0; 32], Some(reads)).unwrap();
     let Pipe::Render(pso, binding) = t.render_pipe(&ms, Some(&ps), &state, "mesh") else {
         panic!("{:?}", t.shaders);
@@ -299,15 +301,15 @@ fn the_titles_half_rows_are_written_with_what_its_pixel_program_reads() {
         let (c, ps_c) = (read(mesh.trim()), read(pixel.trim()));
         let plain = shaders::translate(&c).unwrap();
         let ps = shaders::translate(&ps_c).unwrap();
-        let reads = super::state::pixel_reads(&plain.dxil, &ps.dxil).expect("the rows it lacks");
+        let reads = crate::native::state::pixel_reads(&plain.dxil, &ps.dxil).expect("the rows it lacks");
         let written = |dxil: &[u8], f: fn(&[u8]) -> u64, mask: u64| f(dxil) & mask == mask;
         // The pixel program's rows are not in the plain translation, and are in the other.
         let (dwords, halves) = (u64::from(reads.dwords), reads.halves);
-        assert!(!written(&plain.dxil, |d| super::state::halves(d, victory_shader::FourCC::OSG1), halves));
+        assert!(!written(&plain.dxil, |d| crate::native::state::halves(d, victory_shader::FourCC::OSG1), halves));
         let ms = shaders::translate_extra(&c, false, 0, [0; 32], Some(reads)).unwrap();
-        assert!(written(&ms.dxil, |d| super::state::halves(d, victory_shader::FourCC::OSG1), halves));
+        assert!(written(&ms.dxil, |d| crate::native::state::halves(d, victory_shader::FourCC::OSG1), halves));
         assert!(
-            written(&ms.dxil, |d| u64::from(super::state::texcoords(d, victory_shader::FourCC::OSG1)), dwords)
+            written(&ms.dxil, |d| u64::from(crate::native::state::texcoords(d, victory_shader::FourCC::OSG1)), dwords)
                 || dwords == 0
         );
         assert_eq!(victory_shader::emit::over_limit_mesh_output_bytes(&ms.dxil), None);
