@@ -1513,7 +1513,11 @@ impl GraphicsBackend for Metal {
 
 
     fn submit_passes(&self, queue: &Queue, work: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
-        let result = self.encode_submission(queue, work);
+        // Metal hands out command buffers, encoders and descriptors autoreleased. The title's
+        // threads have no pool that is ever drained, so without this each submission's command
+        // buffers and encoders (and the labels they hold) stayed alive for the rest of the run.
+        // What the host keeps is held by `Retained` and outlives the pool.
+        let result = objc2::rc::autoreleasepool(|_| self.encode_submission(queue, work));
         // A submission that never committed still owes its fence signals: nothing else raises
         // them, and a title thread waiting on one (SetEventOnCompletion, a queue wait, a poll of
         // the value) would wait for good -- which is the title's watchdog ending the run.
@@ -1544,9 +1548,11 @@ impl Metal {
         }
         if self.trace_fails {
             report_in_flight();
-            self.trace_enc.borrow_mut().clear();
             self.trace_args.borrow_mut().clear();
         }
+        // Each submission names only its own encoders. This was cleared only with
+        // `VICTORY_TRACE_GPU_FAILS`, so with `VICTORY_TRACE_RT` alone the names piled up.
+        self.trace_enc.borrow_mut().clear();
         let mut cb = self.new_command_buffer(queue).map_err(SubmitFailure::uncommitted)?;
         // `VICTORY_METAL_RESIDENCY_SETS=cb`: the title memory this command buffer's encoders name,
         // and nothing else, is what it asks Metal to keep reachable. A blit cannot name its own
@@ -2737,7 +2743,11 @@ impl Metal {
     fn cap_label(&self, s: String) -> Retained<objc2_foundation::NSString> {
         let capped = cap_label_str(s.clone());
         let n = objc2_foundation::NSString::from_str(&capped);
-        self.trace_enc.borrow_mut().push(if commits_traced() { s } else { capped });
+        // Kept only for a trace that reads them. Kept always, they were never cleared unless
+        // `VICTORY_TRACE_GPU_FAILS` was on: every encoder's label of the run stayed in memory.
+        if self.trace_fails || rt_tracing() || commits_traced() {
+            self.trace_enc.borrow_mut().push(if commits_traced() { s } else { capped });
+        }
         n
     }
 
