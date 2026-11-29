@@ -520,15 +520,20 @@ impl Shader {
     }
 
     /// Whether [`Self::translate_extra`] would find its translation on disk.
-    pub(crate) fn extra_cached(&self, rect: bool, extra: u32, copy: [u8; 32]) -> bool {
+    pub(crate) fn extra_cached(&self, rect: bool, w: crate::native::shaders::Widen) -> bool {
         let container = self.container.lock().unwrap_or_else(|e| e.into_inner());
-        crate::native::shaders::extra_cached(container.as_slice(), rect, extra, copy)
+        crate::native::shaders::extra_cached(container.as_slice(), rect, w)
     }
 
-    /// A translation that also writes the `TEXCOORD` parameters in `extra` (not cached).
-    pub(crate) fn translate_extra(&self, rect: bool, extra: u32, copy: [u8; 32]) -> Result<Arc<victory_shader::emit::HostShader>, String> {
+    /// A translation that also writes what its pixel shader reads and it does not write
+    /// (`native::shaders::Widen`; not cached).
+    pub(crate) fn translate_extra(
+        &self,
+        rect: bool,
+        w: crate::native::shaders::Widen,
+    ) -> Result<Arc<victory_shader::emit::HostShader>, String> {
         let container = self.container.lock().unwrap_or_else(|e| e.into_inner());
-        crate::native::shaders::translate_extra(container.as_slice(), rect, extra, copy).map(Arc::new)
+        crate::native::shaders::translate_extra(container.as_slice(), rect, w).map(Arc::new)
     }
 
     /// The translation for rectangle-list draws, made on first use.

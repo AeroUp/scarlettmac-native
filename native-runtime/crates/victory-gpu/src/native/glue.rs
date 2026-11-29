@@ -3075,19 +3075,39 @@ fn guess(t: &mut MetalTitle, l: &MetalList, g: &Guessed<Metal>, rect: bool) -> P
         super::state::texcoords(&ps.dxil, victory_shader::FourCC::ISG1)
             & !super::state::texcoords(&base_vs.dxil, victory_shader::FourCC::OSG1)
     });
-    let widened = if extra != 0 {
+    // The same for halves of parameters (`graphics::HALF`): a guessed mesh program's outputs stop
+    // at Metal's limit, and a pair its pixel shader reads may be past it. The translation writes
+    // that pair, and leaves out dwords the pixel shader does not read to make room.
+    let halves = g.ps.as_ref().map_or(0, |ps| {
+        super::state::half_params(&ps.dxil, victory_shader::FourCC::ISG1)
+            & !super::state::half_params(&base_vs.dxil, victory_shader::FourCC::OSG1)
+    });
+    let widened = if extra != 0 || halves != 0 {
         let mut copy = [0u8; 32];
-        for &(orig, new) in g.ps.as_ref().map_or(&[][..], |ps| &ps.splits[..]) {
-            if orig < 32 && new < 32 {
-                copy[new as usize] = orig as u8 + 1;
+        if extra != 0 {
+            for &(orig, new) in g.ps.as_ref().map_or(&[][..], |ps| &ps.splits[..]) {
+                if orig < 32 && new < 32 {
+                    copy[new as usize] = orig as u8 + 1;
+                }
             }
         }
-        if g.vs_source.pool_has_it() && !g.vs_source.extra_cached(rect, extra, copy) {
+        let reads = g.ps.as_ref().map_or(0, |ps| {
+            super::state::texcoords(&ps.dxil, victory_shader::FourCC::ISG1)
+        });
+        let w = super::shaders::Widen {
+            extra,
+            copy,
+            halves,
+            reads,
+        };
+        if g.vs_source.pool_has_it() && !g.vs_source.extra_cached(rect, w) {
             let s = g.vs_source.clone();
-            put_off(format!("{} {rect} {extra} {copy:?}", s.hash), move || drop(s.translate_extra(rect, extra, copy)));
+            put_off(format!("{} {rect} {w:?}", s.hash), move || {
+                drop(s.translate_extra(rect, w))
+            });
             return Pipe::Refused;
         }
-        match g.vs_source.translate_extra(rect, extra, copy) {
+        match g.vs_source.translate_extra(rect, w) {
             Ok(h) => Some(h),
             Err(e) => {
                 t.refused_translation(&g.name, format!("extra outputs: {e}"));

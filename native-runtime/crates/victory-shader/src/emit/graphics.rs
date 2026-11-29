@@ -1671,6 +1671,86 @@ mod tests {
         assert_eq!(super::super::over_limit_mesh_output_bytes(&h.dxil), None);
     }
 
+    /// A pixel shader may read a pair of halves the mesh program had no room for, while it
+    /// never reads dwords that took the room (four G-buffer pipelines of the world were refused
+    /// by the converter: `user(half16),user(half17)` not written by the mesh shader). With the
+    /// pair asked for (`Options::half_params`) and the dwords the pixel shader reads named
+    /// (`Options::read_params`), the pair is written and unread dwords make way, within the
+    /// limit.
+    #[test]
+    fn a_pair_the_pixel_shader_reads_is_written_in_place_of_unread_dwords() {
+        let mut code = vec![
+            0xBEFE_0481, // s_mov_b64 exec, 1
+            0x2C0A_0A87, // v_lshrrev_b32 v5, 7, v5 (128 threads)
+            0xBEFE_04C1, // s_mov_b64 exec, -1
+            0x7E02_02F2, // v_mov_b32 v1, 1.0
+            0x3604_0301, // v_and_b32 v2, v1, v1 (neither a float nor halves: may hold halves)
+        ];
+        for n in 0..9u32 {
+            // exp param<n> v1 (0 to 4) or v2 (5 to 8), all four channels
+            code.extend([
+                0xF800_020F | n << 4,
+                if n < 5 { 0x0101_0101 } else { 0x0202_0202 },
+            ]);
+        }
+        code.extend([
+            0xF800_08CF,
+            0x0101_0101, // exp pos0 v1, v1, v1, v1 done
+            0xF800_0941,
+            0x0000_0001, // exp prim v1 done
+            ENDPGM,
+        ]);
+        let c = container(HwStage::Vs, &words(&code), &meta_with(&[rec(2, 0, 0, 0)])).unwrap();
+        let base = super::super::Options {
+            wave32_host: true,
+            zero_copy_memory: true,
+            ..Default::default()
+        };
+        let names = |h: &super::super::HostShader| -> Vec<(String, u32)> {
+            let c = crate::Container::parse(&h.dxil).unwrap();
+            let outs = super::super::signature(c.part(FourCC::OSG1).unwrap().data).unwrap();
+            outs.iter()
+                .filter(|e| e.kind == 0)
+                .map(|e| (e.name.clone(), e.index))
+                .collect()
+        };
+        let has = |n: &[(String, u32)], name: &str, index: u32| {
+            n.iter().any(|(e, i)| e == name && *i == index)
+        };
+
+        // Alone: nine dwords, the position and three pairs (parameters 5 to 7) fill the limit.
+        let alone = super::super::translate_with(&c, base).unwrap();
+        let n = names(&alone);
+        assert!((0..9).all(|i| has(&n, "TEXCOORD", i)), "{n:?}");
+        assert!(
+            (10..16).all(|i| has(&n, HALF, i)) && !has(&n, HALF, 16),
+            "{n:?}"
+        );
+        assert_eq!(super::super::mesh_aligned_bytes(&alone.dxil), Some(32_768));
+
+        // Paired with a pixel shader that reads TEXCOORD0 to 4 and parameter 8's halves.
+        let options = super::super::Options {
+            half_params: 1 << 8,
+            read_params: 0b1_1111,
+            ..base
+        };
+        let paired = super::super::translate_with(&c, options).unwrap();
+        let n = names(&paired);
+        assert!(has(&n, HALF, 16) && has(&n, HALF, 17), "{n:?}");
+        assert!(
+            (0..5).all(|i| has(&n, "TEXCOORD", i)),
+            "the dwords it reads stay: {n:?}"
+        );
+        assert!(
+            !has(&n, "TEXCOORD", 8),
+            "the highest unread dword makes way: {n:?}"
+        );
+        assert_eq!(
+            super::super::over_limit_mesh_output_bytes(&paired.dxil),
+            None
+        );
+    }
+
     #[test]
     fn a_mesh_mask_join_reads_each_lanes_bit_of_the_scalar_pair() {
         let code = [

@@ -107,20 +107,48 @@ pub fn translate_rect(container: &[u8]) -> Result<HostShader, String> {
     translate_cached(container, Options { rect_list: true, ..options() })
 }
 
-/// A guessed vertex shader's container translated for rectangle lists or not, writing the
-/// `TEXCOORD` parameters in `extra` (bit n) too: those its pixel shader reads and it does not write.
-pub fn translate_extra(container: &[u8], rect: bool, extra: u32, copy_params: [u8; 32]) -> Result<HostShader, String> {
-    translate_cached(container, Options { rect_list: rect, extra_params: extra, copy_params, ..options() })
+/// What a guessed vertex shader's pixel shader needs of it beyond what it writes
+/// ([`translate_extra`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Widen {
+    /// `TEXCOORD` parameters the pixel shader reads and the vertex shader does not write (bit n).
+    pub extra: u32,
+    /// For `extra`: `copy[m] = n + 1` writes `TEXCOORD` n's values to `TEXCOORD` m too.
+    pub copy: [u8; 32],
+    /// Parameters whose halves the pixel shader reads and the vertex shader does not write
+    /// (`Options::half_params`).
+    pub halves: u32,
+    /// With `halves`: the `TEXCOORD` parameters the pixel shader reads (`Options::read_params`).
+    pub reads: u32,
+}
+
+impl Widen {
+    fn options(&self, rect: bool) -> Options {
+        Options {
+            rect_list: rect,
+            extra_params: self.extra,
+            copy_params: self.copy,
+            half_params: self.halves,
+            read_params: if self.halves != 0 { self.reads } else { 0 },
+            ..options()
+        }
+    }
+}
+
+/// A guessed vertex shader's container translated for rectangle lists or not, writing what its
+/// pixel shader reads and it does not write ([`Widen`]).
+pub fn translate_extra(container: &[u8], rect: bool, w: Widen) -> Result<HostShader, String> {
+    translate_cached(container, w.options(rect))
 }
 
 /// Whether [`translate_extra`]'s translation is in the disk cache already.
-pub fn extra_cached(container: &[u8], rect: bool, extra: u32, copy_params: [u8; 32]) -> bool {
-    let o = Options { rect_list: rect, extra_params: extra, copy_params, ..options() };
+pub fn extra_cached(container: &[u8], rect: bool, w: Widen) -> bool {
+    let o = w.options(rect);
     #[cfg(any(windows, target_os = "macos"))]
     return crate::shader_cache::native_present(container, &format!("{o:?}"));
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        let _ = (container, rect, extra, copy_params, o);
+        let _ = (container, rect, w, o);
         false
     }
 }

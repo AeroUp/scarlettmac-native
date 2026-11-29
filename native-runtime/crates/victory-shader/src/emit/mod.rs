@@ -533,6 +533,14 @@ pub struct Options {
     /// A guessed graphics vertex shader that must also write these parameters (bit n: `TEXCOORD`
     /// n, undefined values) because its pixel shader reads them.
     pub extra_params: u32,
+    /// A guessed graphics vertex or mesh program whose pixel shader reads halves of these parameters
+    /// (bit n: `HALF` 2n and 2n+1, [`graphics::HALF`]) that it does not write: they are
+    /// written too. A mesh program whose outputs then pass Metal's limit
+    /// ([`METAL_MESH_OUTPUT_BYTES`]) leaves out `TEXCOORD` rows the pixel shader does not read
+    /// ([`Self::read_params`]) first.
+    pub half_params: u32,
+    /// With [`Self::half_params`]: the `TEXCOORD` parameters the pixel shader reads (bit n).
+    pub read_params: u32,
     /// For the extra parameters: `copy_params[m] = n + 1` writes the values of `TEXCOORD` n to
     /// `TEXCOORD` m too (a pixel input split off one read two ways, [`HostShader::splits`]).
     pub copy_params: [u8; 32],
@@ -800,6 +808,64 @@ fn emit_fast(
                 half: false,
             });
             row += 1;
+        }
+    }
+    // The halves its pixel shader reads (`Options::half_params`). A guessed mesh program's
+    // outputs stop at Metal's limit (`graphics`: the halves that fit, by how likely): a pixel
+    // shader may read a pair that did not fit while dwords it never reads took the room. The
+    // pairs it reads are added, and dwords it does not read are left out, highest first, until
+    // the outputs fit again.
+    if !pixel && options.half_params != 0 {
+        let mut row = outputs
+            .iter()
+            .filter_map(|e| e.row)
+            .map(|r| r + 1)
+            .max()
+            .unwrap_or(0);
+        for n in (0..32u32).filter(|n| options.half_params >> n & 1 != 0) {
+            for index in [2 * n, 2 * n + 1] {
+                if outputs
+                    .iter()
+                    .any(|e| e.name == graphics::HALF && e.index == index)
+                {
+                    continue;
+                }
+                outputs.push(container::SigElement {
+                    name: graphics::HALF.into(),
+                    index,
+                    kind: 0,
+                    comp: 9,
+                    interp: 0,
+                    row: Some(row),
+                    col: 0,
+                    cols: 4,
+                    usage: 0,
+                    half: false,
+                });
+                row += 1;
+            }
+        }
+        if let crate::native::StageIo::Ms(ms) = &native.io {
+            let bytes = |outs: &[container::SigElement]| {
+                let record: Vec<(u8, u8)> = outs.iter().map(|e| (e.kind, e.cols)).collect();
+                mesh_size::total_bytes(
+                    mesh_size::record_bytes(&record),
+                    0,
+                    ms.max_vertices.max(1),
+                    0,
+                )
+            };
+            while bytes(&outputs) > METAL_MESH_OUTPUT_BYTES {
+                let unread = |e: &container::SigElement| {
+                    e.name == "TEXCOORD"
+                        && e.kind == 0
+                        && (e.index >= 32 || options.read_params >> e.index & 1 == 0)
+                };
+                let Some(at) = outputs.iter().rposition(unread) else {
+                    break;
+                };
+                outputs.remove(at);
+            }
         }
     }
     // Interpolation as DXC declares it by default; pixel inputs that are
