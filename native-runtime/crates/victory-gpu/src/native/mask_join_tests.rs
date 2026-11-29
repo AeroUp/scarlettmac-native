@@ -11,7 +11,10 @@
 //! `guard_tests.rs` (#28) cut to what these programs use and given the scalar register;
 //! [`random`] programs mix arms with and without skips, else arms, loops whose lanes leave at
 //! different iterations, compares written to `s[30:31]` (directly or through VCC), data written
-//! there, and reads of it as data and as a mask, in 32- and 64-lane waves.
+//! there, and reads of it as data and as a mask, in 32- and 64-lane waves. Half of them also hold
+//! values the translation gives up on ([`Node::GiveUp`]) in some lanes and write the register's
+//! reads into data VGPRs, which later guarded writes keep in the lanes outside them: a program that
+//! reads a lane given up on must be refused, and one that does not must match.
 //! Skipped without the Metal Shader Converter.
 
 use super::addr_tests::{CANARY, Fixture, VA_A, dispatch, halves, title, try_translate_wave};
@@ -90,11 +93,9 @@ enum Node {
     SetMaskVcc(Cmp),
     /// `s_mov_b32 s30, lo` (and `s_mov_b32 s31, hi` in a 64-lane wave).
     SetData(u32, u32),
-    /// `v_mov_b32 v14, s30` (`s31` if `high`, in a 64-lane wave), stored at a site of its own.
-    /// (A VGPR nothing else writes: a read the translation refuses leaves no value behind it,
-    /// which lanes outside a later guarded write would keep, in the translation before this
-    /// change too.)
-    ReadData { site: u32, high: bool },
+    /// `v_mov_b32 v[dst], s30` (`s31` if `high`, in a 64-lane wave), stored at a site of its
+    /// own. `dst` is `v14` or a data VGPR, which the lanes outside a later guarded write keep.
+    ReadData { site: u32, high: bool, dst: u32 },
     /// `s_and s[32:33], s[30:31], exec`, read by nothing: the register used as a mask (so the
     /// structurisation takes its joins as masks), with nothing to observe (what each lane's bit
     /// of it is after a skip is not what these programs test).
@@ -105,6 +106,10 @@ enum Node {
     /// every lane takes alike, after which the translation may hold the register as data, and
     /// a later join with data is then taken per lane: not what these programs test).
     Leave(bool),
+    /// `v_lerp_u8 v[dst], v[a], v[b], 0`, which the translation gives up on: what the lanes on
+    /// hold in `dst` is unknown to it, and the lanes off keep what they held. A program that
+    /// then reads an unknown lane (a store, a compare, the final stores) must be refused.
+    GiveUp(u32, u32, u32),
 }
 
 // ---- encoding (GFX10) ----
@@ -257,9 +262,14 @@ impl Asm {
                     self.w.extend([0xBE80_03FF | (S + 1) << 16, hi]); // s_mov_b32 s31, hi
                 }
             }
-            &Node::ReadData { site, high } => {
-                self.vop1(0x01, V_READ, S + u32::from(high && self.wave64));
-                self.store_at(SITES + site * 256, V_READ);
+            &Node::ReadData { site, high, dst } => {
+                self.vop1(0x01, dst, S + u32::from(high && self.wave64));
+                self.store_at(SITES + site * 256, dst);
+            }
+            &Node::GiveUp(dst, a, b) => {
+                // `v_lerp_u8` (VOP3 0x14D), src2 the inline 0.
+                self.w
+                    .extend([0xD54D_0000 | dst, (256 + a) | (256 + b) << 9 | 128 << 18]);
             }
             Node::Leave(_) => unreachable!("an early exit is only at the top of an arm"),
             Node::UseMask => {
@@ -306,10 +316,18 @@ struct Wave {
     s: u64,
     wave64: bool,
     v: Vec<Vec<u32>>,
+    /// Per VGPR and lane: holds a value made from a [`Node::GiveUp`].
+    unknown: Vec<Vec<bool>>,
+    /// `s[30:31]` is a compare of an unknown lane.
+    s_unknown: bool,
+    /// Something read an unknown lane: the translation must refuse the program.
+    poisoned: bool,
     mem: BTreeMap<u32, u32>,
 }
 
-fn model(nodes: &[Node], wave64: bool) -> BTreeMap<u32, u32> {
+/// What the console stores, or `None` where the program reads a lane the translation cannot know
+/// (it must then refuse it).
+fn model(nodes: &[Node], wave64: bool) -> Option<BTreeMap<u32, u32>> {
     let lanes = if wave64 { 64 } else { 32 };
     let mut w = Wave {
         lanes,
@@ -322,6 +340,9 @@ fn model(nodes: &[Node], wave64: bool) -> BTreeMap<u32, u32> {
         s: 0,
         wave64,
         v: vec![vec![0; lanes as usize]; 16],
+        unknown: vec![vec![false; lanes as usize]; 16],
+        s_unknown: false,
+        poisoned: false,
         mem: BTreeMap::new(),
     };
     for l in 0..lanes {
@@ -334,11 +355,12 @@ fn model(nodes: &[Node], wave64: bool) -> BTreeMap<u32, u32> {
     w.run(nodes);
     for v in 1..=DATA {
         for l in 0..lanes {
+            w.poisoned |= w.unknown[v as usize][l as usize];
             w.mem
                 .insert(FINAL + (v - 1) * 256 + l * 4, w.v[v as usize][l as usize]);
         }
     }
-    w.mem
+    (!w.poisoned).then_some(w.mem)
 }
 
 impl Wave {
@@ -354,6 +376,18 @@ impl Wave {
             Src::V(v) => self.v[v as usize][l as usize],
             Src::K(k) => k,
         }
+    }
+    fn unknown(&self, s: Src, l: u32) -> bool {
+        match s {
+            Src::V(v) => self.unknown[v as usize][l as usize],
+            Src::K(_) => false,
+        }
+    }
+    /// Whether a compare reads an unknown lane.
+    fn cmp_unknown(&self, (_, a, b): Cmp) -> bool {
+        self.active()
+            .into_iter()
+            .any(|l| self.unknown(a, l) || self.unknown[b as usize][l as usize])
     }
     /// A compare's mask: the lanes on where it holds.
     fn cmp(&self, (op, a, b): Cmp) -> u64 {
@@ -383,6 +417,8 @@ impl Wave {
             match n {
                 &Node::Valu(op, dst, a, b) => {
                     for l in self.active() {
+                        self.unknown[dst as usize][l as usize] =
+                            self.unknown(a, l) || self.unknown[b as usize][l as usize];
                         let (x, y) = (self.src(a, l), self.v[b as usize][l as usize]);
                         self.v[dst as usize][l as usize] = match op {
                             BinOp::Add => x.wrapping_add(y),
@@ -398,6 +434,7 @@ impl Wave {
                     then,
                     els,
                 } => {
+                    self.poisoned |= self.cmp_unknown(*cmp);
                     self.vcc = self.cmp(*cmp);
                     let saved = self.exec;
                     self.exec = saved & self.vcc;
@@ -435,15 +472,18 @@ impl Wave {
                 }
                 &Node::Store(v, site) => {
                     for l in self.active() {
+                        self.poisoned |= self.unknown[v as usize][l as usize];
                         self.mem
                             .insert(SITES + site * 256 + l * 4, self.v[v as usize][l as usize]);
                     }
                 }
                 &Node::SetMask(cmp) => {
+                    self.s_unknown = self.cmp_unknown(cmp);
                     let m = self.cmp(cmp);
                     self.set_mask(m);
                 }
                 &Node::SetMaskVcc(cmp) => {
+                    self.s_unknown = self.cmp_unknown(cmp);
                     self.vcc = self.cmp(cmp);
                     self.set_mask(self.vcc);
                 }
@@ -454,11 +494,21 @@ impl Wave {
                         (self.s >> 32) as u32
                     };
                     self.s = u64::from(hi) << 32 | u64::from(lo);
+                    self.s_unknown = false;
                 }
-                &Node::ReadData { site, high } => {
+                &Node::ReadData { site, high, dst } => {
                     let x = (self.s >> if high && self.wave64 { 32 } else { 0 }) as u32;
+                    self.poisoned |=
+                        self.s_unknown && !(high && !self.wave64) && !self.active().is_empty();
                     for l in self.active() {
+                        self.v[dst as usize][l as usize] = x;
+                        self.unknown[dst as usize][l as usize] = false;
                         self.mem.insert(SITES + site * 256 + l * 4, x);
+                    }
+                }
+                &Node::GiveUp(dst, ..) => {
+                    for l in self.active() {
+                        self.unknown[dst as usize][l as usize] = true;
                     }
                 }
                 Node::UseMask | Node::Leave(_) => {}
@@ -500,8 +550,14 @@ impl Gpu {
     }
 
     fn check(&mut self, nodes: &[Node], wave64: bool) -> Result<(), String> {
+        let want = model(nodes, wave64);
         let got = self.run(nodes, wave64)?;
-        let mut want = model(nodes, wave64);
+        let Some(mut want) = want else {
+            panic!(
+                "wave{} {nodes:?}: translated, though it reads a lane of a value given up on",
+                if wave64 { 64 } else { 32 }
+            );
+        };
         // A word written with the canary's own value reads as not written (a mask can be it).
         want.retain(|_, v| *v != CANARY);
         if got != want {
@@ -564,10 +620,12 @@ fn skip_join(arm: u32, mask: u32, via_vcc: bool, mask_first: bool) -> Vec<Node> 
         Node::ReadData {
             site: 0,
             high: false,
+            dst: V_READ,
         },
         Node::ReadData {
             site: 1,
             high: true,
+            dst: V_READ,
         },
         Node::UseMask,
     ]
@@ -641,6 +699,7 @@ fn an_arm_with_its_own_branches_leaves_its_value_to_lanes_that_skipped_it() {
             Node::ReadData {
                 site: 0,
                 high: false,
+                dst: V_READ,
             },
             Node::UseMask,
         ];
@@ -671,6 +730,7 @@ fn lanes_that_skipped_an_arm_left_early_read_what_it_left_there() {
                 Node::ReadData {
                     site: 0,
                     high: false,
+                    dst: V_READ,
                 },
             ];
             g.check(&p, wave64).unwrap();
@@ -735,6 +795,14 @@ struct Gen {
     loops: u32,
     kind: Kind,
     writes: u32,
+    /// The program has [`Node::GiveUp`]s.
+    give_ups: bool,
+    /// Bit `v`: data VGPR `v` may hold a value given up on in some lane. Compares read none of
+    /// them, so where lanes go never depends on one (the model could not say where they go).
+    tainted: u32,
+    /// Loops the node is in. A compare there reads only the lane index where the program has
+    /// `GiveUp`s: a register a later node of the body taints is read again on the next iteration.
+    in_loop: u32,
 }
 
 impl Gen {
@@ -779,13 +847,24 @@ impl Gen {
         (nodes, skip && changed)
     }
 
-    /// A read of the register as data, at a site of its own while one is left.
-    fn read(&mut self) -> Option<Node> {
+    /// A read of the register as data, at a site of its own while one is left, into `v14` or a
+    /// data VGPR (which a later guarded write then keeps in the lanes outside it).
+    fn read(&mut self, depth: u32) -> Option<Node> {
         (self.sites < SITE_COUNT).then(|| {
             self.sites += 1;
+            let high = self.rng.below(3) == 0;
+            let dst = if self.rng.below(2) == 0 {
+                V_READ
+            } else {
+                self.rng.data()
+            };
+            if dst != V_READ {
+                self.written(depth, dst, 0);
+            }
             Node::ReadData {
                 site: self.sites - 1,
-                high: self.rng.below(3) == 0,
+                high,
+                dst,
             }
         })
     }
@@ -793,19 +872,50 @@ impl Gen {
     fn write(&mut self, kind: Kind) -> Node {
         self.writes += 1;
         self.kind = kind;
-        let r = &mut self.rng;
         match kind {
-            Kind::Data => Node::SetData(r.next() as u32, r.next() as u32),
-            Kind::Mask if r.below(2) == 0 => Node::SetMask(r.cmp()),
-            Kind::Mask => Node::SetMaskVcc(r.cmp()),
+            Kind::Data => Node::SetData(self.rng.next() as u32, self.rng.next() as u32),
+            Kind::Mask if self.rng.below(2) == 0 => Node::SetMask(self.cmp()),
+            Kind::Mask => Node::SetMaskVcc(self.cmp()),
         }
     }
 
+    /// A compare that reads no register [`Gen::tainted`] can reach.
+    fn cmp(&mut self) -> Cmp {
+        let cmp = self.rng.cmp();
+        let reads = match cmp {
+            (_, Src::V(a), b) => 1 << a | 1 << b,
+            (_, Src::K(_), b) => 1 << b,
+        };
+        if self.give_ups && self.in_loop > 0 || reads & self.tainted != 0 {
+            (cmp.0, Src::K(self.rng.below(65)), 0)
+        } else {
+            cmp
+        }
+    }
+
+    fn taint(&self, s: Src) -> u32 {
+        match s {
+            Src::V(v) => self.tainted & 1 << v,
+            Src::K(_) => 0,
+        }
+    }
+
+    /// [`Gen::tainted`] after `dst` is written from `from` in the lanes on: all of them at depth
+    /// 0, some of them (the others keep what they held) deeper.
+    fn written(&mut self, depth: u32, dst: u32, from: u32) {
+        let kept = if depth == 0 {
+            0
+        } else {
+            self.tainted & 1 << dst
+        };
+        self.tainted = self.tainted & !(1 << dst) | kept | if from != 0 { 1 << dst } else { 0 };
+    }
+
     fn node(&mut self, depth: u32, frozen: bool, out: &mut Vec<Node>) {
-        let r = &mut self.rng;
-        let n = match r.below(100) {
+        let n = match self.rng.below(100) {
             0..=24 if depth < 3 => {
-                let cmp = r.cmp();
+                let cmp = self.cmp();
+                let r = &mut self.rng;
                 let skip = r.below(4) != 0;
                 let els = (r.below(3) == 0).then_some(r.below(4) != 0);
                 // Which arm of an if/else may write.
@@ -824,7 +934,7 @@ impl Gen {
                 // takes it as one).
                 if joined {
                     out.push(Node::UseMask);
-                    if let Some(read) = self.read() {
+                    if let Some(read) = self.read(depth) {
                         out.push(read);
                     }
                 }
@@ -832,24 +942,51 @@ impl Gen {
             }
             25..=29 if depth < 3 && self.loops < 2 => {
                 self.loops += 1;
-                let (k, add) = (self.loops - 1, r.below(4));
-                Node::Loop {
-                    k,
-                    add,
-                    body: self.body(depth + 1, true),
-                }
+                let (k, add) = (self.loops - 1, self.rng.below(4));
+                self.in_loop += 1;
+                let body = self.body(depth + 1, true);
+                self.in_loop -= 1;
+                Node::Loop { k, add, body }
             }
             30..=34 if self.sites < SITE_COUNT => {
                 self.sites += 1;
-                Node::Store(r.data(), self.sites - 1)
+                Node::Store(self.rng.data(), self.sites - 1)
             }
             35..=46 if !frozen => self.write(Kind::Mask),
             47..=55 if !frozen => self.write(Kind::Data),
-            56..=69 if self.sites < SITE_COUNT => self.read().expect("a site left"),
+            56..=69 if self.sites < SITE_COUNT => self.read(depth).expect("a site left"),
             70..=74 => Node::UseMask,
-            _ => {
+            // A value given up on under this guard, mostly written over under the same guard
+            // right after (what later guarded writes then keep outside their own guards is the
+            // value from before it); else its lanes stay unknown.
+            75..=77 if self.give_ups => {
+                let r = &mut self.rng;
+                let (dst, a, b) = (r.data(), r.data(), r.data());
+                out.push(Node::GiveUp(dst, a, b));
+                if r.below(3) == 0 {
+                    self.written(depth, dst, 1);
+                    return;
+                }
                 let op = [BinOp::Add, BinOp::Xor, BinOp::MaxU, BinOp::Shl][r.below(4) as usize];
-                Node::Valu(op, r.data(), r.src(), r.data())
+                let other = |r: &mut Rng| 1 + (dst + r.below(u64::from(DATA) - 1)) % DATA;
+                let src = if r.below(3) == 0 {
+                    Src::K(r.below(65))
+                } else {
+                    Src::V(other(r))
+                };
+                let b = other(r);
+                let from = self.taint(src) | self.tainted & 1 << b;
+                self.written(depth, dst, from);
+                out.push(Node::Valu(op, dst, src, b));
+                return;
+            }
+            _ => {
+                let r = &mut self.rng;
+                let op = [BinOp::Add, BinOp::Xor, BinOp::MaxU, BinOp::Shl][r.below(4) as usize];
+                let (dst, src, b) = (r.data(), r.src(), r.data());
+                let from = self.taint(src) | self.tainted & 1 << b;
+                self.written(depth, dst, from);
+                Node::Valu(op, dst, src, b)
             }
         };
         out.push(n);
@@ -864,7 +1001,11 @@ fn random(seed: u64) -> Vec<Node> {
         loops: 0,
         kind: Kind::Data,
         writes: 0,
+        give_ups: false,
+        tainted: 0,
+        in_loop: 0,
     };
+    g.give_ups = g.rng.below(2) == 0;
     let mut nodes = vec![g.write(Kind::Data)];
     let n = 3 + g.rng.below(6);
     for _ in 0..n {
@@ -899,7 +1040,12 @@ fn random_programs_match_the_console() {
             });
             match checked {
                 Ok(()) => ran += 1,
-                Err(why) => *refused.entry(why).or_default() += 1,
+                // What it was refused for, past the offset; whether it reads a given-up lane.
+                Err(why) => {
+                    let why = why.split_once(": ").map_or(why.as_str(), |w| w.1);
+                    let must = model(&p, wave64).is_none();
+                    *refused.entry(format!("{why} (must {must})")).or_default() += 1;
+                }
             }
         }
     }
@@ -908,4 +1054,86 @@ fn random_programs_match_the_console() {
         ran as u64 * 2 >= programs() * 2,
         "half translate: {refused:?}"
     );
+}
+
+/// An `if` over the lanes below `n`.
+fn below_if(n: u32, skip: bool, then: Vec<Node>) -> Node {
+    Node::If {
+        cmp: below(n),
+        skip,
+        then,
+        els: None,
+    }
+}
+
+#[test]
+fn lanes_outside_a_guarded_write_keep_what_they_held_before_a_value_given_up_on() {
+    let Some(mut g) = Gpu::new() else { return };
+    // `v1` given up on in the lanes below 16, then written there again: the lanes from 16 hold
+    // `v1`'s first value, which the translation gave as 0.
+    let again = || {
+        vec![
+            Node::GiveUp(1, 2, 3),
+            Node::Valu(BinOp::Add, 1, Src::K(1), 2),
+        ]
+    };
+    let programs = [
+        vec![below_if(16, false, again())],
+        vec![below_if(16, true, again())],
+        // A guarded write in between, of another register.
+        vec![below_if(
+            16,
+            true,
+            vec![
+                Node::GiveUp(1, 2, 3),
+                below_if(8, true, vec![Node::Valu(BinOp::Add, 4, Src::K(1), 2)]),
+                Node::Valu(BinOp::Add, 1, Src::K(1), 2),
+            ],
+        )],
+        // Each iteration of a loop whose lanes leave at different ones.
+        vec![Node::Loop {
+            k: 0,
+            add: 1,
+            body: vec![below_if(16, true, again())],
+        }],
+    ];
+    for wave64 in [false, true] {
+        for p in &programs {
+            g.check(p, wave64).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_lane_given_up_on_is_never_read_as_zero() {
+    let Some(mut g) = Gpu::new() else { return };
+    let programs = [
+        // Read by the final stores.
+        vec![below_if(16, false, vec![Node::GiveUp(1, 2, 3)])],
+        // Written again in fewer lanes (8 to 15 hold it) or in other ones (the translation
+        // cannot tell the lanes below 16 are below 20, so it cannot say 16 to 19 are written).
+        vec![
+            below_if(16, true, vec![Node::GiveUp(1, 2, 3)]),
+            below_if(8, true, vec![Node::Valu(BinOp::Add, 1, Src::K(1), 2)]),
+        ],
+        vec![
+            below_if(16, false, vec![Node::GiveUp(1, 2, 3)]),
+            below_if(20, false, vec![Node::Valu(BinOp::Add, 1, Src::K(1), 2)]),
+        ],
+        // Read by a write under the same guard.
+        vec![below_if(
+            16,
+            false,
+            vec![
+                Node::GiveUp(3, 2, 3),
+                Node::Valu(BinOp::Add, 2, Src::V(3), 5),
+            ],
+        )],
+    ];
+    for wave64 in [false, true] {
+        for p in &programs {
+            // Refused, or (never here) the console's values: `check` panics on any other.
+            assert!(g.check(p, wave64).is_err(), "{p:?}");
+        }
+    }
 }
