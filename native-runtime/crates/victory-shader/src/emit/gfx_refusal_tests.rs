@@ -2997,10 +2997,42 @@ fn a_lane_read_behind_an_exec_branch_translates_in_lockstep() {
 }
 
 #[test]
-fn divergent_readlane_in_a_two_wave_group_is_refused() {
-    // Only local IDs 0..40 enter the branch. They should all read 1035 from lane 35;
-    // the second console wave skips the branch and cannot join a group-wide barrier.
-    let err = emit_wave64_cs(LOCKSTEP_READLANE, 128, false).err();
+fn divergent_readlane_in_groups_of_several_waves_runs_in_lockstep() {
+    // Only local IDs 0..40 enter the branch, and read 1035 from lane 35; the other console waves
+    // skip it. The fast path refuses (no group barrier fits there); lockstep runs each console
+    // wave on its own, its two host waves syncing with each other alone.
+    for threads in [128, 256, 96, 1024] {
+        if let Err(e) = emit_wave64_cs(LOCKSTEP_READLANE, threads, false) {
+            panic!("{threads} threads: {e}");
+        }
+    }
+}
+
+#[test]
+fn divergent_readlane_in_a_two_wave_group_of_thread_counts_is_refused() {
+    // A dispatch of thread counts can launch a group short of threads, which a pair's barrier
+    // count would wait for: no lockstep there.
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 16,
+        layout: vec![root_const(0, 5)],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [128, 1, 1], float_mode: None }),
+        code: bytes_of(LOCKSTEP_READLANE),
+    };
+    let p = ir::build(&native.code, true, native.vgprs).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let mut empty = b"DXBC".to_vec();
+    empty.extend([0; 16]);
+    empty.extend([1, 0, 0, 0]);
+    empty.extend(32u32.to_le_bytes());
+    empty.extend(0u32.to_le_bytes());
+    let c = Container::parse(&empty).unwrap();
+    let options = Options { wave32_host: true, thread_counts: true, ..Options::default() };
+    let err = super::emit_with(&c, &native, &p, &st, &io, &res, options).err();
     assert!(
         matches!(err, Some(ShaderError::Unsupported { what: super::lower::DIVERGENT_EXCHANGE, .. })),
         "expected a divergent exchange refusal, got {err:?}",

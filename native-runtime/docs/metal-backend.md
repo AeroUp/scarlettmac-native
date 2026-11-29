@@ -840,14 +840,105 @@ to a bare `s_endpgm` dropped (`ir::keep_lanes_to_end`): the usual `if (id < n) {
 Its lanes then run on to the end with EXEC off, as on the console while their wave has a lane left, and reach
 every barrier. Only a wave with no lane left runs that code too, which changes nothing but scalar memory
 writes (a program with one is not changed). Of 30 dumped story-load shaders refused for these two reasons,
-9 translate with this and the barriers behind uniform branches (27 November). 16-bit wave reductions across the halves are refused. Fixing a
-read across the halves in a per-lane branch needs if-conversion of the region so both halves always arrive
-(not done).
+9 translate with this and the barriers behind uniform branches (27 November). 16-bit wave reductions across the halves are refused. A read
+across the halves in a per-lane branch runs in lockstep, if-converted per console wave (`lockstep.rs`; for
+groups of several console waves, see the next section).
 
 Verified: unit tests with synthetic programs (`emit/wave32_tests.rs`); the lowered containers pass
 `metal-shaderconverter` (no IRError 6). Not measured: the 528 corpus shaders (the cache holds translated DXIL,
 not console shaders; re-translate with the option to count). Not run on the GPU: the compute backend has no
 descriptor heaps or root signatures for translator output yet.
+
+### Cross-lane operations in divergent code, groups of several console waves (29 November)
+
+The refusal "a cross-lane operation between host waves in divergent code" was left only for groups of
+several console waves: lockstep (`emit/lockstep.rs`, `docs/native-host.md`) took groups of one. In the
+kept corpus (31,597 containers) it refused 31 programs, 14 of them bound in the world run, among them
+`898d9c1a5605ad81` (a writer of the ray-traced lighting pass's inputs, #11) and `ab95b63f73b77253` (#8).
+All 31 are wave64 compute, in groups of 2 (9 programs), 4 (11) and 16 (11) console waves. Their first
+cross-lane operation inside divergent code, by the lowering that refused:
+
+| Operation | Programs |
+|---|---|
+| a lane mask read as a scalar: the ballot's number (`s_bcnt1`, `s_ff1`, a mask moved to data) | 12 |
+| a wave vote as data: SCC of a mask operation read by `s_cselect`, `s_mov`, `s_add` | 10 |
+| `ds_append` (one atomic per console wave, its value shared by both halves) | 4 |
+| `v_readlane_b32` | 3 |
+| a whole-wave reduction (DPP section) | 2 |
+
+What made the code divergent there (the branches whose region holds the operation and whose condition
+can differ between host waves; a program often has several): an EXEC skip (`s_cbranch_execz`, or SCC of
+an EXEC write) in 24; a branch on a scalar from a `v_readfirstlane_b32` (each host wave reads its own first
+lane, and each console wave its own) in 9, `898d9c1a5605ad81` among them; a loop whose trips can differ between host waves or console waves in 11; a wave vote
+deciding a branch in 4 (`s_cbranch_vccz` in 2, `s_cmp_lg` of a ballot's count in 2). No program was wave32.
+
+Why not each half alone (option b): every one of these values is the console wave's, read by both halves
+(a count of the whole wave's lanes, the vote, a lane of the other half), and the divergence is real across
+the halves (lanes of one half on, of the other off), so the exchange is needed. If-conversion of the whole
+group (one program counter for every console wave, a design note in `docs/native-host.md`) would need a
+group-wide scalar to branch on, which W console waves do not have.
+
+What is done: lockstep, per console wave. Lockstep already if-converts a console wave exactly: every
+branch on a mask becomes a test of the whole mask's number, the same in both host waves, so both run
+every block the same number of times, EXEC guards each vector instruction, and the exchanges are allowed
+everywhere. What kept it to groups of one console wave was the exchange's group barrier: console waves of
+one group take different branches, so not every thread of the group reaches it. With several console
+waves (`Lower::pair_sync`) the exchanges' barriers, and lockstep's barriers around LDS writes, are
+barriers between the two host waves of one console wave alone (`Lower::pair_barrier`):
+
+- The exchange slots are the console wave's own 64 (`pair_slots`: a host wave's ballot or reduction sits
+  at its first lane's slot), so console waves exchanging at different times never share a slot.
+- Each console wave has a barrier count in group-shared memory, cleared in the entry block (the one group
+  barrier the program adds). At a barrier every thread adds 1 and waits until the count reaches the next
+  multiple of its console wave's threads (64, or what a short last wave has; 32 or fewer means one host
+  wave, which waits for nobody). Since no thread passes a barrier before all of its console wave's threads
+  have come, the n-th barrier a thread meets returns a count in `[(n - 1) * threads, n * threads)`, so the
+  target needs no state of its own. A shared-memory fence comes before the add and after the wait.
+- Exact because both host waves of a console wave run the same blocks the same number of times
+  (lockstep), so they meet the same sequence of these barriers, in any order the lowering places them in
+  (a mask's ballot goes in the block that writes the mask, which `Module::split_before_end` splits: what
+  the block held moves to a new block, the block keeps its terminator and runs after the wait). The title's
+  own `s_barrier` stays a group barrier: each console wave reaches it as on the console.
+- No deadlock: a pair barrier waits only for the other half, which runs the same sequence. It needs the
+  host waves of a threadgroup to make progress while one spins: Metal does not promise that, Apple GPUs do
+  it (all the tests below pass, none hangs). The wait is bounded (`PAIR_SPINS`, 2^20 tries): past it a
+  thread goes on, so a broken promise gives wrong values, not a hung GPU.
+
+Where it runs: after the fast path refuses a program of several console waves for this reason alone, as
+lockstep runs after any refusal for groups of one (so nothing that translates changes). Refused
+precisely: dispatches of thread counts (`Options::thread_counts`, off in the host: a short last group
+could lack threads a count waits for; the refusal stays this one), groups over 1,024 threads, and what
+lockstep refuses already (a branch it cannot make uniform, a branch on a per-lane scalar).
+
+Measured (kept corpus, `-j 3`, `origin/main` against the branch): 31 newly translated (14 bound in the
+world run), `898d9c1a5605ad81` and `ab95b63f73b77253` among them; 0 changed outputs, 0 regressions, no
+other reason changed. All 31 pass `metal-shaderconverter` (one process each, 0 crashes). Their metallibs:
+8.8 to 265 KB, median 46 KB; 1.83 times (median; 1.31 to 3.86, 1.99 in total) the size of the fast path's
+own translation of the same programs with the exchanges allowed where they are (a reference only: that
+translation is wrong where the halves part), and 1.26 times (median; 1.10 to 1.75) lockstep with group
+barriers (also a reference only). For the targets: `898d9c1a5605ad81` 43 KB (1.68, 1.31),
+`ab95b63f73b77253` 115 KB (1.89, 1.19). The cost is mostly lockstep's: both arms of every branch run, each
+vector instruction under a guard.
+
+Tests: `victory-gpu` on Metal, `crosslane_tests`: a model of the console's waves (one PC and EXEC each, a
+group of several) against the GPU, lane by lane: a lane read and a ballot in one console wave of two or
+four, console waves going round a loop with lane reads different numbers of times, a wave vote as a
+branch, short last waves (96 and 160 threads), and random programs (EXEC skips, else arms, per-lane loops,
+votes as branches, ballots and EXEC counts as data, lane and first-lane reads, stores, atomics; groups of
+64 to 256 threads): 4,000 run, 0 mismatches, 0 refused (`VICTORY_TEST_CROSSLANE_PROGRAMS`, 60 by
+default). All of these are refused before. `victory-shader`: `wave32_tests::lockstep_in_a_group_of_several_waves_syncs_each_waves_halves_alone`
+(one group barrier, fences around the pairs' counts), `lockstep_syncs_a_group_of_one_console_wave_whole`
+(groups of one unchanged), `gfx_refusal_tests::divergent_readlane_in_groups_of_several_waves_runs_in_lockstep`
+and `divergent_readlane_in_a_two_wave_group_of_thread_counts_is_refused`.
+
+Found on the way (not changed): the fast path takes `s_cbranch_vccz`/`vccnz` as each lane's own VCC bit
+(`structure.rs`: compiled code only skips work the lanes outside the mask would not change). A wave vote
+as a branch whose body changes lanes outside the vote (`if (WaveActiveAnyTrue(c)) x += 1`) is then wrong in
+the lanes whose own bit is clear, where nothing else sends the program to lockstep: a synthetic program of
+64 and of 128 threads, `v_cmp_gt_u32 vcc, 20, v0; s_cbranch_vccz; v_add_nc_u32 v1, 1, v1`, adds 1 in
+lanes 0 to 19 only on Metal, where the console adds it in every lane. How many translated programs have
+that shape is not known (13,910 translated containers have a `vccz` or `vccnz` branch, most on uniform
+conditions). A fix would send a vote branch whose region writes lanes outside its mask to lockstep.
 
 ## Where the host's lock goes (`VICTORY_TRACE_LOCK=1`, 29 November)
 

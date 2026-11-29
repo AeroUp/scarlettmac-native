@@ -736,7 +736,8 @@ pub fn emit(
 }
 
 /// [`emit`] made as `options` say. A refused compute program of one console wave on a 32-lane
-/// host is tried again in lockstep (`lockstep.rs`); its refusal is then lockstep's.
+/// host is tried again in lockstep (`lockstep.rs`), and so is one of several waves refused for a
+/// cross-lane operation between host waves in divergent code; the refusal is then lockstep's.
 pub fn emit_with(
     c: &Container,
     native: &NativeProgram,
@@ -747,7 +748,7 @@ pub fn emit_with(
     options: Options,
 ) -> Result<HostShader, ShaderError> {
     match emit_fast(c, native, p, st, io, res, options) {
-        Err(ShaderError::Unsupported { .. }) if lockstep::fits(native, st, &options) => {
+        Err(ShaderError::Unsupported { what, .. }) if lockstep::fits(native, st, &options, what) => {
             lockstep::retry(c, native, p, io, res, options)
         }
         r => r,
