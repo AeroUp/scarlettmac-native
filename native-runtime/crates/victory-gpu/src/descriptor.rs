@@ -345,6 +345,19 @@ pub(crate) struct RtvRecord {
 const RTV_TAG: u32 = u32::from_le_bytes(*b"vRTV");
 const _: () = assert!(size_of::<RtvRecord>() <= 112);
 
+/// Whether a depth view description is read where D3D12 puts its words:
+/// `[format, view dimension, flags, mip, first slice, slice count]`. Off
+/// (`VICTORY_NO_DEPTH_VIEW_FIX=1`, not empty, not `0`) the words are read as a render-target view
+/// description has them, the mip third and the flags taken for it, as this host did before, so
+/// one build can be run both ways.
+#[cfg(target_os = "macos")]
+fn dsv_words_where_d3d12_puts_them() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var_os("VICTORY_NO_DEPTH_VIEW_FIX").is_some_and(|v| !v.is_empty() && v != "0")
+    })
+}
+
 impl RtvRecord {
     /// The mip and array range a depth-stencil clear covers: a null description clears the whole
     /// base mip, else the view's mip and `(first slice, count)`.
@@ -364,14 +377,24 @@ impl RtvRecord {
         // `[Format, ViewDimension, Flags, MipSlice, FirstArraySlice, ArraySize]`: a depth view
         // description holds the view's flags where a render-target view description starts its
         // union, so the mip is the fourth word and not the third.
-        let (mip, first, count) = match self.desc {
-            // D3D12_DSV_DIMENSION_TEXTURE1D / TEXTURE1DARRAY.
-            [_, 1, _, mip, ..] => (mip, 0, 1),
-            [_, 2, _, mip, first, count] => (mip, first, count),
-            // TEXTURE2D / TEXTURE2DARRAY.
-            [_, 3, _, mip, ..] => (mip, 0, 1),
-            [_, 4, _, mip, first, count] => (mip, first, count),
-            _ => return None,
+        let (mip, first, count) = if dsv_words_where_d3d12_puts_them() {
+            match self.desc {
+                // D3D12_DSV_DIMENSION_TEXTURE1D / TEXTURE1DARRAY.
+                [_, 1, _, mip, ..] => (mip, 0, 1),
+                [_, 2, _, mip, first, count] => (mip, first, count),
+                // TEXTURE2D / TEXTURE2DARRAY.
+                [_, 3, _, mip, ..] => (mip, 0, 1),
+                [_, 4, _, mip, first, count] => (mip, first, count),
+                _ => return None,
+            }
+        } else {
+            match self.desc {
+                [_, 1, mip, ..] => (mip, 0, 1),
+                [_, 2, mip, first, count, _] => (mip, first, count),
+                [_, 3, mip, ..] => (mip, 0, 1),
+                [_, 4, mip, first, count, _] => (mip, first, count),
+                _ => return None,
+            }
         };
         let count = count.max(1).min(layers);
         (first.saturating_add(count) <= layers && (mip as usize) < mips)
@@ -414,14 +437,24 @@ impl RtvRecord {
         }
         // `[Format, ViewDimension, Flags, MipSlice, FirstArraySlice, ArraySize]`. A view naming
         // several slices attaches its first: Metal renders into one layer.
-        let (mip, slice) = match self.desc {
-            // D3D12_DSV_DIMENSION_TEXTURE1D / TEXTURE1DARRAY.
-            [_, 1, _, mip, ..] if dimension == Tex1d => (mip, 0),
-            [_, 2, _, mip, slice, _] if dimension == Tex1d => (mip, slice),
-            // TEXTURE2D / TEXTURE2DARRAY.
-            [_, 3, _, mip, ..] if dimension == Tex2d => (mip, 0),
-            [_, 4, _, mip, slice, _] if dimension == Tex2d => (mip, slice),
-            _ => return None,
+        let (mip, slice) = if dsv_words_where_d3d12_puts_them() {
+            match self.desc {
+                // D3D12_DSV_DIMENSION_TEXTURE1D / TEXTURE1DARRAY.
+                [_, 1, _, mip, ..] if dimension == Tex1d => (mip, 0),
+                [_, 2, _, mip, slice, _] if dimension == Tex1d => (mip, slice),
+                // TEXTURE2D / TEXTURE2DARRAY.
+                [_, 3, _, mip, ..] if dimension == Tex2d => (mip, 0),
+                [_, 4, _, mip, slice, _] if dimension == Tex2d => (mip, slice),
+                _ => return None,
+            }
+        } else {
+            match self.desc {
+                [_, 1, mip, ..] if dimension == Tex1d => (mip, 0),
+                [_, 2, mip, slice, 1, _] if dimension == Tex1d => (mip, slice),
+                [_, 3, mip, ..] if dimension == Tex2d => (mip, 0),
+                [_, 4, mip, slice, 1, _] if dimension == Tex2d => (mip, slice),
+                _ => return None,
+            }
         };
         (slice < layers && (mip as usize) < mips).then_some((mip as usize, slice as usize))
     }
