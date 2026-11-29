@@ -170,6 +170,13 @@ pub struct ViewDesc {
     pub mips: (usize, usize),
     /// First slice, count.
     pub slices: (usize, usize),
+    /// The view's own dimension where the title's view names one: `Some(false)` a single 2D image
+    /// (`Texture2D`, the first slice of `slices`), `Some(true)` an array (`Texture2DArray`), even
+    /// of a texture of the other kind (D3D12 allows both). `None` keeps the texture's own type.
+    /// A shader reads the type its view names, and Metal takes a view's type as the texture's
+    /// unless told: a comparison sample of a `texture2d_array` bound where the shader declares a
+    /// `depth2d`, or the reverse, reads the raw depth instead of the test's 0 or 1.
+    pub array: Option<bool>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

@@ -1044,3 +1044,52 @@ The fault itself is not attributed to reuse. A reused view is the object the old
 from the same parent texture or `Buffer`. The host hands out a `Buffer` (pool, wrap of title pages, page range
 over holes) only while it holds it as current, so every heap entry names the same memory as on the old path.
 The kept views only lengthen the life of view objects, inside their parent. World runs fault on `main` too.
+
+## Shadow lookups and view dimensions (#7, 29 November)
+
+On `main` 8d57c02 the world is lit but shows no shadows. The shadow maps are drawn (`VICTORY_DUMP_DEPTH`,
+`native-host.md` "Depth targets, depth-stencil views and the shadow maps") and the screen-space mask
+(`6aa2a48a0edcbc3a`) translates and runs, so the lookup itself was tested end to end on Metal
+(`victory-gpu` `native::tests::shadow_tests`, hand-assembled GFX10, translated, converted and run):
+
+- every comparison in the title is `image_sample_c_lz` (3,573 of a 21,570-container corpus: 915 compute,
+  2,630 pixel, 28 vertex programs), which becomes `SampleCmpLevelZero`;
+- a compute pass that samples a D16 shadow map through an `R16_UNORM` view right after a depth pass in
+  the same submission reads what that pass wrote, through the colour twin (made stale first) and
+  without one, with less-or-equal and greater-or-equal heap samplers (both outcomes checked);
+- cascade arrays: the slice in the address and a view's first slice are honoured, twin or not;
+- a pixel shader's comparisons on a `Texture2DArray` with an immediate (static) sampler are right.
+
+**What was wrong: a view whose dimension is not its texture's.** D3D12 lets a `Texture2D` view show the
+first slice of an array resource, and a `Texture2DArray` view show a 2D resource as an array of one. The
+host made every view with its texture's own Metal type (`create_texture_view` kept `textureType()`), and
+host textures of one layer are `Type2D`, of several `Type2DArray`. So the shader's declared `depth2d`
+met a `texture2d_array` (or the reverse). Measured on an M4 Max, a comparison sample through such a
+mismatch **returns the raw depth texel instead of the test's 0 or 1**, in all four cases (2D view of an
+array, array view of a 2D texture, twin or not): `shadow_tests::a_view_of_another_dimension_reads_the_first_slice`
+read 0.26 (the depth) in every lane where it expects 1.0 below the depth and 0.0 above. A shadow term
+that is the occluder's depth (mostly near 1.0, the far plane covering 28% to 92% of a map) looks fully
+lit. The mask program compares on both dimensions (18 of its 34 comparisons are `dim:2D_ARRAY`, 16
+`dim:2D`) while the sun maps are one-layer depth targets and the local lights' are arrays, so either
+mismatch can occur. Not yet confirmed in a run (see below).
+
+Fix: `ViewDesc::array` carries the view's own dimension, `Some(false)` for a `Texture2D` view (one
+slice, the first it names) and `Some(true)` for a `Texture2DArray` view; `NativeHost::mirror` sets it
+for every decoded 2D or 2D-array view (object, placed, and the twins'), and Metal makes the view with
+that type (it casts between `Type2D` and `Type2DArray`). `VICTORY_VIEW_DIMENSIONS=0` restores the old binding for an A/B run on one build. Render-target views and views without a
+description keep the texture's type (`None`). Tests: `victory-metal`
+`gfx::render_target_tests::a_view_takes_the_dimension_its_description_names`, and the
+`shadow_tests` above (the mismatch test fails without the fix).
+
+`VICTORY_TRACE_TARGETS=1` logs the first 32 distinct retyped views ("a view of another dimension than
+its texture's": format, size, layers, the view's type): a `D16Unorm` among them in a world run confirms
+that the mask read raw depth before this change. `PASSTEX` lines of `VICTORY_TRACE_PASSES` now carry
+first-channel statistics (`ch0_min`, `ch0_max`, `ch0_mean`, `ch0_below_half`) for single-channel and
+RGBA8 targets, so a mask's shadowed share can be read without looking at images.
+
+Two other leads from the same runs, not fixed here: 185 of the 195 compute programs refused in the
+8d57c02 runs sample with comparisons (lane-mask and cross-lane refusal classes); the most dropped are
+20,000-instruction programs with 5-6 comparisons and two image stores each, 650 to 1,500 dispatches
+dropped per 64 frames. If they are the lighting that applies the mask, their pixels get no light at
+all rather than unshadowed light, so they are a separate problem. And a heap sampler whose test is
+`always` (D3D12 8) is made with no function, so a comparison through it reads 0 (shadowed), not 1.

@@ -818,6 +818,64 @@ fn decode_hdr(format: u32, p: &[u8]) -> [f32; 3] {
     }
 }
 
+/// The first channel of one texel of a single- or first-channel-meaningful target as a float,
+/// for `PASSTEX`'s `ch0=` statistics (a shadow mask, a depth twin, an occlusion term): R32_FLOAT,
+/// R16_FLOAT, R16G16_FLOAT, R16_UNORM, R16G16_UNORM, R8_UNORM, R8G8_UNORM, R8G8B8A8_UNORM(_SRGB,
+/// raw). `None` for other formats.
+fn first_channel(format: u32, p: &[u8]) -> Option<f32> {
+    let half = |h: u16| {
+        let (sign, e, m) = (h >> 15, u32::from(h >> 10) & 0x1f, f32::from(h & 0x3ff));
+        let v = match e {
+            0 => m * 2f32.powi(-24),
+            0x1f => if m == 0.0 { f32::INFINITY } else { f32::NAN },
+            _ => (1.0 + m / 1024.0) * 2f32.powi(e as i32 - 15),
+        };
+        if sign == 1 { -v } else { v }
+    };
+    Some(match format {
+        41 => f32::from_le_bytes([p[0], p[1], p[2], p[3]]),
+        34 | 54 => half(u16::from_le_bytes([p[0], p[1]])),
+        35 | 56 => f32::from(u16::from_le_bytes([p[0], p[1]])) / 65535.0,
+        28 | 29 | 49 | 61 => f32::from(p[0]) / 255.0,
+        _ => return None,
+    })
+}
+
+/// `PASSTEX`'s ` ch0_min= ch0_max= ch0_mean= ch0_below_half= ch0_notfinite=` over `raw`'s texels
+/// of `bpp` bytes, or nothing for a format [`first_channel`] does not read.
+fn first_channel_stats(format: u32, raw: &[u8], bpp: usize) -> String {
+    if first_channel(format, &[0; 16]).is_none() {
+        return String::new();
+    }
+    let (mut min, mut max, mut sum, mut n, mut below, mut bad) = (f32::MAX, f32::MIN, 0f64, 0usize, 0usize, 0usize);
+    for v in raw.chunks_exact(bpp).filter_map(|p| first_channel(format, p)) {
+        if !v.is_finite() {
+            bad += 1;
+            continue;
+        }
+        (min, max, sum, n) = (min.min(v), max.max(v), sum + f64::from(v), n + 1);
+        below += usize::from(v < 0.5);
+    }
+    let total = (n + bad).max(1) as f64;
+    format!(
+        " ch0_min={min} ch0_max={max} ch0_mean={:.4} ch0_below_half={:.4} ch0_notfinite={bad}",
+        sum / n.max(1) as f64,
+        below as f64 / total
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn first_channel_statistics_read_the_masks_formats() {
+    let r8: Vec<u8> = vec![0, 255, 128, 64];
+    assert_eq!(first_channel_stats(61, &r8, 1), " ch0_min=0 ch0_max=1 ch0_mean=0.4382 ch0_below_half=0.5000 ch0_notfinite=0");
+    let r16f: Vec<u8> = [0x3C00u16, 0x0000, 0x7C00, 0x3800].iter().flat_map(|h| h.to_le_bytes()).collect();
+    assert_eq!(first_channel_stats(54, &r16f, 2), " ch0_min=0 ch0_max=1 ch0_mean=0.5000 ch0_below_half=0.2500 ch0_notfinite=1");
+    let r32f: Vec<u8> = [0.25f32, 0.75].iter().flat_map(|v| v.to_le_bytes()).collect();
+    assert_eq!(first_channel_stats(41, &r32f, 4), " ch0_min=0.25 ch0_max=0.75 ch0_mean=0.5000 ch0_below_half=0.5000 ch0_notfinite=0");
+    assert_eq!(first_channel_stats(42, &r32f, 4), "", "R32_UINT is not read");
+}
+
 /// A texture operation the native host does not do (copies, resolves), counted by the trace.
 pub(crate) fn dropped_op(what: &str, dst: This, src: This) {
     crate::list::DROPPED_KINDS[3].fetch_add(1, Ordering::Relaxed);
@@ -2275,10 +2333,12 @@ fn pass_present(resource: This) {
                     out.extend(rgb.iter().flat_map(|c| c.map(|v| if v.is_finite() && v > 0.0 { ((v / (1.0 + v)).sqrt() * 255.0) as u8 } else { 0 })));
                 }
                 28 | 29 | 87 | 91 => {
+                    extra = first_channel_stats(info.format, &raw, bpp);
                     let bgra = matches!(info.format, 87 | 91);
                     out.extend(raw.chunks_exact(4).flat_map(|p| if bgra { [p[2], p[1], p[0]] } else { [p[0], p[1], p[2]] }));
                 }
                 _ => {
+                    extra = first_channel_stats(info.format, &raw, bpp);
                     // Any other: the low byte of up to three channels, as grey or colour.
                     out.extend(raw.chunks_exact(bpp).flat_map(|p| [p[0], p[bpp / 2], p[bpp - 1]]));
                 }

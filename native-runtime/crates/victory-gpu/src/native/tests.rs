@@ -32,6 +32,8 @@ mod mesh_tests;
 mod scaled_vertex_tests;
 #[path = "shader_tests.rs"]
 mod shader_tests;
+#[path = "shadow_tests.rs"]
+mod shadow_tests;
 #[path = "split_wave_tests.rs"]
 mod split_wave_tests;
 #[path = "stale_tests.rs"]
@@ -91,6 +93,7 @@ fn array_texture_ranges_reach_the_backend_for_object_and_placed_views() {
                     format: Format::Rgba8Unorm,
                     mips: (1, if unordered { 1 } else { 3 }),
                     slices: (2, if unordered { 1 } else { 4 }),
+                    array: Some(true),
                 })
             );
         }

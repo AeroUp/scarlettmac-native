@@ -1929,9 +1929,14 @@ impl<B: GraphicsBackend> NativeHost<B> {
                             &ViewDesc {
                                 format,
                                 mips,
-                                slices: slices.map_or((0, usize::MAX), |(first, count)| {
+                                // A `Texture2D` view (no slice range) is the first slice of
+                                // an array, a `Texture2DArray` view an array even of a 2D
+                                // texture: the type the shader declares (`ViewDesc::array`).
+                                // `VICTORY_VIEW_DIMENSIONS=0`: the texture's own type, as before.
+                                slices: slices.map_or((0, if view_dimensions() { 1 } else { usize::MAX }), |(first, count)| {
                                     (first as usize, count as usize)
                                 }),
+                                array: view_dimensions().then_some(slices.is_some()),
                             },
                         )?;
                         self.backend.write_texture(&heap.heap, index, &v, 0.0);
@@ -3956,6 +3961,14 @@ impl<B: GraphicsBackend> NativeHost<B> {
 #[cfg(target_os = "macos")]
 fn texture_info_of(r: usize) -> Option<super::textures::TextureInfo> {
     crate::resource::texture_info(r as crate::object::This)
+}
+
+/// Whether texture views take the dimension their description names (`ViewDesc::array`); on
+/// unless `VICTORY_VIEW_DIMENSIONS=0`, which binds every view with its texture's own type as
+/// before (#7: a comparison through a mismatched type reads the raw depth), for an A/B run.
+fn view_dimensions() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_DIMENSIONS").is_none_or(|v| v != "0"))
 }
 
 #[cfg(not(target_os = "macos"))]

@@ -449,6 +449,36 @@ fn filter(f: Filter) -> MTLSamplerMinMagFilter {
     }
 }
 
+/// `VICTORY_TRACE_TARGETS=1`: the first distinct views made with another type than their
+/// texture's (`ViewDesc::array`: a `Texture2D` view of an array, a `Texture2DArray` view of a 2D
+/// texture), which before were bound with the texture's own type: format, size, layers, the
+/// view's type and slices. A depth format among them is a shadow map a comparison read as raw
+/// depth.
+fn trace_retyped_view(t: &Texture, ty: MTLTextureType, v: &ViewDesc) {
+    use std::sync::Mutex;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_TRACE_TARGETS").is_some_and(|v| v != "0")) {
+        return;
+    }
+    type Key = (Format, usize, usize, usize, bool);
+    static SEEN: Mutex<Vec<Key>> = Mutex::new(Vec::new());
+    let array = ty == MTLTextureType::Type2DArray;
+    let key: Key = (t.format, t.tex.width(), t.tex.height(), t.tex.arrayLength(), array);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() < 32 && !seen.contains(&key) {
+        seen.push(key);
+        tracing::info!(
+            format = ?t.format,
+            w = key.1,
+            h = key.2,
+            layers = key.3,
+            view = if array { "Texture2DArray" } else { "Texture2D" },
+            slices = ?v.slices,
+            "a view of another dimension than its texture's"
+        );
+    }
+}
+
 fn dynamic_sampler_descriptor(d: &SamplerDesc) -> Retained<MTLSamplerDescriptor> {
     let sd = MTLSamplerDescriptor::new();
     sd.setMinFilter(filter(d.min));
@@ -1273,7 +1303,13 @@ impl ResourceBackend for Metal {
     }
 
     fn create_texture_view(&self, t: &Texture, v: &ViewDesc) -> Result<Texture, String> {
-        let ty = t.tex.textureType();
+        // The view's own dimension when it names one: a single 2D image of an array texture, or
+        // an array view of a 2D texture (Metal casts between the two; `ViewDesc::array`).
+        let ty = match (t.tex.textureType(), v.array) {
+            (MTLTextureType::Type2DArray, Some(false)) => MTLTextureType::Type2D,
+            (MTLTextureType::Type2D, Some(true)) => MTLTextureType::Type2DArray,
+            (ty, _) => ty,
+        };
         // A depth texture cannot be viewed as a color format (D3D's R32_FLOAT
         // over a depth buffer): it keeps its own, and shaders read it as the
         // float it holds.
@@ -1295,19 +1331,24 @@ impl ResourceBackend for Metal {
         let fit = |(start, len): (usize, usize), count: usize| {
             (start < count).then(|| NSRange::new(start, len.min(count - start)))
         };
-        let slices = if ty == MTLTextureType::Type2DArray {
+        let slices = if t.tex.textureType() == MTLTextureType::Type2DArray {
             t.tex.arrayLength()
         } else {
             1
         };
+        // A 2D view is one slice: the first the view names.
+        let wanted = if ty == MTLTextureType::Type2D { (v.slices.0, 1) } else { v.slices };
         let (Some(levels), Some(layers)) =
-            (fit(v.mips, t.tex.mipmapLevelCount()), fit(v.slices, slices))
+            (fit(v.mips, t.tex.mipmapLevelCount()), fit(wanted, slices))
         else {
             return Err(format!(
                 "view {:?} {:?} is past the texture",
                 v.mips, v.slices
             ));
         };
+        if ty != t.tex.textureType() {
+            trace_retyped_view(t, ty, v);
+        }
         // SAFETY: the ranges are inside the texture.
         let tex = unsafe {
             t.tex
@@ -4171,6 +4212,34 @@ mod render_target_tests {
         assert!(metal.wait(&fence, 1, 2000), "draw did not complete");
     }
 
+    /// A view takes the dimension the title's view names (`ViewDesc::array`): a `Texture2D` view
+    /// of a depth array is one 2D slice (the first it names), a `Texture2DArray` view of a 2D
+    /// depth texture an array of one; without one it keeps the texture's type.
+    #[test]
+    fn a_view_takes_the_dimension_its_description_names() {
+        let metal = Metal::new().expect("Metal device");
+        let mut desc = TextureDesc::d2(Format::D16Unorm, 8, 8);
+        desc.render_target = true;
+        let flat = metal.create_texture(&desc).unwrap();
+        desc.dim = TexDim::D2Array;
+        desc.depth_or_layers = 3;
+        let array = metal.create_texture(&desc).unwrap();
+        let view = |t: &Texture, slices, array| {
+            let v = metal
+                .create_texture_view(t, &ViewDesc { format: Format::R16Unorm, mips: (0, 1), slices, array })
+                .unwrap();
+            (v.tex.textureType(), v.tex.arrayLength(), v.tex.pixelFormat())
+        };
+        let (d2, d2a) = (MTLTextureType::Type2D, MTLTextureType::Type2DArray);
+        let d16 = MTLPixelFormat::Depth16Unorm;
+        assert_eq!(view(&array, (2, 1), Some(false)), (d2, 1, d16), "slice 2 alone, as 2D");
+        assert_eq!(view(&array, (0, usize::MAX), Some(false)), (d2, 1, d16), "a 2D view is one slice");
+        assert_eq!(view(&flat, (0, 1), Some(true)), (d2a, 1, d16), "a 2D texture as an array of one");
+        assert_eq!(view(&array, (1, 2), Some(true)), (d2a, 2, d16));
+        assert_eq!(view(&array, (0, usize::MAX), None), (d2a, 3, d16), "the texture's own type");
+        assert_eq!(view(&flat, (0, usize::MAX), None), (d2, 1, d16));
+    }
+
     #[test]
     fn a_draw_into_a_narrowed_render_target_view_preserves_neighbors() {
         let metal = Metal::new().expect("Metal device");
@@ -4191,6 +4260,7 @@ mod render_target_tests {
             format: Format::Rgba8Unorm,
             mips: (1, 1),
             slices: (1, 1),
+            array: None,
         }).expect("narrowed render target");
         assert_eq!((target.tex.width(), target.tex.height()), (4, 4));
 
@@ -5274,7 +5344,7 @@ mod heap_usage_tests {
         m.write_texture(&heap, 2, &b, 0.0);
         m.write_texture(&heap, 3, &c, 0.0);
         // A view of `c` is `c`'s memory: one allocation, its latest use theirs.
-        let view = m.create_texture_view(&c, &ViewDesc { format: Format::Rgba8Unorm, mips: (0, 1), slices: (0, 1) }).unwrap();
+        let view = m.create_texture_view(&c, &ViewDesc { format: Format::Rgba8Unorm, mips: (0, 1), slices: (0, 1), array: None }).unwrap();
         m.write_texture(&heap, 4, &view, 0.0);
         // `a` is named by entries last used at frames 10 and 50, `b` at 20, `c` never, its view at 5.
         let mut all = m.heap_allocations(&heap, &[10, 50, 20, 0, 5, 0, 0, 0]).unwrap();
