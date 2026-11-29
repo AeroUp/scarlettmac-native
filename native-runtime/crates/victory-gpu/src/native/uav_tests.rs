@@ -267,3 +267,50 @@ fn a_clear_writes_one_level_and_the_rectangles_asked_for() {
         &out[..16]
     );
 }
+
+/// The title's own path: a UAV descriptor made over a title texture (`CreateUnorderedAccessView`),
+/// cleared through the call's decoder, writes that texture's texels. The texture is one of the
+/// title's own kind: unordered access only, no render target, laid out in its tiled memory.
+#[test]
+fn a_title_texture_is_cleared_through_its_descriptor() {
+    let Some((mut t, pool)) = pool_title(8) else { return };
+    let res = crate::resource::test_texture_at(
+        pool.va(0),
+        (64, 64),
+        1,
+        10, // RGBA16F
+        victory_formats::texture::Swizzle::LINEAR.0,
+        4, // unordered access, no render target
+    );
+    let key = res as usize;
+    let info = crate::resource::texture_info(res).unwrap();
+    pool.write(0, &vec![0x7eu8; info.size]);
+    t.texture_created(key, info.clone());
+    assert!(t.realize(key), "the title texture is realized");
+    t.sync_dirty();
+    let tex = t.texture_of(key).unwrap();
+    let (row, rows) = (64 * 8, 64);
+    let mut seen = vec![0u8; row * rows];
+    t.host.backend.read_texture(&tex, 0, 0, &mut seen, row, 0);
+    assert_eq!(seen, vec![0x7eu8; info.size.min(row * rows)], "garbage in");
+
+    let mut slots = vec![0u32; 8];
+    let handle = slots.as_ptr() as u64;
+    let _heap = t.host.heap(HeapKind::Resource, handle, 1).unwrap();
+    let mut desc = [0u32; 10];
+    (desc[0], desc[1]) = (10, 4); // RGBA16F, a 2D view (level 0)
+    crate::descriptor::create_uav(std::ptr::null(), res, std::ptr::null(), &desc, handle);
+    assert!(t.host.mirror(handle).unwrap());
+
+    let (bytes, size) = texel(Format::Rgba16Float, [0; 4], true);
+    let mut l = TitleList::default();
+    glue::clear_uav_on(&mut t, &mut l, handle, [0; 4], true, &[]);
+    run(&t, &[&l.list]);
+    let mut out = vec![0u8; row * rows];
+    t.host.backend.read_texture(&tex, 0, 0, &mut out, row, 0);
+    assert!(
+        out.chunks_exact(size).all(|held| held == &bytes[..size]),
+        "the title's texture cleared through its view: {:x?}",
+        &out[..size]
+    );
+}
