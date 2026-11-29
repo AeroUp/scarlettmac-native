@@ -1450,10 +1450,16 @@ A placement can also cover another's memory without sharing its title address: t
 pool pages mapped at two virtual addresses. The host indexes each live placed texture by its pool
 chunks as well (`PoolTable::pool_ranges`, `Title::placed_pools`), and a placement overlapping
 another by title address or by pool pages marks the older copy `covered` (`Title::give_up_overlapped`)
-at the current GPU epoch. Once nothing uses it, `Title::give_up_covered` gives it up; under a byte
-budget (`VICTORY_METAL_TEXTURE_BUDGET_MB`) it also takes one a stale heap entry still shows, and
+at the current GPU epoch. Once nothing uses it, `Title::give_up_covered` gives it up; *over* the
+byte budget (`VICTORY_METAL_TEXTURE_BUDGET_MB`) it also takes one a stale heap entry still shows, and
 clears that entry, once every GPU epoch queued before it was covered has retired
-(`Title::retire_gpu_epochs`). A covered copy a descriptor mirror or a table scan realizes again
+(`Title::retire_gpu_epochs`). Under the budget such a copy stays, as with no budget (30 November):
+the title still reads covered copies through the heaps its shaders index, and a cleared entry
+reads transparent black. With a 13.8 GiB budget and 7.3 GiB of copies, a Series S world gave up
+73,576 covered copies in a run, made 29,715 of them again because a table named them, and left the
+heaps that heap-indexing work bound with cleared entries for about 24,800 given-up textures at any
+time (`VICTORY_TRACE_SAMPLED`); with no budget, none. Test:
+`a_covered_copy_a_heap_shows_stays_under_the_budget`. A covered copy a descriptor mirror or a table scan realizes again
 while an overlapping placement is still live (`Title::covered_evicted`) is marked covered again, so
 it is not left resident beside the placement that replaced it (#8, #430: 11,400 covered copies
 pinned in descriptor heaps held a 16 GB Mac out of memory).

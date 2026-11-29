@@ -2464,13 +2464,18 @@ impl<B: PresentBackend> Title<B> {
     /// At each sync: covered copies ([`Self::give_up_overlapped`]) that nothing uses any more are
     /// given up as the budget gives one up ([`Self::evictable`]: no heap entry shows one, so no
     /// work in flight reads it through an entry, and no list holds one), and none a submission in
-    /// flight names. Under a texture budget (`budget.limit > 0`), a covered copy whose heap
-    /// entries were not overwritten yet is also given up once all GPU work queued before it was
-    /// covered has finished, clearing its stale heap entries (`evict_texture`).
+    /// flight names. Over a texture budget (`budget.live > budget.limit`), a covered copy whose
+    /// heap entries were not overwritten yet is also given up once all GPU work queued before it
+    /// was covered has finished, clearing its stale heap entries (`evict_texture`). Under the
+    /// budget such a copy stays, as with no budget: a shader that indexes the heap reads a cleared
+    /// entry as transparent black, and the title still reads covered copies (30 November, Series
+    /// S, a 13.8 GiB budget with 7.3 GiB of copies: 73,576 covered copies given up in a run, 29,715
+    /// made again because a table named them, and about 24,800 given-up textures with cleared
+    /// entries in the heaps heap-indexing work bound, against none with no budget).
     /// One named again later is made again from title memory.
     fn give_up_covered(&mut self) {
         self.retire_gpu_epochs();
-        let has_budget = self.budget.limit > 0;
+        let has_budget = self.budget.limit > 0 && self.budget.live > self.budget.limit;
         let mut entries: Vec<(u64, usize)> = self.covered.iter().map(|(&k, &e)| (e, k)).collect();
         entries.sort_unstable();
         for (covered_epoch, k) in entries {

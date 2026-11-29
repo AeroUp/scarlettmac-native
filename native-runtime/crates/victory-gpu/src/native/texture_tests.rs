@@ -4162,6 +4162,34 @@ fn covered_placed_copy_shown_by_heap_is_evicted_over_budget_after_gpu_retires() 
     drop(views);
 }
 
+/// Under the budget, a covered placed copy a heap entry still shows stays, as with no budget: a
+/// shader that indexes the heap would read its cleared entry as transparent black. Over the budget
+/// it goes once the GPU work before it was covered is done
+/// (`covered_placed_copy_shown_by_heap_is_evicted_over_budget_after_gpu_retires`).
+#[test]
+fn a_covered_copy_a_heap_shows_stays_under_the_budget() {
+    use std::rc::Rc;
+    use victory_backend::backend::ComputeBackend;
+    let Some((mut t, pool)) = budget_title() else { return };
+    t.set_texture_budget(1 << 30);
+    let shown = budget_placed(&mut t, &pool, 0x4000, 32, 0x33);
+    let views = vec![0u32; 8];
+    show(&mut t, &views, shown);
+    t.set_texture_reach(shown, 1);
+    t.sync_textures();
+    let fence = Rc::new(t.host.backend.create_fence(0).unwrap());
+    t.gpu_epoch = 1;
+    t.queue_fences.insert(1, (fence.clone(), 1));
+    let _ = budget_placed(&mut t, &pool, 0x4800, 16, 0x33);
+    t.host.backend.signal(&fence, 1);
+    let cleared = t.host.cleared();
+    let _ = t.sync_jobs();
+    assert!(t.host.knows(shown) && !t.host.is_evicted(shown), "kept while a heap entry shows it");
+    assert_eq!(t.host.cleared(), cleared, "its heap entry still shows it");
+    assert_eq!(draw_sampling(&mut t, &pool, shown, 4), [0x33, 0, 0, 0x33]);
+    drop(views);
+}
+
 /// A placed copy covered by another placement at a different title virtual address mapped to the
 /// same physical pool pages is marked covered and evicted once unused (or retired under budget).
 #[test]
