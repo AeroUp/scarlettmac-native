@@ -2787,6 +2787,65 @@ fn over_budget_only_textures_nothing_uses_are_given_up_and_come_back() {
     assert!(out.iter().all(|&b| b == 0x11));
 }
 
+/// A submission of `t` with `list`: whether it listed `target` to be read, and the target's uploads
+/// after it.
+fn submit_listing(t: &mut Title<victory_metal::metal::Metal>, list: &NativeList<victory_metal::metal::Metal>, target: usize) -> (bool, u64) {
+    let names = t.keep_named(std::iter::once(list));
+    let jobs = t.sync_jobs();
+    let listed = jobs.iter().any(|j| j.key == target);
+    t.sync(jobs);
+    t.let_named_go(names);
+    (listed, t.uploads_of(target))
+}
+
+/// The bytes of `key`'s host texture (16x16 RGBA8).
+fn host_bytes(t: &mut Title<victory_metal::metal::Metal>, key: usize) -> Vec<u8> {
+    let tex = t.texture_of(key).unwrap();
+    let mut out = vec![0u8; 16 * 16 * 4];
+    t.host.backend.read_texture(&tex, 0, 0, &mut out, 16 * 4, 0);
+    out
+}
+
+/// `VICTORY_TARGET_SYNC_NAMED=1`: a change under a render target the GPU has not written is not
+/// read by a submission that does not name the target (in a world, 3840x2160 targets nothing drew
+/// were read and uploaded whole every frame); it stays marked, and the first submission whose
+/// table names the target reads it before its draw. Without the switch the change is read at the
+/// next submission, named or not. (One test, its lists made before the scanner's marks: the marks
+/// are the process's, and another test's title over an address one of ours reuses may take one.)
+#[test]
+fn a_change_under_an_unwritten_target_waits_for_a_submission_that_names_it() {
+    use crate::native::textures::{marked_changed, scan_now};
+    let Some((mut t, pool)) = budget_title() else { return };
+    let quiet = NativeList::<victory_metal::metal::Metal>::default();
+    // D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET: its first sight is the scanner's baseline.
+    let target = |t: &mut Title<victory_metal::metal::Metal>, at: usize| {
+        let key = budget_texture(t, &pool, at, 1, 0x22);
+        scan_now();
+        key
+    };
+    let change = |key: usize, at: usize, byte: u8| {
+        let size = crate::resource::texture_info(key as This).unwrap().size;
+        pool.write(at, &vec![byte; size]);
+        scan_now();
+        assert!(marked_changed(key), "the scanner saw the change");
+    };
+
+    let before = target(&mut t, 0x8000);
+    change(before, 0x8000, 0x77);
+    assert_eq!(submit_listing(&mut t, &quiet, before), (true, 1), "switch off: read at once");
+    assert!(host_bytes(&mut t, before).iter().all(|&b| b == 0x77));
+
+    t.target_sync_named = true;
+    let key = target(&mut t, 0x4000);
+    let (naming, _color, records) = sampling_list(&mut t, &pool, key);
+    change(key, 0x4000, 0x66);
+    assert_eq!(submit_listing(&mut t, &quiet, key), (false, 0), "not read unnamed");
+    assert!(marked_changed(key), "still marked for a submission that names it");
+    assert_eq!(submit_listing(&mut t, &naming, key), (true, 1), "read when named");
+    assert!(host_bytes(&mut t, key).iter().all(|&b| b == 0x66), "with the title's bytes");
+    drop(records);
+}
+
 /// With `VICTORY_TEXTURE_IDLE_FRAMES` set, a copy nothing has used for that many frames is given
 /// up even under the budget, one used now stays, and a view naming it again fills it from title
 /// memory.
