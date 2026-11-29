@@ -139,6 +139,8 @@ impl Plane {
     /// The plane a view of a depth texture in `format` shows: the depth plane for depth and
     /// 1-channel 16- and 32-bit views (and a view without a format of its own), the stencil for
     /// `R8_UINT` and the stencil-plane formats (`X32Stencil8`); none for the rest.
+    /// shortcut: the view's plane slice is not read, so any `R8_UINT` view of a depth and stencil
+    /// texture is taken as its stencil plane (the only such views seen); see docs/native-host.md.
     fn of(format: Option<Format>) -> Option<Plane> {
         match format {
             None
