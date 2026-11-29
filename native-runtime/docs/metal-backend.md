@@ -1044,3 +1044,49 @@ The fault itself is not attributed to reuse. A reused view is the object the old
 from the same parent texture or `Buffer`. The host hands out a `Buffer` (pool, wrap of title pages, page range
 over holes) only while it holds it as current, so every heap entry names the same memory as on the old path.
 The kept views only lengthen the life of view objects, inside their parent. World runs fault on `main` too.
+
+## The pipeline archive: what it keeps, and what loses it (29 November)
+
+Compiled pipelines are kept in one `MTLBinaryArchive` per GPU, `<cache>/native-shaders/metal/pipelines-<gpu>.metalarchive`,
+looked up with `MTLPipelineOption::FailOnBinaryArchiveMiss` before every compile and added after it
+(`crates/victory-metal/src/archive.rs`). The file is rewritten every 5 s while pipelines are being added and when the
+backend is dropped.
+
+**The lookup path itself is sound, measured offline with no title running** (`victory translate --cache --pipelines`
+against a copy of the cache, so the original was untouched). A warm that had 819 pipelines to compile added all of them
+(`archive 36 pipelines from the archive, 819 added to it`, 25 s); the very next warm of the same folder reported
+`archive 855 pipelines from the archive, 0 added to it` in 1.2 s. Small caches show the same for the loaded *and* the
+new entries: an archive holding 2 entries, warmed with a third, serves all 3 on the run after (`2 from the archive,
+1 added`, then `3 from the archive, 0 added`). A render/mesh entry behaves the same (`0 added` then `1 from the
+archive, 0 added`). So the key is the pipeline's content, the library's URL does not enter it, and adds, writes and
+loads all survive a process boundary.
+
+What a game run reports instead (`pipelines_archived=26..74`, `pipelines_added=1423..1558`) therefore is not a
+descriptor or keying mismatch; it is one of the two paths that used to lose a run's pipelines silently, both now fixed
+and both reported:
+
+- A file Metal will not load (another GPU or OS, or a file cut short) is kept beside the archive as
+  `pipelines-<gpu>.rejected`, not deleted, and the run says so with Metal's own text:
+  `metal: pipeline archive <path> not loaded (<reason>): kept as <path>.rejected`. A run that logs that line compiled
+  every pipeline again and is the run to look at. `VICTORY_NO_ARCHIVE_REJECTED=1` deletes the file as before.
+- A write that fails no longer forgets the pipelines it was going to write: their count stays, so the next save (5 s
+  later, or at the drop) writes them. `metal: pipeline archive not written (<reason>): N pipelines kept for the next
+  save` is logged with `VICTORY_ARCHIVE_LOG=1`.
+- `VICTORY_ARCHIVE_LOG=1` also reports the file and its size at open (`metal: archive <path> held N bytes`), the size
+  after each write, and the reason for every pipeline Metal refuses to add
+  (`metal: <kind> pipeline added to the archive refused: <reason>`). Off by default; one line a save otherwise.
+
+The warm step prints the archive's counters as well (`archive N pipelines from the archive, M added to it`), so a
+warm that hits nothing is visible without a title run: that is the line to read after any change to the archive, the
+converter or the translator.
+
+Tests (`cargo test -p victory-metal --lib archive`): `a_file_metal_will_not_load_is_kept_aside` and
+`a_write_that_fails_keeps_its_pipelines_for_the_next_save` fail without the two changes and pass with them; the
+existing `a_mesh_pipeline_is_kept_in_the_archive` and `compute_archive_hits_after_flush_across_reloaded_libraries` keep
+the hit paths covered.
+
+**Not verified:** why a game run finds so few of its own pipelines. The offline runs rule out the keying, the writes
+and the loads as far as a warm can exercise them, but a game run is the only place that mixes 1,500 pipelines, mesh and
+render states, and a 300 s lifetime, and it cannot be run here. The line to read first is the one above:
+`metal: pipeline archive ... not loaded` — if a run prints it, its archive is being thrown away every run (kept as
+`.rejected` since this change) and the reason is in the brackets.
