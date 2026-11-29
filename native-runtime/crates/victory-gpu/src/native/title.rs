@@ -153,8 +153,8 @@ pub struct Stats {
     pub waited: u64,
     /// Segment heads the safety valve ran without their waits (`VALVE`): a wait nothing wrote.
     pub forced: u64,
-    /// Fence signals raised on the CPU because the GPU never reached them (`FENCE_VALVE`): the
-    /// command buffer that carried them was never reported on.
+    /// Fence signals raised on the CPU because the GPU never reached them (`VICTORY_FENCE_VALVE_MS`):
+    /// the command buffer that carried them was never reported on.
     pub fences_forced: u64,
     /// Empty segments left out with `VICTORY_SKIP_EMPTY_LISTS`: each would have cost a command
     /// buffer and its fence, and done nothing.
@@ -604,8 +604,11 @@ impl<B: PresentBackend> Title<B> {
     /// Runs the heads of held queues that may run, until none can.
     pub fn pump(&mut self) {
         // Before the early return: a signal whose command buffer the GPU never reported on leaves
-        // nothing held, and holds the title's frame thread instead.
-        self.release_stalled_fences(Self::FENCE_VALVE);
+        // nothing held, and holds the title's frame thread instead. Off unless
+        // `VICTORY_FENCE_VALVE_MS` asks for it (`fence_valve`).
+        if let Some(limit) = fence_valve() {
+            self.release_stalled_fences(limit);
+        }
         if self.held.is_empty() {
             return;
         }
@@ -757,23 +760,12 @@ impl<B: PresentBackend> Title<B> {
     /// runs of 28 November), far short of the title's 300 s watchdog scope.
     pub const VALVE: Duration = Duration::from_secs(60);
 
-    /// How long a fence signal the title queued may stay unreached before [`Self::pump`] raises it
-    /// on the CPU ([`Self::release_stalled_fences`]), counted from the moment the GPU was given it:
-    /// a signal that waits behind work this title holds has not started its deadline, however long
-    /// the wait lasts (a queue's wait for a value the CPU signals 5 s later, `title_tests.rs`).
-    ///
-    /// The 60 s valve is too late for this one: while a signal the GPU never reaches stays
-    /// unreached nothing is held, so nothing is even reported as held -- the title's frame thread
-    /// waits on that fence instead, and its 30 s watchdog ends the run. `gfx::recover_lost` pays
-    /// such a command buffer too, but only once it has gone unreported for 30 s: the same 30 s, so
-    /// it always arrives after the watchdog. Runs of 28 November (four of ten) died there with
-    /// `fence ...: signal of 113 queued 5.2s ago, GPU at 112` and nothing held. Well above the
-    /// longest command buffer these runs complete (under a second) and well below the watchdog.
-    pub const FENCE_VALVE: Duration = Duration::from_secs(4);
-
     /// Raises the signals the GPU has not reached for `limit` on the CPU, as `signal_cpu` raises
     /// one the title signals itself, and returns what it raised: (fence, the value queued, the
-    /// value the GPU had reached).
+    /// value the GPU had reached). `limit` is [`fence_valve`]'s, which is off unless
+    /// `VICTORY_FENCE_VALVE_MS` asks for it, counted from when the GPU was given the signal (a
+    /// signal that waits behind work this title holds has not started its deadline, however long
+    /// the wait lasts: a queue's wait for a value the CPU signals 5 s later, `title_tests.rs`).
     ///
     /// Nothing is raised while this title holds a list segment: the signal then waits behind our
     /// own work, which [`Self::VALVE`] releases, not behind a command buffer that will never run.
@@ -956,19 +948,32 @@ mod scheduling_tests {
     /// title's watchdog gives the whole run, so without the fence valve the frame thread waits for
     /// the fence until the watchdog ends the run. Runs of 28 November died there (three of ten):
     /// `fence 0x...: signal of 113 queued 5.2s ago, GPU at 112`, nothing held, no frame for 20 s.
+    /// The valve is off by default, and `VICTORY_FENCE_VALVE_MS` asks for it: a world submission of
+    /// 72 to 80 passes ran 6 to 21 s on an M4 Pro, so a limit that arrives before that watchdog
+    /// raises a fence under a submission still running.
     #[test]
-    fn a_fence_signal_the_gpu_never_reaches_is_raised_by_the_pump() {
+    fn the_pump_raises_no_signal_unless_the_fence_valve_asks_for_it() {
         let Ok(metal) = Metal::new() else { return };
         let mut title = Title::new(metal, Arc::new(PoolTable::default()));
         title.fence(10, 0).expect("a backend fence");
         // Queued, and the GPU has not reached it: no command buffer of ours holds it.
         title.requested.insert(10, (5, Some(std::time::Instant::now() - Duration::from_secs(10))));
         title.pump();
-        assert_eq!(
-            title.fence_value(10, 0),
-            5,
-            "past the valve the title's wait is satisfied on the CPU"
-        );
+        assert_eq!(title.fence_value(10, 0), 0, "off by default: the GPU keeps its deadline");
+        assert_eq!(title.stats.fences_forced, 0);
+        // With a limit asked for (`VICTORY_FENCE_VALVE_MS=4000`) the same signal is raised.
+        let raised = title.release_stalled_fences(Duration::from_millis(4_000));
+        assert_eq!(raised, vec![(10, 5, 0)], "past the limit the title's wait is paid on the CPU");
+    }
+
+    /// `VICTORY_FENCE_VALVE_MS` is the valve's limit; unset, empty, zero or not a number is off.
+    #[test]
+    fn the_fence_valve_is_off_unless_a_limit_is_asked_for() {
+        assert_eq!(fence_valve_for(None), None);
+        assert_eq!(fence_valve_for(Some("")), None);
+        assert_eq!(fence_valve_for(Some("soon")), None);
+        assert_eq!(fence_valve_for(Some("0")), None, "a limit of nothing is no limit");
+        assert_eq!(fence_valve_for(Some(" 6000 ")), Some(Duration::from_secs(6)));
     }
 
     /// Inside the deadline the GPU is given its time: a command buffer that legitimately runs for
@@ -1045,7 +1050,7 @@ mod scheduling_tests {
         // raised at once however long it waited for the CPU.
         title.signal_cpu(10, 0, 1);
         assert_eq!(title.stats.fences_forced, 0, "the GPU was given it just now");
-        assert!(title.release_stalled_fences(Title::<Metal>::FENCE_VALVE).is_empty());
+        assert!(title.release_stalled_fences(Duration::from_secs(4)).is_empty());
     }
 
     /// A present waits for a drawable only its window, and a starved display none: while it held
@@ -1180,6 +1185,24 @@ mod scheduling_tests {
 /// each with the waits it could not satisfy (they lose them and run).
 fn valve_forced<S>(held: &mut Held<S>, limit: Duration) -> Vec<(usize, Vec<ValueWait>)> {
     held.force_older_than(limit)
+}
+
+/// `VICTORY_FENCE_VALVE_MS=<ms>`: how long a fence signal the GPU was given may stay unreached
+/// before [`Title::pump`] raises it on the CPU ([`Title::release_stalled_fences`]). Unset (the
+/// default) leaves the valve off, and nothing here raises a fence by itself: a world submission of
+/// 72 to 80 passes ran 6 to 21 s on an M4 Pro, so a limit short enough to arrive before the title's
+/// 30 s watchdog -- what the valve is for, when a command buffer is never reported on -- also raises
+/// a fence under a submission still running, and that frame reads memory it has not written yet.
+/// [`Title::VALVE`], 60 s, still releases work the title itself holds.
+fn fence_valve() -> Option<Duration> {
+    static LIMIT: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| fence_valve_for(std::env::var("VICTORY_FENCE_VALVE_MS").ok().as_deref()))
+}
+
+/// [`fence_valve`] of one setting, for tests: a count of milliseconds above zero, else off.
+fn fence_valve_for(setting: Option<&str>) -> Option<Duration> {
+    let ms = setting?.trim().parse::<u64>().ok().filter(|&ms| ms > 0)?;
+    Some(Duration::from_millis(ms))
 }
 
 #[cfg(test)]

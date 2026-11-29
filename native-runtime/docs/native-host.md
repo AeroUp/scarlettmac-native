@@ -2213,21 +2213,25 @@ The signal then sits in a command buffer the GPU never reports on, exactly the c
 always arrives at or after the death. Which command buffer it was cannot be named from those runs:
 they had no `VICTORY_TRACE_COMMITS`.
 
-Now: `Title::FENCE_VALVE` (`native/title.rs`, 4 s) and `Title::release_stalled_fences`, run at the
-top of `Title::pump` and so before its `held.is_empty()` early return. A fence signal the title
-queued that the GPU has not reached for 4 s is raised on the CPU, as `signal_cpu` raises one the
-title signals itself, logged with the value queued and the value the GPU had reached and counted
-in `Stats::fences_forced`. The 4 s count from when the GPU is given the signal, not from when the
-title queued it (`the_fence_valve_counts_a_signal_from_when_the_gpu_is_given_it`): a signal that
+Now: `fence_valve` (`native/title.rs`, `VICTORY_FENCE_VALVE_MS=<ms>`) and `Title::release_stalled_fences`,
+run at the top of `Title::pump` and so before its `held.is_empty()` early return. A fence signal the
+title queued that the GPU has not reached for that many milliseconds is raised on the CPU, as
+`signal_cpu` raises one the title signals itself, logged with the value queued and the value the GPU
+had reached and counted in `Stats::fences_forced`. The valve is **off by default**: the limit is read
+once from `VICTORY_FENCE_VALVE_MS`, and unset (or empty, zero, not a number) means nothing raises a
+fence on its own. A world submission of 72 to 80 passes ran 6 to 21 s on an M4 Pro, so a limit short
+enough to arrive before the 30 s watchdog raises the fence under one still running; a run of the
+valve says which limit is worth it. The count is from when the GPU is given the signal, not from when
+the title queued it (`the_fence_valve_counts_a_signal_from_when_the_gpu_is_given_it`): a signal that
 waits behind work the title itself holds has not started its deadline, and raising it there would
 put a fence under a submission still to come. A signal still behind a held list segment is not
 handed over at all, so it is left to the 60 s `Title::VALVE`: there the title holding back is
-right, and running ahead would read what that segment writes. Guess, as with the other recoveries: a submission that legitimately runs past 4 s
-has its frame's signal raised under it, and that frame can read memory it has not written yet
-(a world submission of 72 to 80 passes ran 6 to 21 s on an M4 Pro, "What a GPU time-out is").
+right, and running ahead would read what that segment writes. Guess, as with the other recoveries: a
+submission that legitimately runs past the limit has its frame's signal raised under it, and that
+frame can read memory it has not written yet.
 Against that: today the run ends. Tests:
-`native::title::scheduling_tests::a_fence_signal_the_gpu_never_reaches_is_raised_by_the_pump` and
-the three `the_fence_valve_*` beside it.
+`native::title::scheduling_tests::the_pump_raises_no_signal_unless_the_fence_valve_asks_for_it`,
+`the_fence_valve_is_off_unless_a_limit_is_asked_for` and the three `the_fence_valve_*` beside them.
 
 #### A refused submission still pays its value writes
 
