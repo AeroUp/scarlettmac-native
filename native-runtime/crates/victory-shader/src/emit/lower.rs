@@ -210,6 +210,29 @@ enum Stop {
     Fail(ShaderError),
 }
 
+/// [`Lower::def_inst`] for every value: the first instruction writing it in the block
+/// [`Lower::def_block`] names (the last block writing it, a phi's own included).
+fn def_insts(p: &Program) -> Map<Value, &Inst> {
+    let mut block = Map::default();
+    for (b, blk) in p.blocks.iter().enumerate() {
+        for i in &blk.insts {
+            block.extend(i.writes.iter().map(|w| (w.1, b)));
+        }
+        block.extend(blk.phis.iter().map(|phi| (phi.value, b)));
+    }
+    let mut insts = Map::default();
+    for (b, blk) in p.blocks.iter().enumerate() {
+        for i in &blk.insts {
+            for w in &i.writes {
+                if block.get(&w.1) == Some(&b) {
+                    insts.entry(w.1).or_insert(i);
+                }
+            }
+        }
+    }
+    insts
+}
+
 #[cfg(any(test, all(windows, feature = "host")))]
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     lower_graphics(parts, false)
@@ -525,6 +548,9 @@ struct Lower<'a> {
     balloting: Set<Value>,
     /// Block writing each value.
     def_block: Map<Value, usize>,
+    /// The instruction writing each value ([`Lower::def_inst`]), found once rather than by a
+    /// scan of its block at every look-up.
+    def_insts: Map<Value, &'a Inst>,
     /// IR block being lowered.
     cur_ir: usize,
     /// Whole-wave sections by block and start index.
@@ -1374,6 +1400,7 @@ impl<'a> Lower<'a> {
                         .chain(block.phis.iter().map(move |phi| (phi.value, b)))
                 })
                 .collect(),
+            def_insts: def_insts(p),
             cur_ir: 0,
             sections: HashMap::new(),
             section_out: Set::default(),
@@ -15870,12 +15897,7 @@ impl<'a> Lower<'a> {
 
     /// The instruction writing `v`.
     fn def_inst(&self, v: Value) -> Option<&'a Inst> {
-        let b = *self.def_block.get(&v)?;
-        let p = self.x.p;
-        p.blocks[b]
-            .insts
-            .iter()
-            .find(|i| i.writes.iter().any(|w| w.1 == v))
+        self.def_insts.get(&v).copied()
     }
 
     /// The lane mask dword `v` holds, and whether it is a wave64 mask pair's high dword: a mask
@@ -18403,6 +18425,40 @@ mod tests {
     fn wave64(words: &[u32]) -> ir::Program {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         ir::build(&code, true, 256).unwrap()
+    }
+
+    /// The instruction [`super::def_insts`] finds for each value is the one a scan of the block
+    /// writing it finds (the first in that block to write it).
+    #[test]
+    fn def_insts_finds_what_a_scan_of_the_block_finds() {
+        let p = wave64(&[
+            SAVE_EXEC,
+            CMPX_V0_EQ_0,
+            skip(1),
+            V_LSHLREV_V1_2_V0,
+            RESTORE_EXEC,
+            S_ENDPGM,
+        ]);
+        assert!(p.blocks.len() > 1, "a branch: more than one block");
+        let found = super::def_insts(&p);
+        let mut checked = 0;
+        for (b, block) in p.blocks.iter().enumerate() {
+            for inst in &block.insts {
+                for &(_, v) in &inst.writes {
+                    let first = block
+                        .insts
+                        .iter()
+                        .find(|i| i.writes.iter().any(|w| w.1 == v));
+                    assert!(std::ptr::eq(found[&v], first.unwrap()), "block {b}: {v:?}");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 4, "{checked} values");
+        let insts = p.blocks.iter().flat_map(|b| &b.insts);
+        let written: std::collections::HashSet<_> =
+            insts.flat_map(|i| &i.writes).map(|w| w.1).collect();
+        assert_eq!(found.len(), written.len(), "an instruction for each value");
     }
 
     /// Lowers a wave64 compute program of `lanes` threads with 512 bytes of
