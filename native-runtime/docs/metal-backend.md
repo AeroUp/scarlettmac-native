@@ -732,6 +732,86 @@ and raises fence values.
   scalar the host cannot make poisons its whole VGPR value, so a `v_readlane` of a *different* lane,
   whose value is known, refuses too. Per-lane values through the register's phis would let the
   descriptor dword be spilt and never read.
+- **A register joining a lane mask and data at an EXEC skip** (29 November; issues #5 and #11). The
+  199 kept programs refused as "a register joining a lane mask and data, read as data" were all
+  32-lane compute programs whose SGPR (often one of an 8-dword descriptor load's) holds a lane mask on
+  one edge of a join and data on the other, where the join follows an `s_cbranch_execz` over an arm:
+  the mask is a `v_cmp` (or an `s_andn2`/`s_or` of compares, or a mask join) copied into the register
+  by `s_mov_b32` in the arm or before the branch, the data an `s_load`/`s_buffer_load`, an `s_mul` of
+  loaded values, a constant or a `v_readlane`; the joined value is spilled (`v_writelane_b32`),
+  copied, swapped (`s_xor`), compared (`s_cmp_lg_i32`) or carried into later joins. On the console
+  the register is the wave's: the wave runs the arm whenever one of its lanes enters it, so after the
+  join every lane, the skipping ones too, holds what the arm left; only when no lane enters does it
+  hold what the skip brings. The per-lane join gave a skipping lane the skip's number, which a
+  `v_writelane` then spilled to the restoring lane. Now (`Lower::skip_join_edge`,
+  `Lower::wave_join_number`) such a join is the console's: a lane of the skip edge reads, at the top
+  of the join, the number of the first lane that came from the arm (a ballot of "came from the arm",
+  then `waveReadLaneAt`; through the exchange across the halves of a wave64 on a 32-lane host), or
+  its own where none did. It applies where the skip is `s_cbranch_execz`/`execnz` (the wave enters
+  the region exactly when a lane does), the region has no other way in and no end, and its only ways
+  out lead to the join: its fallthrough or branches on a value the same in every lane (the wave and
+  its lanes leave by the same edge; 9 of the programs have such an early exit). Elsewhere it stays
+  refused, with the reason saying which: "...: at a per-lane join that is not an EXEC skip's" (a
+  per-lane loop, a skip on VCC) or "...: without the console's lanes" (pixel and vertex programs).
+  A failed numbering leaves nothing a later read takes (its phis get zeros and the numbers cached on
+  the way are dropped), so a program that never needed the value is refused no more than before.
+  Sweep of the 31,597 kept containers: 38 newly translated (`424cd8ae96f3d6e5` among them), 0
+  regressions, and no program left with this reason: 81 move to "a lane mask holding lanes elsewhere
+  read as data: not written by a scalar ALU instruction" (`15120460b1c6f21f`), 33 to "a descriptor
+  read only as data" (`a45ddc5bf29fa1ed`), 29 to "a constant buffer's descriptor read as data", 14 to
+  "an image dimension (cube or MSAA)" (`34b2260aea58dc1f`), 7 to "a lane mask read as data" and 2 to
+  "a join whose incoming values were not all made" (behind which is the not-a-scalar-ALU class).
+  112 programs that translated change output: each read the join with a vector instruction (mostly a
+  `v_writelane_b32` spill) whose result was given up on and never needed, and now gets the number
+  (and the lane read that makes it). Tests: `mask_tests::a_mask_joined_with_data_at_an_exec_skip_*`
+  and `..._past_a_vcc_skip_stays_refused`, and on the GPU `victory-gpu` `mask_join_tests` (the wave
+  model of `guard_tests.rs` from #28, copied and given the register): 10,000 random programs in 32-
+  and 64-lane waves (`VICTORY_TEST_MASK_JOIN_PROGRAMS=5000`) match the console, 2,607 of which main
+  refuses. Seen there and not changed: a vector instruction whose value is given up on under a guard,
+  then written again under another guard, left the lanes outside both guards 0 instead of refusing
+  (the next item: the earlier value where there is one, a known gap where there is none); and the translation takes a join of two data values per lane, which the
+  console compiler never needs (it keeps such a value in a VGPR), so the random programs avoid that.
+- **Lanes a guarded write keeps: the register's earlier value where there is one; a known gap where
+  there is none** (29 November; issue #5, on top of the item above). A VGPR write under a lane guard
+  is `select(guard, new, old)`, and where `old` had no DXIL form (`Val::Missing`: an instruction given
+  up on, a first interpolation half, a lane mask read as data) `Lower::write_placed` took 0 for it, so
+  the lanes outside the guard read 0 where the console keeps what the register held. Each guarded
+  VGPR write, and each VGPR an instruction given up on writes under a guard, now records what it keeps
+  (`Lower::keeps`: the old value and the guard). The lanes outside are made from the earlier value
+  through writes given up on, whose own outside lanes kept it (`Lower::kept_value`): a value given up
+  on in some lanes and written again in the same or more lanes leaves the others what they held, not
+  0. A read of such a write also reads the joins its outside lanes kept (`Lower::get`,
+  `Lower::kept_lanes`, `Lower::live_edges`), so their edges are made (a mask's number, a loaded
+  input) instead of left 0; an edge only such a read needs that cannot be made stays 0.
+  - **Known gap: lanes with no earlier value still read 0.** Where the lanes a read reaches (the
+    reader's guard when it reads each lane's own value, else every lane, followed back through the
+    guards with the structurisation's lane booleans) include lanes given up on or a value with no
+    form, the translation goes on with the 0, as before. Refusing those reads instead
+    (`Options::refuse_unknown_kept_lanes`, set by the native host under
+    `VICTORY_REFUSE_UNKNOWN_KEPT_LANES=1`, off by default) refuses 1,248 programs of the kept store
+    that translate (27 bound in the runs on this machine): 1,040 "the first half of an
+    interpolation" (a `v_interp_p1` half kept through a join outside a later guarded write and read
+    by unguarded arithmetic), 138 "a lane mask holding lanes elsewhere read as data: not written by
+    a scalar ALU instruction", 26 "...: the EXEC a saveexec keeps, or a mask written with EXEC", 26
+    "a hardware SGPR input", 6 "an opaque lane mask", 4 "...: shifted on the host's lanes", 4 "a lane
+    mask read as data", 2 "a carry-in from an untracked mask", 1 "a lane-mask join of an untracked
+    mask: data whose high dword is not known", 1 "a constant lane mask"; 21 refused programs also
+    stop earlier, at "the first half of an interpolation". Most read lanes the console compiler left
+    undefined (arithmetic hoisted out of a branch, its result in those lanes unused), where any value
+    is right, but the translation cannot tell those from lanes a program uses, and two compares whose
+    lanes nest (below 16, below 20) are not known to. So dropping those draws was judged worse than
+    the 0; the switch is there to measure them in a run.
+  - Sweep of the 31,597 kept containers (#40's branch against this one, default options): 0 newly
+    translated, 0 regressions, 6 programs change output (none bound in the runs on this machine; with
+    the switch they are refused, "an opaque lane mask"); the Metal Shader Converter takes all 6 (one
+    process each, 0 crashes).
+  - Tests: `lower::tests::lanes_a_guarded_write_keeps_from_a_value_given_up_on_are_not_zero`; on the
+    GPU `mask_join_tests::lanes_outside_a_guarded_write_keep_what_they_held_before_a_value_given_up_on`
+    (an instruction the translation gives up on, `v_lerp_u8`, as `Node::GiveUp`; 5 shapes, which read
+    0 on #40's branch) and `...::a_lane_given_up_on_and_read_is_refused_with_the_switch`. The random
+    programs give values up in half of them and read the register into data VGPRs that later guarded
+    writes keep; a program with a value given up on and not written over at once runs with the
+    switch, where reading a lane given up on must be refused: 5,000 programs, 0 mismatches.
 - **Title memory at computed addresses: the pool-offset contract** (`native/addr.rs`, compute shaders). A
   shader that reads or writes through a pointer it computes (`global_*`, `s_load` from a loaded address,
   atomics, BVH nodes) finds the memory through the translator's page table (`emit` "Title memory"): per
@@ -848,6 +928,64 @@ Verified: unit tests with synthetic programs (`emit/wave32_tests.rs`); the lower
 `metal-shaderconverter` (no IRError 6). Not measured: the 528 corpus shaders (the cache holds translated DXIL,
 not console shaders; re-translate with the option to count). Not run on the GPU: the compute backend has no
 descriptor heaps or root signatures for translator output yet.
+
+## Lane conditions and guarded runs: smaller pipelines (#20, 29 November)
+
+Metal's pipeline compile time tracks the metallib's size (#20). In the large wave32 compute family
+(`9155c0be0cbc67fd` and its siblings) 40% of the DXIL instructions were `select`s. Counted by the code that
+makes them, about 42,000 of 9155c0be's 48,945 came from writing lane conditions (`Lower::boolean`, a select
+for each decision-diagram node whose two branches are both non-constant), and about 500 from guarded VGPR writes. Of the
+lane conditions, 22,000 were the masks a join's phi takes on each edge (`fill_phis`), 7,500 branch conditions, 6,000 masks
+balloted as data, and the rest instruction guards and the masks `v_cndmask` and carry-ins read. Each was
+written as the whole function of every atom it tested.
+
+What changed, all in `victory-shader`:
+
+- **Lane conditions are written only as large as the lanes that compute them need** (`Bools::within`,
+  Coudert and Madre's restrict). A value made in a block is only computed by the lanes that run that block,
+  and every one of those meets `Structured::reach` there, the same fact that already drops guards. So a
+  guard, a branch condition, a mask a `v_cndmask` or carry-in reads, or a mask balloted in its defining
+  block is written as the smallest function that agrees with it wherever `reach` holds (`Lower::lane_bool`,
+  `Lower::form`). A join's phi takes on each edge the mask as simple as the lanes taking that edge allow
+  (`Structured::joined`: `reach` of the predecessor and the branch towards the join). The result tests only
+  atoms the original tests, so it is defined wherever the original was. It is used only if it has fewer
+  nodes, and only after a walk of both diagrams with the care set (`Bools::agree`) proves they agree there.
+  Only functions written with a select are restricted. Not in lockstep, where every lane runs every block.
+- **Guarded runs** (`Guarded` in `emit/lower.rs`, where the invariant is written down): a lane-local VALU
+  instruction under the same guard as a VGPR write reads the written value, not its select, and a write
+  over a guarded value under the same guard keeps that value's old value for the lanes outside. Anything else
+  (a store, an atomic, a load, a phi, a cross-lane operation, another guard) reads the select, and the bitcode
+  writer drops the selects left unread.
+
+| | metallib KB | DXIL insts | selects | cold compile ms, alone | 6 at once |
+|---|---|---|---|---|---|
+| 9155c0be0cbc67fd | 820 to 461 | 120,999 to 71,407 | 48,945 to 7,311 | 3,370 to 1,500 | 4,830 to 1,730 |
+| 828f77a3a9ad0bb8 | 833 to 390 | 125,541 to 65,348 | 59,053 to 6,806 | 2,910 to 1,060 | 4,530 to 1,330 |
+| 6962fe252045c29a | 1,170 to 1,122 | 43,761 to 36,417 | 7,181 to 424 | 9,140 to 8,760 | 9,920 to 9,260 |
+
+(09d594eb, 699291be, 17a4df8a track 9155c0be. Cold: the metallib's `HASH` tag changed so the OS cache
+misses; medians of three on an M4 Max with other work running.) The int8 dot-product kernels such as
+6962fe25 stay slow: their time is the one huge block (#20). Translating takes 5-7% longer (two corpus samples
+timed against `main`), the converter less (0.7 to 0.2 s for 9155c0be); both are cached on disk.
+
+**How it was checked.** A corpus sweep of 31,597 containers against `main`: no regression, 19,065 outputs
+changed, and 8 more translate (an atom the simplified condition no longer tests had no form). Every
+changed program converts with `metal-shaderconverter`, one process each, with no crash (two fail as on
+`main`). Unit tests: `Bools::within` against every assignment of random functions
+(`structure::tests::within_*`), and selects per guarded run (`emit/guard_tests.rs`). On the GPU
+(`victory-gpu`, `native/guard_tests.rs`): programs of our own with part of the wave off, checked lane by lane
+against a model of the console's wave (one PC, EXEC): what lanes outside a run keep after it, `v_readlane` of
+an off lane in a run, stores and atomics in a run, and random programs of guarded runs, branches that skip on
+EXEC, else arms, loops whose lanes leave at different iterations, compares with `v_cndmask`, lane reads,
+stores and atomics, in 32- and 64-lane waves (`VICTORY_TEST_GUARD_PROGRAMS`, 40 of each by default). 4,000 of
+them matched the model with this change and on `main`; most translate differently with it.
+
+**Gaps the random programs found, older than this change** (left out of the random programs; not fixed):
+`v_readfirstlane_b32` under a guard with no branch reads the host wave's first thread, not the first lane
+EXEC holds; in a 64-lane wave on 32-lane host waves the upper half reads its own first lane; a lane read
+after a loop whose lanes left at different iterations can miss the lanes still looping (the host does not
+reconverge them first); and VCC read after a loop holds, in a lane that left early, its own last compare,
+not 0.
 
 ## Where the host's lock goes (`VICTORY_TRACE_LOCK=1`, 29 November)
 

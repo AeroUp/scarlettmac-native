@@ -20,12 +20,16 @@ pub(crate) mod addr_tests;
 mod float_rules_tests;
 #[path = "f16_round_tests.rs"]
 mod f16_round_tests;
+#[path = "guard_tests.rs"]
+mod guard_tests;
 #[path = "gpu_vertex_tests.rs"]
 mod gpu_vertex_tests;
 #[path = "heap_tests.rs"]
 mod heap_tests;
 #[path = "legacy_fma_tests.rs"]
 mod legacy_fma_tests;
+#[path = "mask_join_tests.rs"]
+mod mask_join_tests;
 #[path = "mesh_tests.rs"]
 mod mesh_tests;
 #[path = "scaled_vertex_tests.rs"]

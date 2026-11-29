@@ -46,12 +46,67 @@ macro_rules! outside_compute {
     };
 }
 
+/// A VGPR value written under a lane guard `g`: `select(g, new, kept)`, which [`Lower::vals`]
+/// holds. Code the console compiles without a branch (`s_and_saveexec`, a run of VALU work, EXEC
+/// restored) is a run of writes under one guard. Each write used to select, and the next write
+/// in the run read that select; now what only the run reads is never selected, and the bitcode
+/// writer drops the selects left unread (#20; most of that issue's selects were lane conditions,
+/// [`Lower::lane_bool`]).
+///
+/// The invariant (what a run may and may not contain): an instruction may read `new` instead of
+/// the select only when [`Lower::lane_local`] holds for it and its guard is the same lane
+/// condition `g` (the same [`Bool`] node), because then:
+///
+/// - It is active only in lanes where `g` holds, and there the select is `new`. `g` is a function
+///   of SSA values defined before the write, and the write's block dominates the read, so between
+///   them no definition `g` depends on runs again: `g` has the same value in the lane at both.
+/// - It reads only its own lane: no DPP, `v_readlane`, `v_readfirstlane`, `v_writelane`,
+///   `v_permlane`, `v_mbcnt` (all cross-lane, see [`Lower::cross_lane`]) and no LDS swizzle or
+///   permute (not VALU).
+/// - What it does in lanes where `g` fails is unobserved: its VGPR writes are selected under `g`
+///   (lanes outside keep `kept`), and the compare and carry bits it writes are lane atoms that
+///   [`Structured::masks`] always ANDs with EXEC. It has no memory effect: stores, atomics, loads,
+///   samples and exports are not VALU and still read the select.
+///
+/// Anything else (a phi, a store, a load, another guard, an unguarded or cross-lane instruction,
+/// a scalar or a mask read) reads the select. A write under the same guard over a guarded value
+/// keeps that value's `kept` rather than selecting the select: `select(g, b, select(g, a, k))` is
+/// `select(g, b, k)`. `new` and `kept` are defined where the select is, so they dominate every
+/// read of it.
+#[derive(Debug, Clone, Copy)]
+struct Guarded {
+    guard: Bool,
+    new: V,
+    kept: V,
+    /// `new` as a float, when it was written as one.
+    float: Option<V>,
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Val {
     I32(V),
     Bit(V),
     Missing(Why),
 }
+
+/// A VGPR value a write under a lane guard made: the lanes outside the guard hold the register's
+/// value before ([`Lower::kept_lanes`]).
+#[derive(Debug, Clone, Copy)]
+struct Keep {
+    /// The value before; `None` for a register nothing wrote (zero).
+    old: Option<Value>,
+    guard: Bool,
+    /// Why the lanes inside the guard have no value: the write was given up on.
+    inside: Option<Why>,
+}
+
+/// What is known of some lanes: `(b, holds)` conditions all of them meet, as
+/// [`crate::structure::Bools::meet`] takes them.
+type Lanes = Vec<(Bool, bool)>;
+
+/// Live phi edges (phi, edge) whose lanes reach, through what guarded writes kept, a value with no
+/// DXIL form, and why it has none ([`Lower::live_edges`]).
+type Unkept = Map<(Value, usize), Why>;
 
 pub(crate) struct Lowered {
     pub dxil: Vec<u8>,
@@ -126,6 +181,9 @@ pub(crate) struct Lowered {
     /// Live f32 multiplies, including the inclusive and cross-wave prefix steps.
     #[cfg(test)]
     pub float_multiplies: usize,
+    /// Live selects.
+    #[cfg(test)]
+    pub selects: usize,
     /// The output stores (`storeOutput`, `storeVertexOutput`, `storePrimitiveOutput`), with
     /// where each and the values it stores are written.
     #[cfg(test)]
@@ -161,6 +219,8 @@ pub(crate) struct Parts<'a> {
     pub rect_list: bool,
     /// See [`Options::copy_params`](super::Options).
     pub copy_params: [u8; 32],
+    /// See [`Options::refuse_unknown_kept_lanes`](super::Options).
+    pub refuse_unknown_kept_lanes: bool,
 }
 
 enum Stop {
@@ -169,6 +229,29 @@ enum Stop {
     /// them take that many times as long (tens of seconds).
     Retry(Vec<(Value, Why)>),
     Fail(ShaderError),
+}
+
+/// [`Lower::def_inst`] for every value: the first instruction writing it in the block
+/// [`Lower::def_block`] names (the last block writing it, a phi's own included).
+fn def_insts(p: &Program) -> Map<Value, &Inst> {
+    let mut block = Map::default();
+    for (b, blk) in p.blocks.iter().enumerate() {
+        for i in &blk.insts {
+            block.extend(i.writes.iter().map(|w| (w.1, b)));
+        }
+        block.extend(blk.phis.iter().map(|phi| (phi.value, b)));
+    }
+    let mut insts = Map::default();
+    for (b, blk) in p.blocks.iter().enumerate() {
+        for i in &blk.insts {
+            for w in &i.writes {
+                if block.get(&w.1) == Some(&b) {
+                    insts.entry(w.1).or_insert(i);
+                }
+            }
+        }
+    }
+    insts
 }
 
 #[cfg(any(test, all(windows, feature = "host")))]
@@ -335,6 +418,16 @@ struct Lower<'a> {
     bad: &'a HashMap<Value, Why>,
     lane_fail: Map<Value, Why>,
     vals: Map<Value, Val>,
+    /// VGPR values written under a lane guard, by value ([`Guarded`]): what a run of lane-local
+    /// instructions under the same guard reads instead of the guarded `select`.
+    guarded: Map<Value, Guarded>,
+    /// [`Structured::bools`] with the forms [`Lower::lane_bool`] makes, made at the first.
+    lanes: Option<crate::structure::Bools>,
+    /// Those forms, by what holds where they are read and the function.
+    forms: Map<(Bool, Bool), Bool>,
+    /// While a lane-local instruction is lowered ([`Lower::lane_local`]): its guard, as a lane
+    /// condition and as the DXIL value its writes are guarded with.
+    run_guard: Option<(Bool, V)>,
     /// Image descriptor dwords 5 to 7 read as data, with the view's level count (taken out of the
     /// dword's one field): made where the program reads them, so a dword it never lowers adds no
     /// instructions.
@@ -370,6 +463,15 @@ struct Lower<'a> {
     /// Phis that code reads. Left a std set: [`Lower::live_edges`] starts
     /// its walk in this set's iteration order, and few phis are read.
     read_phis: HashSet<Value>,
+    /// Guarded VGPR writes, by the value written: what the lanes outside the guard keep.
+    keeps: Map<Value, Keep>,
+    /// Phis a read reaches through what guarded writes kept, with what is known of the lanes
+    /// that reach them ([`Lower::kept_lanes`]); in order, for [`Lower::live_edges`].
+    kept_reads: Vec<(Value, Lanes)>,
+    /// Reading the value a guarded write keeps, which is no read of it ([`Lower::kept_value`]).
+    keeping: bool,
+    /// The instruction being lowered.
+    at: Option<(usize, usize)>,
     params: Map<Value, (usize, u32)>,
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
@@ -476,6 +578,9 @@ struct Lower<'a> {
     balloting: Set<Value>,
     /// Block writing each value.
     def_block: Map<Value, usize>,
+    /// The instruction writing each value ([`Lower::def_inst`]), found once rather than by a
+    /// scan of its block at every look-up.
+    def_insts: Map<Value, &'a Inst>,
     /// IR block being lowered.
     cur_ir: usize,
     /// Whole-wave sections by block and start index.
@@ -1235,6 +1340,10 @@ impl<'a> Lower<'a> {
             bad,
             lane_fail: Map::default(),
             vals: Map::default(),
+            guarded: Map::default(),
+            run_guard: None,
+            lanes: None,
+            forms: Map::default(),
             image_dwords: Map::default(),
             eager_image_dwords: bad.values().any(|&w| w == DESCRIPTOR_IMAGE_REST),
             floats: Map::default(),
@@ -1253,6 +1362,10 @@ impl<'a> Lower<'a> {
             spill_phis: Map::default(),
             pending_spills: Vec::new(),
             read_phis: HashSet::new(),
+            keeps: Map::default(),
+            kept_reads: Vec::new(),
+            keeping: false,
+            at: None,
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
             user_data: None,
             user_reads: BTreeMap::new(),
@@ -1321,6 +1434,7 @@ impl<'a> Lower<'a> {
                         .chain(block.phis.iter().map(move |phi| (phi.value, b)))
                 })
                 .collect(),
+            def_insts: def_insts(p),
             cur_ir: 0,
             sections: HashMap::new(),
             section_out: Set::default(),
@@ -2162,6 +2276,8 @@ impl<'a> Lower<'a> {
             #[cfg(test)]
             float_multiplies: self.s.m.written_bin_ops(self.s.t.f32, Bin::Mul),
             #[cfg(test)]
+            selects: self.s.m.written_selects(),
+            #[cfg(test)]
             output_stores: [
                 self.s.m.written_call_places("dx.op.storeOutput."),
                 self.s.m.written_call_places("dx.op.storeVertexOutput."),
@@ -2768,9 +2884,108 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// The DXIL form of an IR value.
+    /// The DXIL form of an IR value, read: a value a guarded write made is read in the lanes
+    /// outside its guard too, unless the reader's lanes are inside it, so the joins those lanes
+    /// kept are read there ([`Lower::live_edges`]).
+    ///
+    /// Known gap: where those lanes have no value (they reach lanes given up on, or a value with
+    /// no DXIL form), the write took 0 for them, which the console does not hold. Refusing such a
+    /// read ([`Options::refuse_unknown_kept_lanes`](super::Options)) refuses 1,248 programs of
+    /// the kept store that translate, most of them reading lanes the console compiler left
+    /// undefined (docs/metal-backend.md, "Lanes a guarded write keeps"), so by default the read
+    /// goes on with the 0.
     fn get(&mut self, v: Value) -> Result<Val, Why> {
-        if self.phi_at.contains_key(&v) {
+        if let Some(w) = self.in_run(v) {
+            return Ok(Val::I32(w.new));
+        }
+        let val = self.value(v)?;
+        if !self.keeping && self.keeps.contains_key(&v) {
+            let mut phis = Vec::new();
+            let unknown = self.kept_lanes(v, self.reader_lanes(), &mut phis);
+            self.kept_reads.extend(phis);
+            if self.x.refuse_unknown_kept_lanes {
+                unknown?;
+            }
+        }
+        Ok(val)
+    }
+
+    /// What is known of the lanes in which the instruction being lowered reads its VGPRs: those
+    /// its guard holds in, where it reads each lane's own (no DPP, lane read or write, swizzle or
+    /// permute, and no image instruction, whose derivatives read the quad's). Nothing elsewhere.
+    fn reader_lanes(&self) -> Lanes {
+        let Some((b, i)) = self.at else {
+            return Vec::new();
+        };
+        let Some(g) = self.x.st.guards[b][i] else {
+            return Vec::new();
+        };
+        let inst = &self.x.p.blocks[b].insts[i];
+        let name = inst.name();
+        let own = match &inst.fields {
+            Fields::Valu(v) => {
+                v.dpp.is_none()
+                    && !matches!(
+                        name,
+                        "v_readlane_b32"
+                            | "v_readfirstlane_b32"
+                            | "v_writelane_b32"
+                            | "v_permlane16_b32"
+                            | "v_permlanex16_b32"
+                    )
+            }
+            Fields::Ds { .. } => !(name.starts_with("ds_swizzle") || name.contains("permute")),
+            Fields::Buffer { .. } | Fields::Flat { .. } => true,
+            _ => false,
+        };
+        if own { vec![(g, true)] } else { Vec::new() }
+    }
+
+    /// Follows the lanes `known` of `v` back through the guarded writes that kept an older value
+    /// outside their guards ([`Lower::keeps`]). Lanes inside a write given up on, or reaching a
+    /// value with no DXIL form, have none: the reason, and the read must refuse (the write took
+    /// zero for them, which the console does not hold). The phis reached go to `phis`, with
+    /// what is known of the lanes that reach them, for [`Lower::live_edges`].
+    fn kept_lanes(
+        &self,
+        v: Value,
+        known: Lanes,
+        phis: &mut Vec<(Value, Lanes)>,
+    ) -> Result<(), Why> {
+        const MAX_KNOWN: usize = 4;
+        let bools = &self.x.st.bools;
+        let (mut v, mut k) = (v, known);
+        let mut first = true;
+        while let Some(keep) = self.keeps.get(&v) {
+            if let Some(why) = keep.inside {
+                let mut inside = k.clone();
+                inside.push((keep.guard, true));
+                if bools.meet(&inside) {
+                    return Err(why);
+                }
+            }
+            k.push((keep.guard, false));
+            // Fewer conditions are weaker, so keeping the last few stays sound.
+            k.drain(..k.len().saturating_sub(MAX_KNOWN));
+            let Some(old) = keep.old.filter(|_| bools.meet(&k)) else {
+                return Ok(());
+            };
+            v = old;
+            first = false;
+        }
+        match self.vals.get(&v) {
+            Some(&Val::Missing(why)) if !first => Err(why),
+            _ if !first && self.phi_at.contains_key(&v) => {
+                phis.push((v, k));
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The DXIL form of an IR value.
+    fn value(&mut self, v: Value) -> Result<Val, Why> {
+        if self.phi_at.contains_key(&v) && !self.keeping {
             self.read_phis.insert(v);
         }
         let found = self.vals.get(&v).copied();
@@ -3134,11 +3349,13 @@ impl<'a> Lower<'a> {
                 if !self.balloting.insert(lo) {
                     return Err("a lane mask whose lanes depend on its own value");
                 }
-                let bit = self.boolean(m, at);
-                self.balloting.remove(&lo);
-                let bit = bit?;
                 // Program inputs (EXEC on entry): the entry block.
                 let ir = self.def_block.get(&lo).copied().unwrap_or(0);
+                // Only the lanes running the defining block vote ([`Self::lane_bool`]).
+                let form = self.form(m, self.x.st.reach[ir]);
+                let bit = self.boolean(form, at);
+                self.balloting.remove(&lo);
+                let bit = bit?;
                 let xy = self.wide_ballot(at, ir, bit)?;
                 self.ballots.insert(lo, xy);
                 xy
@@ -3568,6 +3785,261 @@ impl<'a> Lower<'a> {
         Ok((low, high.unwrap_or_else(|| self.s.m.i32(0))))
     }
 
+    /// The number of the join `lo` (phi `i` of IR block `b`, an EXEC skip's join whose edge
+    /// `skip` the skip takes, [`Self::skip_join_edge`]) as the console's one register
+    /// holds it ([`Self::wave_join_number`]). As in [`Self::mask_phi_number`], the join's number
+    /// is cached before its edges are numbered, so a loop that brings it back round reads it.
+    /// An edge that cannot be numbered leaves nothing a later read takes: the edges' phis get
+    /// zeros (nothing reads them but the dead lane read) and the numbers cached on the way are
+    /// dropped, so the read is refused as before and the program, if nothing needs it, is what
+    /// it was but for that lane read.
+    fn skip_join_number(
+        &mut self,
+        lo: Value,
+        b: usize,
+        i: usize,
+        skip: usize,
+    ) -> Result<(V, V), Why> {
+        const HIGH: Why =
+            "a lane mask holding lanes elsewhere read as data: a high dword not written by one";
+        let p = self.x.p;
+        let preds = p.blocks[b].preds.clone();
+        let args = p.blocks[b].phis[i].args.clone();
+        let high = self.pair_high(lo);
+        let hi_args = match high {
+            Some(h) => {
+                let &(hb, hi) = self
+                    .phi_at
+                    .get(&h)
+                    .filter(|&&(hb, _)| hb == b)
+                    .ok_or(HIGH)?;
+                Some(p.blocks[hb].phis[hi].args.clone())
+            }
+            None => None,
+        };
+        let blk = self.block[b].ok_or("an unreachable join")?;
+        let mut tails = Vec::with_capacity(preds.len());
+        for &q in &preds {
+            let qb = self.tail[q].ok_or("a lane mask written after its use")?;
+            tails.push(self.edges.get(&(q, b)).copied().unwrap_or(qb));
+        }
+        if self.halves {
+            self.exchange_site(b)?;
+        }
+        let ty = self.s.t.i32;
+        let low = self.s.m.phi(blk, ty);
+        let high = high.map(|_| self.s.m.phi(blk, ty));
+        let joined = self.wave_join_number(b, skip, &tails, low, high)?;
+        let cached: Set<Value> = self
+            .ballots
+            .keys()
+            .chain(self.half_ballots.keys())
+            .copied()
+            .collect();
+        self.ballots.insert(lo, joined);
+        let number = |l: &mut Self, v: Value| -> Result<V, Why> {
+            if l.x.st.masks.contains_key(&v) || l.x.st.highs.contains_key(&v) {
+                l.mask_dword(v)
+            } else {
+                l.number_of_data(v)
+            }
+        };
+        let mut low_in = Vec::with_capacity(preds.len());
+        let mut high_in = Vec::with_capacity(preds.len());
+        let made = (|| -> Result<(), Why> {
+            for (n, &q) in preds.iter().enumerate() {
+                // No lane takes this edge (the lane algebra proves none): any number will do.
+                let (x, y) = if self.never_taken(q, b) {
+                    (self.s.m.i32(0), self.s.m.i32(0))
+                } else {
+                    let x = number(self, args[n])?;
+                    let y = match &hi_args {
+                        Some(hi_args) => number(self, hi_args[n])?,
+                        None => self.s.m.i32(0),
+                    };
+                    (x, y)
+                };
+                low_in.push((x, tails[n]));
+                high_in.push((y, tails[n]));
+            }
+            Ok(())
+        })();
+        if made.is_err() {
+            let z = self.s.m.i32(0);
+            low_in = tails.iter().map(|&qb| (z, qb)).collect();
+            high_in.clone_from(&low_in);
+            self.ballots.retain(|v, _| cached.contains(v));
+            self.half_ballots.retain(|v, _| cached.contains(v));
+        }
+        self.s.m.set_phi(low, low_in);
+        if let Some(high) = high {
+            self.s.m.set_phi(high, high_in);
+        }
+        made?;
+        Ok(joined)
+    }
+
+    /// The edge of join `b` that an EXEC skip takes, where every other edge into `b` leaves the
+    /// region that skip jumps over: the skip is a branch on whether EXEC is empty
+    /// (`s_cbranch_execz` to `b`, or `s_cbranch_execnz` past it), and the region is what the
+    /// lanes it sends on reach before `b`, with no other way in, no end, and no way out but to
+    /// `b`: a jump, or a branch on a value the same in every lane (a uniform early exit).
+    ///
+    /// The console wave enters the region exactly when one of its lanes does (EXEC is the
+    /// lanes going on), runs it with its one program counter, and so reaches `b` along an edge
+    /// out of the region, with the register as that path left it; when no lane enters, it
+    /// reaches `b` by the skip, with the register as it was there. The lanes in the region
+    /// leave it along the wave's own edge (only uniform branches leave it early), so the
+    /// register at `b` is what a lane arriving from the region holds whenever there is one,
+    /// else what the skip brings, whichever edge a lane took. (Not a guess: the branch and the
+    /// region's exits are the console's own control flow, and a lane in EXEC is a lane the
+    /// structure has reach the block.)
+    fn skip_join_edge(&self, b: usize) -> Result<usize, Why> {
+        const SHAPE: Why = "a register joining a lane mask and data, read as data: at a per-lane \
+                            join that is not an EXEC skip's";
+        const LANES: Why = "a register joining a lane mask and data, read as data: without the \
+                            console's lanes";
+        if self.mask_data != MaskData::Console || !self.console_lanes {
+            return Err(LANES);
+        }
+        let (p, st) = (self.x.p, self.x.st);
+        let preds = &p.blocks[b].preds;
+        let distinct = preds.iter().collect::<Set<_>>().len() == preds.len();
+        if preds.len() < 2
+            || !distinct
+            || preds
+                .iter()
+                .any(|&q| self.block[q].is_none() || self.rpo[q] >= self.rpo[b])
+        {
+            return Err(SHAPE);
+        }
+        // Every way out of block `q`, as the console's program counter and as a lane go; the
+        // two agree on a branch's targets.
+        let succs = |q: usize| -> Option<Vec<usize>> {
+            match (p.blocks[q].exit, st.exits[q]) {
+                (Exit::Jump(t), LaneExit::Jump(u)) => Some(vec![t, u]),
+                (Exit::Branch { taken, not_taken }, LaneExit::Jump(u))
+                    if u == taken || u == not_taken =>
+                {
+                    Some(vec![taken, not_taken])
+                }
+                (
+                    Exit::Branch { taken, not_taken },
+                    LaneExit::Branch {
+                        taken: u,
+                        not_taken: v,
+                        ..
+                    },
+                ) if (u, v) == (taken, not_taken) => Some(vec![taken, not_taken]),
+                _ => None,
+            }
+        };
+        // On a 32-lane host an SCC from a `v_readfirstlane` may differ between the halves.
+        let split = if self.host32 {
+            split_scc(p, &Set::default())
+        } else {
+            Set::default()
+        };
+        let uniform = |q: usize| self.uniform_edge(q, &|scc| !split.contains(&scc));
+        for (skip, &qs) in preds.iter().enumerate() {
+            let Exit::Branch { taken, not_taken } = p.blocks[qs].exit else {
+                continue;
+            };
+            let entry = match p.blocks[qs].insts.last().map(Inst::name) {
+                Some("s_cbranch_execz") if taken == b && not_taken != b => not_taken,
+                Some("s_cbranch_execnz") if not_taken == b && taken != b => taken,
+                _ => continue,
+            };
+            if !matches!(st.exits[qs], LaneExit::Branch { taken: t, not_taken: n, .. }
+                if t == taken && n == not_taken)
+            {
+                continue;
+            }
+            // The region: what `entry` reaches before `b`.
+            let mut region = Set::default();
+            let mut work = vec![entry];
+            let mut closed = true;
+            while let Some(x) = work.pop() {
+                if x == b || !region.insert(x) {
+                    continue;
+                }
+                match succs(x) {
+                    Some(next) if x != qs => work.extend(next),
+                    _ => {
+                        closed = false;
+                        break;
+                    }
+                }
+            }
+            let closed = closed
+                && preds
+                    .iter()
+                    .enumerate()
+                    .all(|(n, q)| n == skip || region.contains(q) && uniform(*q))
+                && region.iter().all(|&x| {
+                    p.blocks[x]
+                        .preds
+                        .iter()
+                        .all(|q| region.contains(q) || *q == qs && x == entry)
+                });
+            if closed {
+                return Ok(skip);
+            }
+        }
+        Err(SHAPE)
+    }
+
+    /// The console's register at the EXEC skip join `b` ([`Self::skip_join_edge`]) whose edges'
+    /// numbers the phis `low` and `high` take: a lane from the region keeps its own; a lane of
+    /// edge `skip` reads the first lane's from the region where one arrived, its own otherwise.
+    /// Made at the top of `b`, which every lane of the wave arriving there runs together (as
+    /// ballots in a mask's block are).
+    fn wave_join_number(
+        &mut self,
+        b: usize,
+        skip: usize,
+        tails: &[usize],
+        low: V,
+        high: Option<V>,
+    ) -> Result<(V, V), Why> {
+        let blk = self.block[b].ok_or("an unreachable join")?;
+        let i1 = self.s.t.i1;
+        let flag = self.s.m.phi(blk, i1);
+        let incoming = tails
+            .iter()
+            .enumerate()
+            .map(|(n, &qb)| (self.s.m.bool(n != skip), qb))
+            .collect();
+        self.s.m.set_phi(flag, incoming);
+        let (x, y) = self.wide_ballot(blk, b, flag)?;
+        let i32t = self.s.t.i32;
+        let (z, k32) = (self.s.m.i32(0), self.s.m.i32(32));
+        let any = self.s.m.bin(blk, Bin::Or, x, y);
+        let any = self.s.m.cmp(blk, pred::NE, any, z);
+        let fx = self
+            .s
+            .op(blk, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[x]);
+        let fy = self
+            .s
+            .op(blk, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[y]);
+        let fy = self.s.m.bin(blk, Bin::Add, fy, k32);
+        let in_low = self.s.m.cmp(blk, pred::NE, x, z);
+        let first = self.s.m.select(blk, in_low, fx, fy);
+        let t = self.s.m.bool(true);
+        let skipped = self.s.m.bin(blk, Bin::Xor, flag, t);
+        let take = self.s.m.bin(blk, Bin::And, skipped, any);
+        let lo = self.wide_read_lane_at(blk, b, low, first)?;
+        let lo = self.s.m.select(blk, take, lo, low);
+        let hi = match high {
+            Some(h) => {
+                let r = self.wide_read_lane_at(blk, b, h, first)?;
+                self.s.m.select(blk, take, r, h)
+            }
+            None => z,
+        };
+        Ok((lo, hi))
+    }
+
     /// Both dwords of a mask holding lanes that do not reach the block
     /// writing it (a complement, a copy made where EXEC is not known), so
     /// no ballot there gives it: with console lanes, the scalar operation
@@ -3599,7 +4071,8 @@ impl<'a> Lower<'a> {
             // A join of masks and data is numbered per edge only where every lane sees the
             // same edge (a uniform join) or no lane reads the data edges (an EXEC skip), as
             // for a mask's bits: elsewhere the console's one register and the lane's own path
-            // differ (a per-lane loop).
+            // differ. At the join of an EXEC skip over a region it is the wave's register
+            // ([`Self::skip_join_edge`]); elsewhere (a per-lane loop) it is refused.
             let args = &p.blocks[b].phis[i].args;
             let mixed = args.iter().any(|&a| {
                 !self.x.st.masks.contains_key(&a) && !self.x.st.highs.contains_key(&a)
@@ -3614,7 +4087,10 @@ impl<'a> Lower<'a> {
                             .is_none_or(|&q| self.block[q].is_none() || self.uniform_edge(q, &any_scc))
                 });
                 if !uniform {
-                    return Err("a register joining a lane mask and data, read as data");
+                    // An EXEC skip over a region: the wave's register is what the region leaves
+                    // if any lane ran it, else what the skip brings.
+                    let skip = self.skip_join_edge(b)?;
+                    return self.skip_join_number(lo, b, i, skip);
                 }
             }
             return self.mask_phi_number(lo, b, i);
@@ -4066,8 +4542,8 @@ impl<'a> Lower<'a> {
                     Reg::S(reg)
                 };
                 let val = inst.read(r).ok_or("an unread operand")?;
-                match self.floats.get(&val) {
-                    Some(&f) => f,
+                match self.float_known(val) {
+                    Some(f) => f,
                     None => {
                         let x = self.i32_of(val)?;
                         self.as_float(x)
@@ -4457,7 +4933,7 @@ impl<'a> Lower<'a> {
         if let Some(&v) = self.bools.get(&(at, b)) {
             return Ok(v);
         }
-        let (atom, lo, hi) = self.x.st.bools.node(b).expect("not a constant");
+        let (atom, lo, hi) = self.node(b).expect("not a constant");
         let a = self.atom(atom, at)?;
         let m = &mut self.s.m;
         let v = match (lo, hi) {
@@ -4484,10 +4960,40 @@ impl<'a> Lower<'a> {
         Ok(v)
     }
 
+    /// A lane condition's top atom and cofactors, of the forms made here too.
+    fn node(&self, b: Bool) -> Option<(Atom, Bool, Bool)> {
+        self.lanes.as_ref().unwrap_or(&self.x.st.bools).node(b)
+    }
+
+    /// `b` made in the current DXIL block for the lanes of the IR block being lowered. Only those
+    /// lanes run the block, and every one of them meets [`Structured::reach`] there, so `b` is
+    /// made in its smallest form that agrees with it wherever that holds ([`Bools::within`]):
+    /// every lane that computes the value gets the same bit. Not in [`lockstep`](super::lockstep),
+    /// where every lane runs every block.
+    fn lane_bool(&mut self, b: Bool) -> Result<V, Why> {
+        let care = self.x.st.reach[self.cur_ir];
+        let form = self.form(b, care);
+        self.boolean(form, self.cur)
+    }
+
+    /// [`Self::lane_bool`]'s form of `b` where `care` holds.
+    fn form(&mut self, b: Bool, care: Bool) -> Bool {
+        if self.x.st.lockstep || matches!(b, Bool::TRUE | Bool::FALSE) || care == Bool::TRUE {
+            return b;
+        }
+        if let Some(&f) = self.forms.get(&(care, b)) {
+            return f;
+        }
+        let st = self.x.st;
+        let f = self.lanes.get_or_insert_with(|| st.bools.fork()).within(b, care);
+        self.forms.insert((care, b), f);
+        f
+    }
+
     /// [`Self::boolean`] with the atoms of `fixed` taken as its values.
     // shortcut: no sharing of nodes reached twice, as these functions are of a few atoms.
     fn boolean_given(&mut self, b: Bool, at: usize, fixed: &[(Atom, bool)]) -> Result<V, Why> {
-        let Some((atom, lo, hi)) = self.x.st.bools.node(b).filter(|_| !fixed.is_empty()) else {
+        let Some((atom, lo, hi)) = self.node(b).filter(|_| !fixed.is_empty()) else {
             return self.boolean(b, at);
         };
         if let Some(&(_, v)) = fixed.iter().find(|f| f.0 == atom) {
@@ -5361,7 +5867,10 @@ impl<'a> Lower<'a> {
     fn guard(&mut self, b: usize, i: usize) -> Result<Option<V>, Why> {
         match self.x.st.guards[b][i] {
             None => Ok(None),
-            Some(g) => Ok(Some(self.boolean(g, self.cur)?)),
+            Some(g) => {
+                let form = self.form(g, self.x.st.reach[b]);
+                Ok(Some(self.boolean(form, self.cur)?))
+            }
         }
     }
 
@@ -5398,26 +5907,99 @@ impl<'a> Lower<'a> {
 
     /// [`Self::write`] of a dword already placed (SDWA applied).
     fn write_placed(&mut self, inst: &Inst, reg: Reg, x: V, guard: Option<V>) {
+        self.write_guarded(inst, reg, x, guard, None);
+    }
+
+    /// [`Self::write_placed`], with the float `x` is the bits of if any.
+    fn write_guarded(&mut self, inst: &Inst, reg: Reg, x: V, guard: Option<V>, float: Option<V>) {
         let Some(new) = inst.write(reg) else { return };
         let x = match (guard, reg) {
             (Some(g), Reg::V(_)) => {
                 let o = inst.read(reg);
-                let read = o.is_some_and(|o| self.read_phis.contains(&o));
-                let old = match o.map(|o| self.i32_of(o)) {
-                    Some(Ok(o)) => o,
-                    // The validator refuses reads of undef.
-                    _ => self.s.m.i32(0),
+                // A run's guard, when this write is under it (not, say, DPP's narrower one).
+                let run = self.run_guard.filter(|&(_, v)| v == g).map(|(b, _)| b);
+                let kept = o.and_then(|o| self.guarded.get(&o)).filter(|w| Some(w.guard) == run);
+                let old = match kept {
+                    // Lanes outside the guard keep what they kept at the run's last write.
+                    Some(w) => w.kept,
+                    None => self.kept(o),
                 };
-                // What lanes keep is zero where it has no DXIL form (as
-                // above), so keeping a phi does not make it live.
-                if let Some(o) = o.filter(|_| !read) {
-                    self.read_phis.remove(&o);
+                if let Some(guard) = run {
+                    self.guarded.insert(new, Guarded { guard, new: x, kept: old, float });
                 }
+                // The lanes outside the guard are read only when this value is
+                // (`Lower::get`), so keeping a phi does not make it live.
+                let outside = Keep {
+                    old: o,
+                    guard: self.at_guard(),
+                    inside: None,
+                };
+                self.keeps.insert(new, outside);
                 self.s.m.select(self.cur, g, x, old)
             }
             _ => x,
         };
         self.vals.insert(new, Val::I32(x));
+    }
+
+    /// What lanes outside a write's guard keep of the register's old value `o`: the value as
+    /// everything outside a run reads it (its select, if it is guarded), made without reading it
+    /// ([`Lower::kept_value`]).
+    fn kept(&mut self, o: Option<Value>) -> V {
+        let run = self.run_guard.take();
+        let old = match o {
+            Some(o) => self.kept_value(o),
+            None => self.s.m.i32(0),
+        };
+        self.run_guard = run;
+        old
+    }
+
+    /// The guarded write of `v` when the instruction being lowered may read its unselected value
+    /// ([`Guarded`]): it is lane-local and under the same guard.
+    fn in_run(&self, v: Value) -> Option<Guarded> {
+        let (g, _) = self.run_guard?;
+        self.guarded.get(&v).copied().filter(|w| w.guard == g)
+    }
+
+    /// The float a register value is known to hold, without a bitcast.
+    fn float_known(&self, v: Value) -> Option<V> {
+        match self.in_run(v) {
+            Some(w) => w.float,
+            None => self.floats.get(&v).copied(),
+        }
+    }
+
+    /// The guard of the instruction being lowered; with none known, one no lane is in (every
+    /// lane keeps the value before, the most a read can see).
+    fn at_guard(&self) -> Bool {
+        self.at
+            .and_then(|(b, i)| self.x.st.guards[b][i])
+            .unwrap_or(Bool::FALSE)
+    }
+
+    /// What a guarded write keeps of `o` in the lanes outside its guard, made without reading
+    /// it ([`Lower::kept_lanes`] checks those lanes when the write is read): through writes given
+    /// up on to the value their own outside lanes kept, and zero where there is none (the
+    /// validator refuses reads of undef).
+    fn kept_value(&mut self, o: Value) -> V {
+        let was = std::mem::replace(&mut self.keeping, true);
+        let mut v = o;
+        let x = loop {
+            match self.i32_of(v) {
+                Ok(x) => break x,
+                Err(_) => match self.keeps.get(&v) {
+                    Some(&Keep {
+                        old: Some(old),
+                        inside: Some(_),
+                        ..
+                    }) => v = old,
+                    _ => break self.s.m.i32(0),
+                },
+            }
+        };
+        self.keeping = was;
+        x
     }
 
     /// The SDWA destination selection: a byte or word, and what the other
@@ -5488,7 +6070,10 @@ impl<'a> Lower<'a> {
             return Err("a float result outside a VGPR");
         };
         let x = self.as_int(f);
-        self.write(inst, Reg::V(reg), x, guard);
+        match Self::sdwa_dst(inst) {
+            None => self.write_guarded(inst, Reg::V(reg), x, guard, Some(f)),
+            Some(_) => self.write(inst, Reg::V(reg), x, guard),
+        }
         if guard.is_none()
             && Self::sdwa_dst(inst).is_none()
             && let Some(new) = inst.write(Reg::V(reg))
@@ -5549,6 +6134,7 @@ impl<'a> Lower<'a> {
     /// Pixel lanes match only within a quad. `outside` names the operation
     /// in a pixel and in a vertex program ([`outside_compute!`]).
     fn cross_lane(&mut self, quad: bool, outside: [Why; 2]) -> Result<(), Why> {
+        debug_assert!(self.run_guard.is_none(), "a cross-lane operation in a guarded run");
         if self.s.mesh.is_some() {
             // shortcut: no wave size for mesh shaders in SM 6.6, so host
             // lanes cannot follow the console's; emulate through group-shared
@@ -5787,8 +6373,12 @@ impl<'a> Lower<'a> {
     }
 
     fn read_lane(&mut self, x: V, lane: V) -> V {
+        self.read_lane_at(self.cur, x, lane)
+    }
+
+    fn read_lane_at(&mut self, at: usize, x: V, lane: V) -> V {
         self.s.op(
-            self.cur,
+            at,
             "waveReadLaneAt.i32",
             Attr::NoUnwind,
             self.s.t.i32,
@@ -5799,7 +6389,7 @@ impl<'a> Lower<'a> {
 
     /// The float value of a register value.
     fn float_of(&mut self, v: Value) -> Result<V, Why> {
-        if let Some(&f) = self.floats.get(&v) {
+        if let Some(f) = self.float_known(v) {
             return Ok(f);
         }
         let x = self.i32_of(v)?;
@@ -6314,6 +6904,13 @@ impl<'a> Lower<'a> {
     // ---- instructions ----
 
     fn inst(&mut self, b: usize, i: usize) -> Result<(), Stop> {
+        let at = self.at.replace((b, i));
+        let r = self.inst_at(b, i);
+        self.at = at;
+        r
+    }
+
+    fn inst_at(&mut self, b: usize, i: usize) -> Result<(), Stop> {
         let inst: &'a Inst = &self.x.p.blocks[b].insts[i];
         let offset = inst.machine.offset;
         let name = inst.name();
@@ -6354,8 +6951,22 @@ impl<'a> Lower<'a> {
             Ok(()) => Ok(()),
             Err(why) if effect => Err(unsupported(offset, why)),
             Err(why) => {
-                for &(_, v) in &inst.writes {
+                // A VGPR's lanes outside the guard keep what they held (`v_writelane_b32`
+                // writes its lane whatever EXEC is).
+                let guard = self.x.st.guards[b][i].filter(|_| name != "v_writelane_b32");
+                for &(reg, v) in &inst.writes {
                     self.vals.insert(v, Val::Missing(why));
+                    if let (Reg::V(_), Some(guard)) = (reg, guard) {
+                        let old = inst.read(reg);
+                        self.keeps.insert(
+                            v,
+                            Keep {
+                                old,
+                                guard,
+                                inside: Some(why),
+                            },
+                        );
+                    }
                 }
                 Ok(())
             }
@@ -9610,7 +10221,18 @@ impl<'a> Lower<'a> {
         }
         if let Some(rest) = name.strip_prefix("v_cmp_").or(name.strip_prefix("v_cmpx_")) {
             let r = match v.dpp {
-                None => self.compare(inst, rest),
+                None => {
+                    // A compare writes lane atoms only, which the masks AND with EXEC
+                    // ([`Guarded`]). Its guard's value is made for the run alone: a compare
+                    // needs none of its own.
+                    self.run_guard = match self.x.st.guards[b][i] {
+                        Some(g) if Self::lane_local(inst) => self.lane_bool(g).ok().map(|v| (g, v)),
+                        _ => None,
+                    };
+                    let r = self.compare(inst, rest);
+                    self.run_guard = None;
+                    r
+                }
                 // 64-bit compares read a VGPR pair (`src64`), which DPP does not permute.
                 Some(_) if rest.ends_with("64") => Err("a 64-bit compare with DPP"),
                 Some(d) => match self.dpp(inst, d, self.x.st.guards[b][i]) {
@@ -9646,9 +10268,35 @@ impl<'a> Lower<'a> {
             };
             self.src0 = Some(x);
         }
+        if let (Some(g), Some(at)) = (self.x.st.guards[b][i], guard)
+            && Self::lane_local(inst)
+        {
+            self.run_guard = Some((g, at));
+        }
         let r = self.valu_op(inst, guard);
+        self.run_guard = None;
         self.src0 = None;
         r
+    }
+
+    /// Whether a VALU instruction reads VGPRs in its own lane only, and its effects in lanes its
+    /// guard leaves out are only what its guard selects away: it may run in a guarded run
+    /// ([`Guarded`]). DPP and the lane reads and writes reach other lanes, `v_mbcnt` counts
+    /// them, and an interpolation reads the quad.
+    fn lane_local(inst: &Inst) -> bool {
+        let Fields::Valu(v) = &inst.fields else { return false };
+        let name = inst.name();
+        v.dpp.is_none()
+            && ![
+                "v_readlane",
+                "v_readfirstlane",
+                "v_writelane",
+                "v_permlane",
+                "v_mbcnt",
+                "v_interp",
+            ]
+            .iter()
+            .any(|p| name.starts_with(p))
     }
 
     /// DPP: src0 as read from another lane, and which lanes write their
@@ -10524,7 +11172,7 @@ impl<'a> Lower<'a> {
                             .read(Reg::S(code))
                             .and_then(|m| self.x.st.mask_or_other(m, hi))
                             .ok_or("a select on an untracked mask")?;
-                        self.boolean(m, c)?
+                        self.lane_bool(m)?
                     }
                     Some(&Operand::Const(k)) => {
                         let x =
@@ -10595,7 +11243,7 @@ impl<'a> Lower<'a> {
                         _ => None,
                     };
                     let m = m.ok_or("a carry-in from an untracked mask")?;
-                    Some(self.boolean(m, c)?)
+                    Some(self.lane_bool(m)?)
                 } else {
                     None
                 };
@@ -15198,8 +15846,10 @@ impl<'a> Lower<'a> {
                 taken,
                 not_taken,
             } => {
+                // Only the block's lanes branch: the condition as they need it.
+                let when = self.form(when, self.x.st.reach[b]);
                 // A negated condition branches the other way round.
-                let (cond, taken, not_taken) = match self.x.st.bools.node(when) {
+                let (cond, taken, not_taken) = match self.node(when) {
                     Some((atom, Bool::TRUE, Bool::FALSE)) => {
                         let a = self
                             .atom(atom, self.cur)
@@ -15682,7 +16332,7 @@ impl<'a> Lower<'a> {
     fn copied_number(&mut self, phi: Value) -> Option<V> {
         let leaf = self.copy_leaf(phi)?;
         match self.vals.get(&leaf) {
-            Some(&Val::I32(x)) => Some(x),
+            Some(&Val::I32(x)) if !self.keeps.contains_key(&leaf) => Some(x),
             _ if self.mask_data == MaskData::Console => {
                 let was_ok = std::mem::replace(&mut self.mask_ok, true);
                 let x = self.i32_of(leaf);
@@ -15695,12 +16345,7 @@ impl<'a> Lower<'a> {
 
     /// The instruction writing `v`.
     fn def_inst(&self, v: Value) -> Option<&'a Inst> {
-        let b = *self.def_block.get(&v)?;
-        let p = self.x.p;
-        p.blocks[b]
-            .insts
-            .iter()
-            .find(|i| i.writes.iter().any(|w| w.1 == v))
+        self.def_insts.get(&v).copied()
     }
 
     /// The lane mask dword `v` holds, and whether it is a wave64 mask pair's high dword: a mask
@@ -15907,7 +16552,11 @@ impl<'a> Lower<'a> {
     /// (the loop redefines their conditions). Fewer conditions are weaker,
     /// so keeping only the last few stays sound, and so does walking a phi
     /// knowing nothing once it has been walked with `MAX_PATHS` sets.
-    fn live_edges(&self) -> Set<(Value, usize)> {
+    /// With `kept`, a value a guarded write made brings what it kept outside
+    /// its guard along ([`Lower::kept_lanes`]): the phis it reaches are live
+    /// there, and an edge whose lanes reach a value with none is in the map,
+    /// with why.
+    fn live_edges(&self, kept: bool) -> (Set<(Value, usize)>, Unkept) {
         const MAX_KNOWN: usize = 4;
         // A branchy pixel shader of the title reached thousands of sets per
         // phi, each compared with all before it, and never finished.
@@ -15915,7 +16564,11 @@ impl<'a> Lower<'a> {
         let (p, st) = (self.x.p, &self.x.st);
         let mut work: Vec<(Value, Vec<(Bool, bool)>)> =
             self.read_phis.iter().map(|&v| (v, Vec::new())).collect();
+        if kept {
+            work.extend(self.kept_reads.iter().cloned());
+        }
         let mut live = Set::default();
+        let mut unkept = Map::default();
         let mut seen = Map::<Value, Vec<Vec<(Bool, bool)>>>::default();
         while let Some((v, known)) = work.pop() {
             let Some(&(b, i)) = self.phi_at.get(&v) else {
@@ -15958,10 +16611,15 @@ impl<'a> Lower<'a> {
                 let arg = p.blocks[b].phis[i].args[n];
                 if self.phi_at.contains_key(&arg) {
                     work.push((arg, k));
+                } else if kept
+                    && self.keeps.contains_key(&arg)
+                    && let Err(why) = self.kept_lanes(arg, k, &mut work)
+                {
+                    unkept.entry((v, n)).or_insert(why);
                 }
             }
         }
-        live
+        (live, unkept)
     }
 
     /// An unguarded indexed write replaces the incoming value before a
@@ -16131,7 +16789,14 @@ impl<'a> Lower<'a> {
 
     fn fill_phis(&mut self) -> Result<(), Stop> {
         let p = self.x.p;
-        let live = self.live_edges();
+        let (live, unkept) = self.live_edges(true);
+        // Edges only what guarded writes kept reads: made where they can be, else 0 (the known
+        // gap of `Lower::get`) unless `refuse_unknown_kept_lanes`.
+        let direct = if self.x.refuse_unknown_kept_lanes || self.kept_reads.is_empty() {
+            None
+        } else {
+            Some(self.live_edges(false).0)
+        };
         let mut retry = Vec::new();
         'phi: for (v, b, i) in std::mem::take(&mut self.data_phis) {
             let phi = &p.blocks[b].phis[i];
@@ -16142,6 +16807,8 @@ impl<'a> Lower<'a> {
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                 let arg = phi.args[n];
                 let read = live.contains(&(phi.value, n));
+                let strict = read && direct.as_ref().is_none_or(|d| d.contains(&(phi.value, n)));
+                let zero = |l: &mut Self| if bit { l.s.m.bool(false) } else { l.s.m.i32(0) };
                 // A root parameter's dword joined: made now, as any read of it is (`get`),
                 // rather than left out of the join as a value nothing has.
                 if !self.vals.contains_key(&arg)
@@ -16151,6 +16818,17 @@ impl<'a> Lower<'a> {
                     self.vals.insert(arg, val);
                 }
                 let x = match (self.vals.get(&arg).copied(), bit) {
+                    // A guarded write that kept, in lanes this edge brings to a read, a value
+                    // with no DXIL form (`Lower::kept_lanes`).
+                    (Some(Val::I32(_)), false)
+                        if read
+                            && self.x.refuse_unknown_kept_lanes
+                            && let Some(&why) = unkept.get(&(phi.value, n))
+                            && !(self.never_taken(q, b) || self.dead_on_edge(b, n, phi.reg)) =>
+                    {
+                        retry.push((phi.value, why));
+                        continue 'phi;
+                    }
                     (Some(Val::I32(x)), false) | (Some(Val::Bit(x)), true) => x,
                     // No lane from this edge reads it, or no lane comes
                     // along it at all: any value will do.
@@ -16177,13 +16855,14 @@ impl<'a> Lower<'a> {
                         match self.get(arg) {
                             Ok(Val::I32(x)) => x,
                             Ok(_) => unreachable!("a barycentric is a dword"),
+                            Err(_) if !strict => zero(self),
                             Err(why) => {
                                 retry.push((phi.value, why));
                                 continue 'phi;
                             }
                         }
                     }
-                    (Some(Val::Bit(_)), false) if read => {
+                    (Some(Val::Bit(_)), false) if strict => {
                         retry.push((phi.value, "an SCC joined with SGPR values"));
                         continue 'phi;
                     }
@@ -16202,6 +16881,7 @@ impl<'a> Lower<'a> {
                     {
                         match self.mask_dword(arg) {
                             Ok(x) => x,
+                            Err(_) if !strict => zero(self),
                             Err(why) => {
                                 retry.push((phi.value, why));
                                 continue 'phi;
@@ -16215,11 +16895,11 @@ impl<'a> Lower<'a> {
                     {
                         x
                     }
-                    (Some(Val::Missing(why)), _) if read => {
+                    (Some(Val::Missing(why)), _) if strict => {
                         retry.push((phi.value, why));
                         continue 'phi;
                     }
-                    _ if read => {
+                    _ if strict => {
                         retry.push((phi.value, "a join of mismatched values"));
                         continue 'phi;
                     }
@@ -16302,7 +16982,10 @@ impl<'a> Lower<'a> {
                 let mask = if mesh_number {
                     self.x.st.mask_bits(arg, high.map(|h| h.args[n]))
                 } else {
-                    self.x.st.masks.get(&arg).copied()
+                    // Only lanes taking the edge read what it brings: the mask as simple as
+                    // they allow.
+                    let joined = self.x.st.joined.get(&(b, n, arg));
+                    joined.or(self.x.st.masks.get(&arg)).copied()
                 };
                 let x = match (mask, self.vals.get(&arg)) {
                     (Some(m), _) => self.boolean(m, qb).map_err(|w| unsupported(offset, w))?,
@@ -16947,6 +17630,17 @@ mod tests {
         rsrc2: u32,
         float_mode: Option<u8>,
     ) -> Result<Lowered, crate::ShaderError> {
+        lowered_with(words, rsrc2, float_mode, false)
+    }
+
+    /// [`lowered_in_mode`], refusing reads of kept lanes with no value when `strict`
+    /// ([`Parts::refuse_unknown_kept_lanes`]).
+    fn lowered_with(
+        words: &[u32],
+        rsrc2: u32,
+        float_mode: Option<u8>,
+        strict: bool,
+    ) -> Result<Lowered, crate::ShaderError> {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let native = NativeProgram {
             stage: HwStage::Cs,
@@ -16982,6 +17676,7 @@ mod tests {
             zero_copy_memory: false,
             rect_list: false,
             copy_params: [0; 32],
+            refuse_unknown_kept_lanes: strict,
             view_marks: false,
         })
     }
@@ -17066,6 +17761,7 @@ mod tests {
             zero_copy_memory: false,
             rect_list: false,
             copy_params: [0; 32],
+            refuse_unknown_kept_lanes: false,
             view_marks: false,
         })
     }
@@ -17294,6 +17990,7 @@ mod tests {
             zero_copy_memory: false,
             rect_list: false,
             copy_params: [0; 32],
+            refuse_unknown_kept_lanes: false,
             view_marks: false,
         })
         .unwrap();
@@ -17850,7 +18547,7 @@ mod tests {
         let Err(crate::ShaderError::Unsupported { what, .. }) = lowers(&words, 1 << 7) else {
             panic!("a per-lane loop's mask join translated");
         };
-        assert!(what.contains("lane mask"), "{what}");
+        assert!(what.contains("at a per-lane join that is not an EXEC skip's"), "{what}");
         // Leaving on a uniform condition instead: the mask's number.
         words[5] = 0xBF0A_8207; // s_cmp_lt_u32 s7, 2
         words[6] = 0xBF80_0000; // s_nop 0
@@ -18013,9 +18710,10 @@ mod tests {
         // Tested on the other side, the timestamp reaches the read.
         joins[5] = 0xBF85_0001; // s_cbranch_scc1
         assert!(refusal(&joins).is_some());
-        // The same through a VGPR whose old value a guarded write keeps
-        // (lanes outside it get 0 for a value with no DXIL form, as for any
-        // such write): keeping does not make the join live.
+        // The same through a VGPR whose old value a guarded write keeps: the
+        // lanes outside it are read only where the write is, and an
+        // unguarded write replaces it first, so keeping does not make the
+        // join live.
         let kept = [
             0xF490_0180,
             0,           // s_memtime s[6:7]
@@ -18034,6 +18732,66 @@ mod tests {
             S_ENDPGM,
         ];
         assert_eq!(refusal(&kept), None);
+    }
+
+    #[test]
+    fn lanes_a_guarded_write_keeps_from_a_value_given_up_on_are_not_zero() {
+        let refused = |code: &[u32], strict: bool| match lowered_with(code, 1 << 7, None, strict) {
+            Ok(_) => None,
+            Err(crate::ShaderError::Unsupported { what, .. }) => Some(what),
+            Err(error) => panic!("{error}"),
+        };
+        // Refused either way: the lanes have a value or none is read.
+        let refusal = |code: &[u32]| {
+            let r = refused(code, true);
+            assert_eq!(r, refused(code, false));
+            r
+        };
+        const GIVE_UP: [u32; 2] = [0xD54D_0001, 0x0202_0702]; // v_lerp_u8 v1, v2, v3, 0
+        const ALL: u32 = 0xBEFE_03C1; // s_mov_b32 exec_lo, -1
+        // v1 is given up on in the lanes below 16 and written again in those below 8; a branch
+        // on it reads lanes 8 to 15, which hold the value given up on: the translation takes 0
+        // for them (the known gap of `Lower::get`), and refuses with the switch.
+        let mut code = vec![
+            0x7E02_0285, // v_mov_b32 v1, 5
+            0x7DA8_0090, // v_cmpx_gt_u32 exec, 16, v0
+            GIVE_UP[0],
+            GIVE_UP[1],
+            ALL,
+            0x7DA8_0088, // v_cmpx_gt_u32 exec, 8, v0
+            0x7E02_0282, // v_mov_b32 v1, 2
+            ALL,
+            0x7D84_0280, // v_cmp_eq_u32 vcc, 0, v1
+            0xBF87_0001, // s_cbranch_vccnz +1
+            0xBE83_0380, // s_mov_b32 s3, 0
+            S_ENDPGM,
+        ];
+        assert_eq!(refused(&code, true), Some("v_lerp_u8"));
+        assert_eq!(refused(&code, false), None);
+        // Written again in every lane: nothing given up on is left to read.
+        code[5] = 0xBF80_0000; // s_nop
+        assert_eq!(refusal(&code), None);
+        // Written again under the same guard, so every lane below 16 is: the lanes from 16 hold
+        // the 5 from before (lanes outside both guards were 0).
+        code[4] = 0x4A02_0481; // v_add_nc_u32 v1, 1, v2
+        code[5] = ALL;
+        code[6] = 0xBF80_0000;
+        assert_eq!(refusal(&code), None);
+        // Read under that guard by another write before: only those lanes.
+        let read = [
+            0x7E02_0285, // v_mov_b32 v1, 5
+            0x7DA8_0090, // v_cmpx_gt_u32 exec, 16, v0
+            GIVE_UP[0],
+            GIVE_UP[1],
+            0x4A02_0481, // v_add_nc_u32 v1, 1, v2
+            0x4A08_0281, // v_add_nc_u32 v4, 1, v1
+            ALL,
+            0x7D84_0880, // v_cmp_eq_u32 vcc, 0, v4
+            0xBF87_0001,
+            0xBE83_0380,
+            S_ENDPGM,
+        ];
+        assert_eq!(refusal(&read), None);
     }
 
     #[test]
@@ -18227,6 +18985,40 @@ mod tests {
         ir::build(&code, true, 256).unwrap()
     }
 
+    /// The instruction [`super::def_insts`] finds for each value is the one a scan of the block
+    /// writing it finds (the first in that block to write it).
+    #[test]
+    fn def_insts_finds_what_a_scan_of_the_block_finds() {
+        let p = wave64(&[
+            SAVE_EXEC,
+            CMPX_V0_EQ_0,
+            skip(1),
+            V_LSHLREV_V1_2_V0,
+            RESTORE_EXEC,
+            S_ENDPGM,
+        ]);
+        assert!(p.blocks.len() > 1, "a branch: more than one block");
+        let found = super::def_insts(&p);
+        let mut checked = 0;
+        for (b, block) in p.blocks.iter().enumerate() {
+            for inst in &block.insts {
+                for &(_, v) in &inst.writes {
+                    let first = block
+                        .insts
+                        .iter()
+                        .find(|i| i.writes.iter().any(|w| w.1 == v));
+                    assert!(std::ptr::eq(found[&v], first.unwrap()), "block {b}: {v:?}");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 4, "{checked} values");
+        let insts = p.blocks.iter().flat_map(|b| &b.insts);
+        let written: std::collections::HashSet<_> =
+            insts.flat_map(|i| &i.writes).map(|w| w.1).collect();
+        assert_eq!(found.len(), written.len(), "an instruction for each value");
+    }
+
     /// Lowers a wave64 compute program of `lanes` threads with 512 bytes of
     /// LDS: the barriers it got for narrow host waves.
     fn split_barriers(words: &[u32], lanes: u32, narrow_waves: bool) -> usize {
@@ -18282,6 +19074,7 @@ mod tests {
             zero_copy_memory: false,
             rect_list: false,
             copy_params: [0; 32],
+            refuse_unknown_kept_lanes: false,
             view_marks: false,
         })
         .expect("lower")
@@ -18522,6 +19315,7 @@ mod tests {
                 zero_copy_memory: false,
                 rect_list: false,
                 copy_params: [0; 32],
+                refuse_unknown_kept_lanes: false,
             })
             .unwrap()
         };
@@ -18604,6 +19398,7 @@ mod tests {
             zero_copy_memory: false,
             rect_list: false,
             copy_params: [0; 32],
+            refuse_unknown_kept_lanes: false,
         })
         .expect("the section lowers");
         assert_eq!(
