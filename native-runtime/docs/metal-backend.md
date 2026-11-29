@@ -900,12 +900,23 @@ EXEC, else arms, loops whose lanes leave at different iterations, compares with 
 stores and atomics, in 32- and 64-lane waves (`VICTORY_TEST_GUARD_PROGRAMS`, 40 of each by default). 4,000 of
 them matched the model with this change and on `main`; most translate differently with it.
 
-**Gaps the random programs found, older than this change** (left out of the random programs; not fixed):
-`v_readfirstlane_b32` under a guard with no branch reads the host wave's first thread, not the first lane
-EXEC holds; in a 64-lane wave on 32-lane host waves the upper half reads its own first lane; a lane read
-after a loop whose lanes left at different iterations can miss the lanes still looping (the host does not
-reconverge them first); and VCC read after a loop holds, in a lane that left early, its own last compare,
-not 0.
+**Gaps the random programs found, older than this change**: `v_readfirstlane_b32` under a guard with no
+branch, the upper half of a 64-lane wave's `v_readfirstlane_b32`, a lane read after a loop whose lanes leave at
+different iterations, and VCC read after such a loop. See the next section.
+
+## Lane reads in divergent code (29 November)
+
+The random programs of #20 (`victory-gpu`, `native/guard_tests.rs`) found four gaps older than that change.
+
+**`v_readfirstlane_b32` under a guard with no branch** (fixed). The result is a scalar, so the instruction has
+no guard of its own, and the host's `WaveReadLaneFirst` reads the first thread that runs. Where EXEC was
+narrowed by a branch that is EXEC's first lane. Where it was narrowed without a branch, every thread runs the
+read, so it read the host wave's first thread. Now such a read (`Lower::first_lane`) takes the lowest bit of
+the ballot of its guard and reads that lane with `WaveReadLaneAt`; with no bit set it reads lane 0, as the
+console does with EXEC empty. A read with no guard, or with a guard that has no form, is unchanged, and so are
+lockstep and a waterfall loop's reads. Corpus (31,597 kept containers, against #28's branch): 284 outputs
+changed, every one a program with such a guarded read (214 mesh programs, 70 compute, 33 of those only
+once `ir::keep_lanes_to_end` keeps their lanes past an early exit), and no regression.
 
 ## Where the host's lock goes (`VICTORY_TRACE_LOCK=1`, 29 November)
 

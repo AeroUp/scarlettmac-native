@@ -597,6 +597,29 @@ fn stores_and_atomics_in_a_run_are_only_the_lanes_on() {
     }
 }
 
+/// Lanes 6 and up.
+const ABOVE_5: (CmpOp, Src, u32) = (CmpOp::Lt, Src::K(5), 0);
+
+#[test]
+fn a_first_lane_read_under_a_guard_reads_the_first_lane_on() {
+    let Some(mut g) = Gpu::new() else { return };
+    // No branch: every thread runs the read. Lane 6 is EXEC's first; with no lane on, the
+    // console reads lane 0. Lanes outside the guard read the SGPR after it too. (A 64-lane wave:
+    // `the_upper_half_of_a_wave64_reads_the_waves_first_lane`.)
+    for cmp in [ABOVE_5, (CmpOp::Gt, Src::K(0), 0)] {
+        let p = [
+            Node::If {
+                cmp,
+                skip: false,
+                then: vec![V1_PLUS_1, Node::ReadFirst { src: 1, dst: 2 }],
+                els: None,
+            },
+            Node::ReadFirst { src: 1, dst: 3 },
+        ];
+        g.check(&p, false).unwrap();
+    }
+}
+
 // ---- random programs ----
 
 struct Rng(u64);
@@ -688,11 +711,10 @@ impl Gen {
                 lane: r.below(u64::from(self.lanes)),
                 dst: r.data(),
             },
-            // Only with every lane on, in a 32-lane wave: the fast path reads the first lane of
-            // the host wave (`waveReadLaneFirst`), which is not EXEC's first under a guard with
-            // no branch, nor lane 0 in the upper host wave of a 64-lane one. Gaps of their own,
-            // older than #20's change (`docs/metal-backend.md`).
-            48..=51 if depth == 0 && self.lanes == 32 && self.loops == 0 => Node::ReadFirst {
+            // Under guards with no branch too, where every thread runs the read and EXEC's first
+            // lane is the ballot's. Not in a 64-lane wave: its upper host wave reads its own
+            // first lane (`docs/metal-backend.md`).
+            48..=51 if converged && self.lanes == 32 && self.loops == 0 => Node::ReadFirst {
                 src: r.data(),
                 dst: r.data(),
             },
