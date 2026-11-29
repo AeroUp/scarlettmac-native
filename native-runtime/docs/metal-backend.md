@@ -1085,6 +1085,43 @@ Tests (`cargo test -p victory-metal --lib archive`): `a_file_metal_will_not_load
 existing `a_mesh_pipeline_is_kept_in_the_archive` and `compute_archive_hits_after_flush_across_reloaded_libraries` keep
 the hit paths covered.
 
+### A miss, in Metal's own words (29 November, second pass)
+
+Two back-to-back game runs of this tree (`pipelines_archived=38`/`37`, `pipelines_added=1479`/`1440`)
+agree that the file is not the problem: run 2 opened the 11,598,832 bytes run 1 wrote, and still
+found only 37 own pipelines. Run 2's later writes were 11,039,904 and 11,396,192 bytes, i.e. 1,440
+adds grew the file by nothing — so either the archive already held those pipelines (the entries are
+there and the *lookup* is what fails) or the adds stored nothing. Metal's reason was thrown away:
+the three lookups only asked `if let Ok(..)`, so every failure looked like a miss.
+
+`VICTORY_ARCHIVE_LOG=1` now prints one line per miss, with the kind, the pipeline's own key (the
+translator's hash of its DXIL — the same for the same shaders in any run), whether this run had
+already added it, Metal's text on one line, and the descriptor fields that decide the key:
+
+```
+metal: compute pipeline miss key=2d404c31...cd (added by this run): Unable to find function "main"
+  (compute pipeline) in binary archives. Expected <MTLBinaryKey: 0x...> Key: 56E6D1DE...64
+  Function hash 0000...0000 air-nt E3B0C442...55 air-nt plugin 0000...0000 metal framework
+  | fn=main multiple_of_width=false max_threads=0 indirect=false
+```
+
+Metal's text carries the archive key it computed: the **Function hash**, plus the `air-nt` library,
+the `air-nt plugin` and the `metal framework` components. That is the value to compare between two
+runs, and the rule is short:
+
+- the same pipeline with a **different** Function hash in the second run: the descriptor or the
+  function's metallib differs between runs (a per-run variant, a different stage, a different
+  library) — the pipeline was never the same pipeline.
+- the same Function hash in both: the key is stable and the entry is missing or unusable, which
+  points at the add (or at the file), not at the lookup. The keys are stored raw (32 bytes) in the
+  archive, so the file can be asked directly whether it holds the key a run logged.
+
+Keys are process-independent, measured: two fresh caches built from the same two records, in two
+separate processes, print the same `Function hash` (`106FD271...13`, `56E6D1DE...64`) and the same
+`air-nt plugin` value; only the `<MTLBinaryKey: 0x...>` address differs. Both the compute and the
+render path round-trip with this logging on (a fresh cache: `0 from the archive, 1 added`, then
+`1 from the archive, 0 added`).
+
 **Not verified:** why a game run finds so few of its own pipelines. The offline runs rule out the keying, the writes
 and the loads as far as a warm can exercise them, but a game run is the only place that mixes 1,500 pipelines, mesh and
 render states, and a 300 s lifetime, and it cannot be run here. The line to read first is the one above:
