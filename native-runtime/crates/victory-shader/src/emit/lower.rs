@@ -13495,14 +13495,7 @@ impl<'a> Lower<'a> {
         })
     }
 
-    /// Whether the data form of `v` is the register's number in every lane, so a lane-mask join
-    /// may take its lane's bit of it: not a join of `data_phis` (filled as data in
-    /// [`Lower::fill_phis`]) with an edge no reader takes (not in `live`) that brings a value with
-    /// no DXIL form, for which that join took 0. A lane-mask join reading the data as a number does
-    /// not make it live: a loop whose lanes leave together leaves by a uniform exit with the mask
-    /// its lanes gathered (`structure::converged_loops`), and the header's join of that mask, read
-    /// only so, was 0 on its back edge.
-/// Whether the structure gives the lane-mask join `v` a form of its own ([`Structured::other`])
+    /// Whether the structure gives the lane-mask join `v` a form of its own ([`Structured::other`])
     /// and each edge of it brings a mask the structure tracks or a value with a DXIL form: the form
     /// a join whose data is not made (`data_made`) is read by instead of the number. One level
     /// only: a deeper join of a value with neither can still refuse.
@@ -13515,7 +13508,14 @@ impl<'a> Lower<'a> {
             })
     }
 
-        fn data_made(&self, v: Value, data_phis: &Set<Value>, live: &Set<(Value, usize)>) -> bool {
+    /// Whether the data form of `v` is the register's number in every lane, so a lane-mask join
+    /// may take its lane's bit of it: not a join of `data_phis` (filled as data in
+    /// [`Lower::fill_phis`]) with an edge no reader takes (not in `live`) that brings a value with
+    /// no DXIL form, for which that join took 0. A lane-mask join reading the data as a number does
+    /// not make it live: a loop whose lanes leave together leaves by a uniform exit with the mask
+    /// its lanes gathered (`structure::converged_loops`), and the header's join of that mask, read
+    /// only so, was 0 on its back edge.
+    fn data_made(&self, v: Value, data_phis: &Set<Value>, live: &Set<(Value, usize)>) -> bool {
         let p = self.x.p;
         let mut seen = Set::default();
         let mut todo = vec![v];

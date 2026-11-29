@@ -983,6 +983,11 @@ barriers between the two host waves of one console wave alone (`Lower::pair_barr
   host waves of a threadgroup to make progress while one spins: Metal does not promise that, Apple GPUs do
   it (all the tests below pass, none hangs). The wait is bounded (`PAIR_SPINS`, 2^20 tries): past it a
   thread goes on, so a broken promise gives wrong values, not a hung GPU.
+- One lane waits for its host wave: the first lane of each host wave adds and polls, and the wave's other
+  lanes branch past the spin and meet that lane again after it. That needs the lanes of one host wave to
+  rejoin before the code after the barrier, with the spinning lane's memory order carried to them. Metal
+  promises no ordering between those threads either; Apple GPUs run a simdgroup's lanes together, so they
+  do (the crosslane tests check the values). A second unpromised behaviour, next to forward progress.
 
 Where it runs: after the fast path refuses a program of several console waves for this reason alone, as
 lockstep runs after any refusal for groups of one (so nothing that translates changes). Refused
