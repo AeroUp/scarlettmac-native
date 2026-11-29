@@ -12,7 +12,9 @@
 //! few seconds' pipelines. A file Metal refuses (another GPU or OS) is kept beside it as
 //! `<name>.rejected` (`VICTORY_NO_ARCHIVE_REJECTED=1` deletes it, as runs did before); a write that
 //! fails keeps its pipelines counted for the next one, so neither loses a run's compiles without a
-//! line in the log.
+//! line in the log. A pipeline's file is stamped whenever it is opened, and the folder is pruned of
+//! what no run has opened for a month at start-up, so the keys of shaders a title no longer has do
+//! not pile up beside the ones it does.
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -98,6 +100,23 @@ fn per_pipeline() -> bool {
 
 /// How many archive files a GPU's folder keeps: one per run that wrote one, the newest few.
 const LAYERS: usize = 4;
+
+/// How long a pipeline's own file is kept once no run has opened it, and how many of them the
+/// folder keeps at most. A file is written when its pipeline is compiled and stamped whenever it is
+/// opened ([`touch`]), so a key a title's shaders stopped producing ages out of the folder instead
+/// of being kept for ever: 539 entries one run, 1,179 the next, and every key of every title build
+/// before that still in it.
+const KEYED_KEPT: usize = 1024;
+const KEYED_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// `VICTORY_NO_ARCHIVE_PRUNE=1`: keep every pipeline file, as runs did before they dropped what
+/// they do not use (see [`prune_at_start_up`]).
+fn pruning() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !*OFF.get_or_init(|| {
+        std::env::var_os("VICTORY_NO_ARCHIVE_PRUNE").is_some_and(|v| !v.is_empty() && v != "0")
+    })
+}
 
 /// Whether each run writes its own archive file (`VICTORY_NO_ARCHIVE_LAYERS=1`: the single file
 /// every run rewrote). A run that rewrites the one file writes its own picture of it, taken at
@@ -192,6 +211,10 @@ impl Archive {
         let keyed = per_pipeline().then(|| dir.join(format!("{stem}-pipelines"))).filter(|d| {
             std::fs::create_dir_all(d).map_err(|e| eprintln!("metal: no pipeline archives at {}: {e}", d.display())).is_ok()
         });
+        // What no run has used for [`KEYED_AGE`] is dropped here, before the folder is looked in.
+        if let Some(d) = &keyed {
+            prune_at_start_up(d, pruning());
+        }
         // Every file this GPU's pipelines may be in: the single one runs wrote before layers, and
         // one per run since. Each is looked in; only this run's is written.
         let found: Vec<std::path::PathBuf> = if layers() {
@@ -272,6 +295,7 @@ impl Archive {
         let mut found = Vec::with_capacity(1 + self.layers.len());
         let file = dir.join(format!("{key}.metalarchive"));
         if file.exists() {
+            touch(&file);
             let d = MTLBinaryArchiveDescriptor::new();
             d.setUrl(Some(&url(&file)));
             match dev.newBinaryArchiveWithDescriptor_error(&d) {
@@ -780,6 +804,53 @@ fn prune(written: &std::path::Path) {
     }
 }
 
+/// Drops the pipeline files of `dir` no run has opened for `age`, and all but the `keep` most
+/// recently opened: one `readdir`, no archive is loaded to do it. A pipeline's file is stamped
+/// when it is opened ([`touch`]) and when it is written, so the keys of shaders a title no longer
+/// has are dropped instead of being kept beside the ones it does.
+fn prune_keyed(dir: &std::path::Path, keep: usize, age: Duration) {
+    let now = std::time::SystemTime::now();
+    let mut found: Vec<(std::time::SystemTime, std::path::PathBuf)> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let ours = name.ends_with(".metalarchive") || name.ends_with(".tmp");
+            let when = e.metadata().ok()?.modified().ok()?;
+            ours.then(|| (when, e.path()))
+        })
+        .collect();
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut dropped = 0;
+    for (i, (when, file)) in found.into_iter().enumerate() {
+        let unused = now.duration_since(when).is_ok_and(|idle| idle > age);
+        if (unused || i >= keep) && std::fs::remove_file(&file).is_ok() {
+            dropped += 1;
+        }
+    }
+    if dropped > 0 && logging() {
+        eprintln!("metal: dropped {dropped} pipeline files nothing had used from {}", dir.display());
+    }
+}
+
+/// Drops the pipeline files of this GPU's folder that no run has used, at start-up: what
+/// [`KEYED_AGE`] and [`KEYED_KEPT`] say, unless `VICTORY_NO_ARCHIVE_PRUNE=1` (`pruning`, a
+/// parameter so a test can hold both) keeps every file, as runs did before.
+fn prune_at_start_up(dir: &std::path::Path, pruning: bool) {
+    if pruning {
+        prune_keyed(dir, KEYED_KEPT, KEYED_AGE);
+    }
+}
+
+/// Stamps `file` as used now: its timestamp is what [`prune_keyed`] sorts the folder by.
+fn touch(file: &std::path::Path) {
+    let _ = std::fs::File::options()
+        .append(true)
+        .open(file)
+        .and_then(|f| f.set_modified(std::time::SystemTime::now()));
+}
+
 fn url(p: &std::path::Path) -> Retained<NSURL> {
     NSURL::fileURLWithPath(&NSString::from_str(&p.to_string_lossy()))
 }
@@ -928,17 +999,112 @@ mod tests {
     }
 
     /// A write that fails keeps its pipelines counted, so the next save writes them instead of a
-    /// run's compiles being lost for good.
+    /// run's compiles being lost for good. This is the run's own file, the path
+    /// `VICTORY_NO_ARCHIVE_FIX=1` takes: the switch is read once per process, so the archive is
+    /// built the way it builds it.
     #[test]
     fn a_write_that_fails_keeps_its_pipelines_for_the_next_save() {
         let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
         let dir = tempfile::tempdir().unwrap();
-        let archive = Archive::open_in(&dev, dir.path()).unwrap();
-        archive.added.store(3, Ordering::Relaxed);
+        let run = dev.newBinaryArchiveWithDescriptor_error(&MTLBinaryArchiveDescriptor::new()).unwrap();
+        let list = NSArray::from_retained_slice(&[run.clone()]);
+        let archive = Archive {
+            archive: run,
+            list,
+            path: dir.path().join("pipelines-test.metalarchive"),
+            layers: Vec::new(),
+            keyed: None,
+            added: AtomicU32::new(0),
+            changing: RwLock::new(()),
+        };
+        archive.mesh(&dev, &mesh_descriptor(&dev), "mesh").unwrap();
+        assert_eq!(archive.added.load(Ordering::Relaxed), 1, "the pipeline went in the run's archive");
         // The temporary file is made in the archive's folder: with it gone, nothing can be written.
         std::fs::remove_dir_all(dir.path()).unwrap();
         archive.save();
-        assert_eq!(archive.added.load(Ordering::Relaxed), 3, "the failed write's pipelines stay counted");
+        assert_eq!(archive.added.load(Ordering::Relaxed), 1, "the failed write's pipelines stay counted");
+        // With the folder back, the next save writes what the failed one kept.
+        std::fs::create_dir_all(dir.path()).unwrap();
+        archive.save();
+        assert!(archive.path.exists(), "the next save wrote the file");
+        assert_eq!(archive.added.load(Ordering::Relaxed), 0, "and nothing is left counted");
+    }
+
+    /// A pipeline whose own file cannot be written is still made for this run, and the next write
+    /// of it lands: what a failed write costs is a compile, not the pipeline.
+    #[test]
+    fn a_pipeline_whose_file_cannot_be_written_is_written_by_the_next_one() {
+        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let archive = Archive::open_in(&dev, dir.path()).unwrap();
+        let files = archive.keyed.clone().expect("one file a pipeline");
+        // The folder goes: the pipeline compiles, and there is nowhere to write it.
+        std::fs::remove_dir_all(&files).unwrap();
+        archive.mesh(&dev, &mesh_descriptor(&dev), "mesh").unwrap();
+        assert!(!files.join("mesh.metalarchive").exists(), "the write that failed left nothing");
+        // The next write of the same pipeline puts it there, and a later run finds it.
+        std::fs::create_dir_all(&files).unwrap();
+        archive.mesh(&dev, &mesh_descriptor(&dev), "mesh").unwrap();
+        assert!(files.join("mesh.metalarchive").exists(), "the next write kept the pipeline");
+        let next = Archive::open_in(&dev, dir.path()).unwrap();
+        assert!(next.archived_mesh(&dev, &mesh_descriptor(&dev), "mesh").is_ok());
+    }
+
+    /// The keys a title's old shaders made are the files nothing opens any more: one pass over the
+    /// folder at start-up takes them out, and leaves what is in use.
+    #[test]
+    fn pipeline_files_nothing_uses_are_dropped_at_start_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, days_unused: u64| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, b"x").unwrap();
+            let then = std::time::SystemTime::now() - Duration::from_secs(days_unused * 24 * 60 * 60);
+            std::fs::File::options().write(true).open(&p).unwrap().set_modified(then).unwrap();
+            p
+        };
+        let stale = file("0123456789abcdef0123456789abcdef.metalarchive", 40);
+        let used = file("fedcba9876543210fedcba9876543210.metalarchive", 1);
+        let killed = file("00112233445566778899aabbccddeeff.tmp", 40);
+        prune_keyed(dir.path(), KEYED_KEPT, KEYED_AGE);
+        assert!(!stale.exists(), "a key nothing has opened for a month is dropped");
+        assert!(used.exists(), "one opened yesterday is kept");
+        assert!(!killed.exists(), "and a write that was killed half way, too");
+    }
+
+    /// However old they are, the folder keeps only the newest `keep` files, so a cache that grew
+    /// past its cap does not stay past it.
+    #[test]
+    fn the_pipeline_folder_keeps_the_newest_files_only() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..5u64 {
+            let p = dir.path().join(format!("{i}.metalarchive"));
+            std::fs::write(&p, b"x").unwrap();
+            let when = std::time::SystemTime::now() - Duration::from_secs(10_000 - i);
+            std::fs::File::options().write(true).open(&p).unwrap().set_modified(when).unwrap();
+        }
+        prune_keyed(dir.path(), 2, KEYED_AGE);
+        let mut left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        let newest = vec!["3.metalarchive".to_owned(), "4.metalarchive".to_owned()];
+        assert_eq!(left, newest, "the two newest are kept");
+    }
+
+    /// `VICTORY_NO_ARCHIVE_PRUNE=1` keeps them: the folder stays as it was, a file of every key it
+    /// ever wrote (`pruning` is read once per process, so the switch is a parameter here).
+    #[test]
+    fn the_prune_switch_keeps_every_pipeline_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale = dir.path().join("0123456789abcdef0123456789abcdef.metalarchive");
+        std::fs::write(&stale, b"x").unwrap();
+        let then = std::time::SystemTime::now() - Duration::from_secs(400 * 24 * 60 * 60);
+        std::fs::File::options().write(true).open(&stale).unwrap().set_modified(then).unwrap();
+        prune_at_start_up(dir.path(), false);
+        assert!(stale.exists(), "the switch keeps a file a year unused");
+        prune_at_start_up(dir.path(), true);
+        assert!(!stale.exists(), "and the prune drops it");
     }
 
     /// A compute pipeline is found by a reloaded archive too, whatever URL its library came from.
