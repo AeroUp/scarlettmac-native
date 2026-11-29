@@ -1898,6 +1898,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
                 mips,
                 slices,
                 format,
+                cube,
             } => {
                 let Some(Res::Texture(tex)) = resources.get(&resource) else {
                     // An evicted texture: made again at the next submission, which writes this
@@ -1924,16 +1925,21 @@ impl<B: GraphicsBackend> NativeHost<B> {
                     (Some((first, count)), Some(format)) if count > 0 => {
                         let (dropped, host_mips) = self.dropped.borrow().get(&resource).copied().unwrap_or((0, 0));
                         let mips = super::textures::host_mip_range(first as usize, count as usize, dropped, host_mips);
-                        let v = self.backend.create_texture_view(
-                            tex,
-                            &ViewDesc {
-                                format,
-                                mips,
-                                slices: slices.map_or((0, usize::MAX), |(first, count)| {
-                                    (first as usize, count as usize)
-                                }),
-                            },
-                        )?;
+                        let desc = ViewDesc {
+                            format,
+                            mips,
+                            slices: slices.map_or((0, usize::MAX), |(first, count)| (first as usize, count as usize)),
+                            cube,
+                        };
+                        // A cube view the texture cannot give (not square slices in sixes) shows
+                        // the slices as they are, as every cube view did before.
+                        let v = match self.backend.create_texture_view(tex, &desc) {
+                            Err(e) if cube => {
+                                tracing::debug!(error = %e, "a cube view the texture cannot give; its slices are shown");
+                                self.backend.create_texture_view(tex, &ViewDesc { cube: false, ..desc })?
+                            }
+                            v => v?,
+                        };
                         self.backend.write_texture(&heap.heap, index, &v, 0.0);
                     }
                     _ => self.backend.write_texture(&heap.heap, index, tex, 0.0),

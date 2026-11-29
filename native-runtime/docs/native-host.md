@@ -1945,6 +1945,16 @@ copies per new byte in the last 12 s, until macOS ran out of memory (#301). Two 
 #### Texture views over 2D arrays
 
 Object and placed `TEXTURE2DARRAY` SRVs select the requested mip levels and array slices.
+`TEXTURECUBE` and `TEXTURECUBEARRAY` SRVs are cube views on the host (`ViewDesc::cube`, a Metal
+`TypeCube` or `TypeCubeArray` view of the 2D array): six faces from slice 0, or six for each cube
+from the view's first face. They used to bind the array itself, and a shader sampling a cube by
+direction then read the first face whatever the direction (measured on an M3 Pro:
+`cube_view_tests` in `victory-metal` reads `[10, 10, 10, 10, 10, 10]` from a 2D array whose six
+faces are 10 to 60 along +x -x +y -y +z -z, and the faces through a cube view). A Series S world
+binds about 150 cube views and 18 cube array views a second through tables (`VICTORY_TRACE_SAMPLED`,
+`view_and_texture_dimensions` 9 and 10 over 2D arrays); what they hold, reflections or lighting
+probes, is not traced. A cube view of slices that are not square or not in sixes is refused by
+Metal and the host shows the slices as before.
 UAVs select one mip and the requested slices. Level 0 and slice 0 of the Metal view refer to
 the first mip and slice in the descriptor. A count of `UINT_MAX` includes the remaining mips
 or slices from that starting index. The host refuses an array view with an empty range.
