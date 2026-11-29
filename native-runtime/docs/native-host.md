@@ -3493,6 +3493,18 @@ time from 67.7 s to 3.5 s). The baseline run (`runs/20261128-002735-VML2vP`, set
 the kernel figure is what page faults and residency look like, and none of the runs above has it
 as large.
 
+## What a world frame's texture reads are (29 November, `VICTORY_TRACE_TEX_SYNC`)
+
+A world frame on main `8d57c02` read about 385 MiB of texture memory whole (the frame line's `tex_mb`), always just over `SCAN_BUDGET`, with the player standing still. Run `20261129-191728-PhSrrJ` (Series S, windowed, `VICTORY_TRACE_FRAME=1 VICTORY_TRACE_TEX_SYNC=1 VICTORY_TRACE_LOCK=1`) split it. Over the last three 64-present world windows (frames 3442 to 3615, about 400 MiB a frame):
+
+- `scanner` 23.4-23.7 GiB a window (some 92%), `first` 0.8-1.2 GiB, `probe` about 1 GiB, `partial` 1-2 MiB, `other` and `copy-back` none.
+- 97.5% of the bytes read were changed (not what the host texture held). Host writers (`streamed`) wrote 4 MiB a window, reads of memory another copy also covers (`dup`) 4-8 MiB, and no read overlapped a range GPU work the host tracks wrote in title memory (`gpu_overlap` 0). The scanner's backlog was 4 to 7 textures.
+- The top five textures were over half the bytes (13.4 of 25.1 GiB): 3840x2160 B8G8R8A8 (DXGI 87) render targets of 32 MiB, single mip, tiled, one with unordered access, earlier a 2048x2048 R16G16B16A16_FLOAT target. Each was read 1 to 1.7 times a frame in every frame of the window (streak about 64), and each of its last eight reads found different bytes. No other host copy lies over their memory.
+
+So it is neither a host feedback loop (copy-back, a GPU-written copy over the same memory), nor aliases, nor partial pages, nor key churn. These are render targets the host never saw a draw, clear, copy or unordered-access view write (`gpu_written` would stop their reads), whose title memory nonetheless changes every frame. Either the title or a GPU path the host does not track writes them (a raw global store through the page table, an unordered access view a shader indexes from the heap, a pixel shader's unordered access, or a draw that was dropped, which `trace_bump` leaves out of `DREW`). The next step is `VICTORY_WATCH_TITLE=d647b0000,2000000` with `VICTORY_TRACE_TARGETS=1` to see whether their draws are dropped and which dispatch views cover them.
+
+The same run's `apply_ms` (median 156 ms in the world) was 96 ms of texture bookkeeping under the lock (`keep_named` 55 ms, of which nearly all is `NativeHost::resources_named` reading every table span of every draw with a `mach_vm_read_overwrite` and decoding each record, and `sync_jobs_bounded` 37 ms) and 57 ms of uploads (`sync_apply`, mostly those 4K targets). `keep_named` runs at every submission once any copy was given up and not made again (`names_wanted`, `any_evicted`).
+
 ## Zero-count dispatches, draws and buffer blits
 
 D3D12 treats zero-sized dispatches (`Dispatch`, `DispatchX` with thread counts), draws with zero
