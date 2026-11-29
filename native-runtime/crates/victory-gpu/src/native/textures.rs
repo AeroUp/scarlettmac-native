@@ -3497,8 +3497,21 @@ pub const DEFAULT_TEXTURE_BUDGET: u64 = 2048 << 20;
 /// Bytes of decoded host texture copies to allow: `VICTORY_METAL_TEXTURE_BUDGET_MB` MiB, else
 /// [`DEFAULT_TEXTURE_BUDGET`]. `0` (or anything not a number) turns the budget off.
 pub fn texture_budget(var: Option<&str>) -> u64 {
+    texture_budget_on(var, 0)
+}
+
+/// [`texture_budget`] on a Mac whose [`suggested_texture_budget`] is `suggested`: unset, the
+/// larger of [`DEFAULT_TEXTURE_BUDGET`] and that figure. The title's shaders index its descriptor
+/// heaps themselves, so a copy the budget gives up while a heap entry shows it is read as
+/// transparent black until a table names it again. In a Series S world on a Mac with a 28,753 MiB
+/// Metal working set (30 November, `VICTORY_TRACE_SAMPLED`), the 2 GiB budget left the heaps that
+/// heap-indexing work bound with cleared entries for about 43,500 given-up textures, because the
+/// copies the GPU writes held about 2,000 of the 2,048 MiB. With no budget the copies came to
+/// 10,064 MiB (7,908 MiB sampled), under that Mac's 13,789 MiB figure, and no entry was cleared by
+/// the budget. A Mac whose working set leaves less keeps the 2 GiB.
+pub fn texture_budget_on(var: Option<&str>, suggested: u64) -> u64 {
     match var.map(str::trim) {
-        None | Some("") => DEFAULT_TEXTURE_BUDGET,
+        None | Some("") => DEFAULT_TEXTURE_BUDGET.max(suggested),
         Some(v) => v.parse::<u64>().map_or(0, |mb| mb << 20),
     }
 }

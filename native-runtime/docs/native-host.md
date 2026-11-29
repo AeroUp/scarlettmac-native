@@ -1472,7 +1472,7 @@ title released the texture. Nothing bounded their total: on a 16 GB M4, Series S
 about 13,000 copies during the first load after the menus while the footprint grew about 7.6 GB,
 and Metal then failed ordinary command buffers with `kIOGPUCommandBufferCallbackErrorOutOfMemory`.
 
-* **The budget.** A small decoded pool, 512 MiB by default (`DEFAULT_TEXTURE_BUDGET`), because a
+* **The budget.** A small decoded pool, 2 GiB by default (`DEFAULT_TEXTURE_BUDGET`; see below for a Mac with more room), because a
   texture Metal can address is sampled straight from title memory and holds none (the next
   subsection): the target is a total footprint near the console's (8 GB on a Series S), and the
   decoded copies are hundreds of MiB, not the title's memory.
@@ -1483,6 +1483,21 @@ and Metal then failed ordinary command buffers with `kIOGPUCommandBufferCallback
   host's own allocations and the app, at least 1536 MiB (`MIN_TEXTURE_BUDGET`); it is an upper
   bound, not the target. On the 18 GB M3 Pro the Series S runs of 27 November were on that is
   2453 MiB (working set 13,639, title 7,776). A copy counts its size in title memory.
+  **Unset, the budget is the larger of 2 GiB and that figure** (`texture_budget_on`, 30
+  November). The title's shaders index its descriptor heaps themselves, and a copy the budget gives
+  up while a heap entry shows it reads as transparent black ("What may go" below). In a Series S
+  world on a Mac with a 28,753 MiB working set, the 2 GiB budget was held by the copies the GPU
+  writes (about 2,000 MiB of render targets, depth and unordered-access textures), so the copies
+  filled from title memory were given up almost as soon as they were made: the heaps that
+  heap-indexing work bound (5,600 to 7,500 draws and dispatches a second) had cleared entries for
+  about 43,500 given-up textures at any time, and 100,519 copies were given up while an entry
+  showed them over the run (`VICTORY_TRACE_SAMPLED`, `VICTORY_TRACE_TEXTURE_SYNC`). With no budget
+  the copies came to 10,064 MiB (7,908 MiB of BC mip chains and other copies filled from title
+  memory), the heaps showed about 28,900 textures with none cleared by the budget, the footprint
+  was 20.4 GB against 14.9 GB, and world frames were as slow as before (median 800 against
+  756 ms). That Mac's figure is 13,789 MiB, which the world's copies fit under. A Mac whose
+  figure is under 2 GiB (16 GB, Series S) keeps 2 GiB and the trade; `VICTORY_METAL_TEXTURE_BUDGET_MB=2048`
+  restores the fixed budget anywhere.
 * **When a copy is made.** A descriptor write realized a copy immediately (`glue::mirror`), and a
   world's heaps name every texture the title's streamer has resident, far more than a frame draws
   with: in the run of 27 November 22:23 the live copies were 5.4 GB against the 3 GB budget while

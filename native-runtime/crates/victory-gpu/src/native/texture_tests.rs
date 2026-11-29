@@ -2678,6 +2678,30 @@ fn the_texture_budget_is_2_gib_unless_set() {
     assert_eq!(suggested_texture_budget(12124 * MIB, 13824 * MIB), MIN_TEXTURE_BUDGET);
 }
 
+/// Unset, the budget is the Mac's suggested figure when that is more than 2 GiB: a copy the budget
+/// gives up while a bindless heap shows it reads as transparent black, so a Mac with room keeps
+/// them. A set value, and a Mac with less room, are as before.
+#[test]
+fn an_unset_budget_takes_the_room_the_mac_has() {
+    use crate::native::textures::{DEFAULT_TEXTURE_BUDGET, suggested_texture_budget, texture_budget_on};
+    const MIB: u64 = 1 << 20;
+    // The Series S runs of 30 November: a 28,753 MiB working set, 7,776 MiB of title memory. The
+    // world's copies came to 10,064 MiB with no budget.
+    let roomy = suggested_texture_budget(28753 * MIB, 7776 * MIB);
+    assert_eq!(roomy, 13788 * MIB, "about the 13,789 MiB the run logged from its exact working set");
+    assert_eq!(texture_budget_on(None, roomy), roomy, "the room the Mac has");
+    assert!(texture_budget_on(None, roomy) > 10064 * MIB, "the world's copies fit");
+    assert_eq!(texture_budget_on(Some(" "), roomy), roomy);
+    // The 16 GB M4 and the 18 GB M3 Pro of the earlier runs: about 2 GiB as before.
+    let small = suggested_texture_budget(12124 * MIB, 7776 * MIB);
+    assert_eq!(texture_budget_on(None, small), DEFAULT_TEXTURE_BUDGET);
+    let m3 = suggested_texture_budget(13639 * MIB, 7776 * MIB);
+    assert_eq!(texture_budget_on(None, m3), 2453 * MIB);
+    // Set: what it says, whatever the Mac.
+    assert_eq!(texture_budget_on(Some("2048"), roomy), 2048 * MIB);
+    assert_eq!(texture_budget_on(Some("0"), roomy), 0, "0: no budget");
+}
+
 /// Idle give-up is off unless `VICTORY_TEXTURE_IDLE_FRAMES` sets it to a number of frames.
 #[test]
 fn texture_idle_eviction_is_off_unless_set() {
