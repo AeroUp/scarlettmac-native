@@ -49,7 +49,9 @@ fn main() {
     // A translation that panics is a line of the sweep, not a message for each on stderr.
     std::panic::set_hook(Box::new(|_| {}));
     // The native host's options (`victory-gpu`, `native::shaders::translate`).
-    let options = Options { wave32_host: true, zero_copy_memory: true, ..Default::default() };
+    // `VICTORY_REFUSE_SPLIT_VOTES=1` as the host reads it (`Options::refuse_split_votes`).
+    let refuse_split_votes = std::env::var("VICTORY_REFUSE_SPLIT_VOTES").is_ok_and(|v| v.trim() == "1");
+    let options = Options { wave32_host: true, zero_copy_memory: true, refuse_split_votes, ..Default::default() };
     let lines = sweep(dir, names, jobs, Duration::from_secs(limit), show, move |c| translate_with(c, options));
     let mut text = String::new();
     let mut counts = std::collections::BTreeMap::new();

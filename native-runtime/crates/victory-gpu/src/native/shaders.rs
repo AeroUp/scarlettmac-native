@@ -26,6 +26,7 @@ pub fn options() -> Options {
         wave32_host: true,
         zero_copy_memory: true,
         refuse_unknown_kept_lanes: refuse_unknown_kept_lanes(),
+        refuse_split_votes: refuse_split_votes(),
         ..Options::default()
     }
 }
@@ -38,6 +39,14 @@ fn refuse_unknown_kept_lanes() -> bool {
     *ON.get_or_init(|| {
         std::env::var("VICTORY_REFUSE_UNKNOWN_KEPT_LANES").is_ok_and(|v| v.trim() == "1")
     })
+}
+
+/// `VICTORY_REFUSE_SPLIT_VOTES=1`: refuse programs whose whole wave votes need the exchange in
+/// divergent code and that lockstep then refuses, instead of taking their votes per lane
+/// ([`Options::refuse_split_votes`]). Unset or anything else: off.
+fn refuse_split_votes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_REFUSE_SPLIT_VOTES").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// A console shader container as DXIL for the native host.

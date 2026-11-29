@@ -548,6 +548,14 @@ pub struct Options {
     /// "Lanes a guarded write keeps"). The native host sets it under
     /// `VICTORY_REFUSE_UNKNOWN_KEPT_LANES=1`.
     pub refuse_unknown_kept_lanes: bool,
+    /// Refuses a program whose wave votes, taken whole, need the exchange between the host waves
+    /// of a wave64 console wave in divergent code, when lockstep then refuses it for a reason of
+    /// its own (a pair barrier in a loop or past the budget), instead of translating it again
+    /// with each vote the lane's own bit ([`per_lane_after`]), which is wrong where a vote's
+    /// lanes disagree. Off by default: that fallback is what `main` does for these programs (18
+    /// of the kept store, 14 bound in the world runs; docs/metal-backend.md, "Wave votes as
+    /// branches"). The native host sets it under `VICTORY_REFUSE_SPLIT_VOTES=1`.
+    pub refuse_split_votes: bool,
     /// A compute program for dispatches that give thread counts, not group counts (the console's
     /// `DispatchX` with thread dimensions): the last group in a dimension is partial. The host
     /// runs whole groups, rounded up, and passes the counts ([`DISPATCH_THREADS`]); every thread
@@ -737,11 +745,12 @@ pub fn translate_with(container: &[u8], options: Options) -> Result<HostShader, 
         // descriptor the lowering cannot take on a uniform branch yet) keeps the votes the lane's
         // own bit, as before: wrong where a vote's lanes disagree and the outvoted ones' values
         // are read. The exchange of a wave64 vote in divergent code stays refused (or runs in
-        // lockstep), and so does a program lockstep then refuses for a reason of its own (a
-        // pair barrier in a loop or past the budget): per lane, its votes would need no exchange
-        // and run wrong ([`per_lane_after`]). Counted in docs/metal-backend.md, "Wave votes as
-        // branches".
-        (r, exchange) if per_lane_after(&r, exchange) && st.as_ref().is_ok_and(|s| !s.votes.is_empty()) => {
+        // lockstep). A program lockstep then refuses for a reason of its own (a pair barrier in a
+        // loop or past the budget) keeps the fallback unless `refuse_split_votes`
+        // ([`per_lane_after`]). Counted in docs/metal-backend.md, "Wave votes as branches".
+        (r, exchange)
+            if per_lane_after(&r, exchange, &options) && st.as_ref().is_ok_and(|s| !s.votes.is_empty()) =>
+        {
             let st = structure::per_lane(&p);
             translate_structured(&c, &native, &p, st.as_ref(), options).0
         }
@@ -750,12 +759,14 @@ pub fn translate_with(container: &[u8], options: Options) -> Result<HostShader, 
 }
 
 /// Whether a program translated with its wave votes taken whole, refused as `r`, is translated
-/// again with each vote the lane's own bit ([`translate_with`]): refused, but neither for the
-/// exchange of a wave64 cross-lane operation in divergent code ([`DIVERGENT_EXCHANGE`]) nor by
-/// lockstep after that refusal (`exchange`, [`emit_with_exchange`]).
-pub fn per_lane_after(r: &Result<HostShader, ShaderError>, exchange: bool) -> bool {
+/// again with each vote the lane's own bit ([`translate_with`]): refused, but not for the exchange
+/// of a wave64 cross-lane operation in divergent code ([`DIVERGENT_EXCHANGE`]). With
+/// [`Options::refuse_split_votes`], also not by lockstep after that refusal (`exchange`,
+/// [`emit_with_exchange`]); by default such a program keeps the fallback, as on `main` (a known
+/// gap: wrong where a vote's lanes disagree).
+pub fn per_lane_after(r: &Result<HostShader, ShaderError>, exchange: bool, options: &Options) -> bool {
     matches!(r, Err(ShaderError::Unsupported { what, .. }) if *what != lower::DIVERGENT_EXCHANGE)
-        && !exchange
+        && !(exchange && options.refuse_split_votes)
 }
 
 /// [`translate_with`] from the structurisation on, with whether the fast path refused it for the

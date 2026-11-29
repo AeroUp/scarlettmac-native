@@ -486,20 +486,31 @@ impl Wave<'_> {
 struct Gpu {
     t: Title<Metal>,
     f: Fixture,
+    options: victory_shader::emit::Options,
 }
 
 impl Gpu {
     fn new() -> Option<Gpu> {
         let t = title()?;
         let f = Fixture::new(&t);
-        Some(Gpu { t, f })
+        Some(Gpu { t, f, options: shaders::options() })
+    }
+
+    /// [`Gpu::new`] with `VICTORY_REFUSE_SPLIT_VOTES` on ([`Options::refuse_split_votes`]): votes
+    /// that need the exchange stay whole, or the program is refused.
+    ///
+    /// [`Options::refuse_split_votes`]: victory_shader::emit::Options::refuse_split_votes
+    fn strict() -> Option<Gpu> {
+        let mut g = Gpu::new()?;
+        g.options.refuse_split_votes = true;
+        Some(g)
     }
 
     /// `nodes` run on the GPU as one group of `threads`: the words of `dst` the program wrote
     /// (by byte offset), or why the translation refused it.
     fn run(&mut self, nodes: &[Node], threads: u32, wave64: bool) -> Result<BTreeMap<u32, u32>, String> {
         let words = assemble(nodes, threads, wave64);
-        let cs = try_translate_wave(&words, 5, 0, threads, wave64, shaders::options())
+        let cs = try_translate_wave(&words, 5, 0, threads, wave64, self.options)
             .map_err(|e| e.to_string())?;
         self.f.put(DST, &[CANARY; WORDS]);
         self.f.put(DST + ATOMIC as usize, &[0u32]);
@@ -726,7 +737,10 @@ fn programs() -> u64 {
 
 #[test]
 fn random_programs_match_the_console() {
-    let Some(mut g) = Gpu::new() else { return };
+    // With the switch: by default a program lockstep refuses after its votes' exchange keeps them
+    // per lane (`a_vote_lockstep_refuses_keeps_its_votes_per_lane_by_default`), which the model
+    // does not follow where a vote's lanes disagree.
+    let Some(mut g) = Gpu::strict() else { return };
     let mut refused: BTreeMap<String, u32> = BTreeMap::new();
     let mut ran = 0;
     for seed in 0..programs() {
@@ -748,16 +762,13 @@ fn random_programs_match_the_console() {
     assert!(ran as u64 * 4 >= programs() * 3, "most translate: {refused:?}");
 }
 
-#[test]
-fn a_vote_lockstep_refuses_in_a_group_of_waves_is_not_taken_per_lane() {
-    // The smallest program the random generator found: in a group of several console waves, a
-    // loop whose lanes leave apart, then a vote (`vccnz`: lanes from 59 hold the compare, so
-    // the first console wave skips the body) whose body holds another vote. Taken whole, the
-    // votes need the exchange in divergent code, lockstep then refuses the program (a pair
-    // barrier in the loop), and the fallback took the votes as each lane's own bit: lanes 0 to
-    // 58 ran the body, and v4 was twice the console's. Refused or right, never that.
-    let Some(mut g) = Gpu::new() else { return };
-    let p = [
+/// The smallest program the random generator found of the class `VICTORY_REFUSE_SPLIT_VOTES`
+/// refuses: in a group of several console waves, a loop whose lanes leave apart, then a vote
+/// (`vccnz`: lanes from 59 hold the compare, so the first console wave skips the body) whose body
+/// holds another vote. Taken whole, the votes need the exchange in divergent code, and lockstep
+/// then refuses the program (a pair barrier in the loop).
+fn split_vote_program() -> [Node; 2] {
+    [
         Node::Loop { k: 0, add: 3, body: vec![] },
         Node::Vote {
             cmp: (CmpOp::Lt, Src::L(58), 0),
@@ -767,10 +778,30 @@ fn a_vote_lockstep_refuses_in_a_group_of_waves_is_not_taken_per_lane() {
                 Node::Vote { cmp: (CmpOp::Lt, Src::L(67), 0), how: Vote::SccAny, body: vec![Node::Store(1, 1)] },
             ],
         },
-    ];
+    ]
+}
+
+#[test]
+fn a_vote_lockstep_refuses_in_a_group_of_waves_is_not_taken_per_lane() {
+    // With the switch it is refused or right. Before it, the fallback took the votes as each
+    // lane's own bit even so: lanes 0 to 58 ran the body, and v4 was twice the console's.
+    let Some(mut g) = Gpu::strict() else { return };
+    let p = split_vote_program();
     for threads in [96, 128] {
         if let Err(why) = g.check(&p, threads, true) {
             assert!(why.contains("pair barrier") || why.contains("in a loop of a group"), "{threads}: {why}");
         }
     }
+}
+
+#[test]
+fn a_vote_lockstep_refuses_keeps_its_votes_per_lane_by_default() {
+    // By default it translates as on `main`, each vote the lane's own bit: the known gap, wrong
+    // where a vote's lanes disagree. Here lane 0 of the first console wave runs the body the
+    // console skips, so its v4 is v6 + v6.
+    let Some(mut g) = Gpu::new() else { return };
+    let p = split_vote_program();
+    let got = g.run(&p, 96, true).expect("translated with per-lane votes");
+    let v6 = first(6, 0);
+    assert_eq!(got[&(FINAL + 3 * 4 * 96)], v6.wrapping_add(v6));
 }

@@ -1136,10 +1136,13 @@ joins, descriptors or masks the lowering does not take behind a uniform branch y
 block its branch does not dominate. A wave64 vote that needs the exchange in divergent code is refused
 (`DIVERGENT_EXCHANGE`) or runs in lockstep (groups of one console wave; the cross-lane work's lockstep for
 groups of several takes these too). When lockstep then refuses it for a reason of its own (a pair barrier in
-a loop or past the budget), it stays refused: the fallback is only for a fast path refused for another reason
-than the exchange (`emit::per_lane_after`, `emit_with_exchange`). Before, the votes went per lane there and
-needed no exchange: a group of several console waves with a loop and a `vccnz` vote ran the vote's body in
-lanes the console skips (`vote_tests::a_vote_lockstep_refuses_in_a_group_of_waves_is_not_taken_per_lane`).
+a loop or past the budget), the votes go per lane by default, as on `main`: per lane they need no exchange, so
+the program translates, wrong where a vote's lanes disagree (a known gap; 18 programs of the kept store, 14
+bound in the world runs). `VICTORY_REFUSE_SPLIT_VOTES=1` (`Options::refuse_split_votes`) refuses them instead
+(`emit::per_lane_after`, `emit_with_exchange`). Found by the random programs: a group of several console waves
+with a loop and a `vccnz` vote ran the vote's body in lanes the console skips
+(`vote_tests::a_vote_lockstep_refuses_in_a_group_of_waves_is_not_taken_per_lane`, with the switch;
+`a_vote_lockstep_refuses_keeps_its_votes_per_lane_by_default`).
 
 Measured (kept corpus, 31,597 containers, `-j 3`, `origin/main` against the branch; bound = among the 3,188
 hashes the world runs' logs bind):
