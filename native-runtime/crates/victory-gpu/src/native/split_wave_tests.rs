@@ -1344,15 +1344,20 @@ fn a_mask_swapped_into_a_pair_by_64_bit_xors_in_a_32_lane_wave_is_that_mask_at_a
     let mut w = swapped_mask(0x8988_0008).to_vec(); // s_xor_b64 s[8:9], s[8:9], s[0:1]
     w.push(S_ENDPGM);
     assert_eq!(refusal32(&w), None);
-    // Look-alike: a third XOR with another pair is no swap; `s8` is the mask XORed with data.
+    // Look-alike: a third XOR with `s[2:3]` instead of `s[0:1]`. `s8` started as a copy of `s2`
+    // and `s[2:3]` is never written, so `s8 = (s2 ^ mask) ^ s2` is the mask again. Since the
+    // EXEC-skip join takes the arm's value (the console wave runs the arm), it translates and
+    // must give the same lanes as the swap.
     let mut other = swapped_mask(0x8988_0208).to_vec(); // s_xor_b64 s[8:9], s[8:9], s[2:3]
     other.push(S_ENDPGM);
-    let why = refusal32(&other);
-    assert!(why.as_ref().is_some_and(|r| r.contains("at a join of several edges")), "{why:?}");
+    assert_eq!(refusal32(&other), None);
     let got = run32(&w, 0);
     if got.is_empty() {
         return;
     }
+    assert_eq!(got[..10], [1; 10]);
+    assert_eq!(got[10..], [0; 22]);
+    let got = run32(&other, 0);
     assert_eq!(got[..10], [1; 10]);
     assert_eq!(got[10..], [0; 22]);
 }
