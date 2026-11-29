@@ -1145,3 +1145,55 @@ and the loads as far as a warm can exercise them, but a game run is the only pla
 render states, and a 300 s lifetime, and it cannot be run here. The line to read first is the one above:
 `metal: pipeline archive ... not loaded` — if a run prints it, its archive is being thrown away every run (kept as
 `.rejected` since this change) and the reason is in the brackets.
+
+### One archive file per pipeline (29 November, fourth pass)
+
+A game run's own log settled what earlier passes could only guess at. The run-wide archive, followed save by save
+(`VICTORY_ARCHIVE_LOG=1`, 300 s of a world run):
+
+| pipelines added so far | the file it wrote | bytes an entry |
+|---|---|---|
+| 1 | 46,144 | 46,144 |
+| 40 | 1,602,672 | 40,067 |
+| 539 | 66,420,704 | 123,230 |
+| 690 | 40,691,040 | 58,973 |
+| 1,179 | 4,424,544 | 3,753 |
+| 1,193 | 8,724,016 | 7,313 |
+
+The archive grows to 66 MB with its pipelines' compiled bodies and then loses them: the same in-memory archive, minutes
+later, serializes to 4.4 MB for the same 1,179 entries. Bodies gone, keys kept. Every save of the run overwrites its
+own file, so the last, bodiless snapshot is the one the next run loads — and the next run compiles those pipelines
+again. Measured with the game's own file: a quiet process on a copy of it (`victory translate --cache --pipelines`)
+served **18 of the 837** pipelines a warm had to compile from the same containers. An entry added *earlier in the same
+run* misses as well (`... (added by this run): Unable to find function "main" ... in binary archives`), so the loss is
+in Metal's archive while the process runs, not in the file format, the key or the load.
+
+What drives it is Metal's archiver, whose packs also fail on their own in these runs (`metal: pipeline archive not
+written (Failed to generate machO:error: cannot pack '…/com.apple.gpuarchiver/…': cannot write '…/com.apple.MTLCompilerService//default-….metallib': expecting 'fragment' stage in pipeline no. '133')`),
+and each failed pack is followed by a smaller file: the compiled bodies live in that staging folder while the archive is
+in memory, and what it no longer has cannot be written.
+
+So each pipeline now goes in a file of its own, `…/metal/pipelines-<gpu>-pipelines/<key>.metalarchive`, written right
+after its add (a fresh one-entry archive, serialized to a temporary name and renamed). Nothing else shares the pack, the
+file is never rewritten, and a body written at compile time cannot be lost by a later save. A lookup opens that one file
+and offers it to Metal with `FailOnBinaryArchiveMiss`; the run-wide files of earlier runs are still looked in behind it,
+so a cache made before this change keeps serving what it can. `VICTORY_NO_ARCHIVE_FIX=1` restores the run-wide file,
+its 5 s saves and its 4-file retention. There is no save thread and no pruning in the new path: a file is written once,
+when its pipeline is compiled.
+
+Measured with the real binary on a copy of a cache, no title running: a warm that had 855 pipelines to compile wrote
+847 files (`archive 8 pipelines from the archive, 847 added to it`, 45.8 s, 288 MB), and the next warm of the same
+folder served **all 855 from those files, 0 added**, in 0.6 s — opening one file per pipeline costs less than half a
+millisecond (the run-wide file it replaces served 855 in 1.2 s). 288 MB for 847 pipelines is 340 KB each, comparable
+with the 4 × 66 MB the old path kept for the same GPU.
+
+Test: `archive::tests::a_pipeline_survives_a_run_that_is_killed_before_it_saves` — a run adds a pipeline, is killed
+before any save, and the next run's archive must serve it; it fails with `VICTORY_NO_ARCHIVE_FIX=1` (nothing is on disk
+until the run's next 5 s save).
+
+**Not verified:** that a game run's pipelines now survive the next run. The loss is in Metal's archive under that run's
+own load (11 GB of title memory, 1,200 pipelines, minutes), which this machine cannot reproduce offline; what is proven
+here is that the loss happens, and that what is written at the moment of the add is not subject to it. The two runs
+after this change are the test. Read `metal: pipeline archive <gpu> held N bytes in M files, N pipeline files in
+<folder>` (the folder's count is what the next run can serve from) and then `pipelines_archived` against
+`pipelines_added`.
