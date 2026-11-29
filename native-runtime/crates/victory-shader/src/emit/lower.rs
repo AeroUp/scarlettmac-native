@@ -3103,21 +3103,35 @@ impl<'a> Lower<'a> {
             }
         };
         let pair_hi = if high { Some(v) } else { self.pair_high(lo) };
-        let m = self
+        let known = self
             .x
             .st
             .mask_bits(lo, pair_hi)
-            .or_else(|| self.x.st.masks.get(&lo).copied())
-            .ok_or(LANE_MASK)?;
+            .or_else(|| self.x.st.masks.get(&lo).copied());
         // `Atom::Quad` evaluates to `true` as an EXEC derivative shortcut (`atom`), not the
         // mask's quad-expanded bits: route any `s_wqm`-derived mask through `mask_number`.
-        let has_quad = self
-            .x
-            .st
-            .bools
-            .support(m)
-            .iter()
-            .any(|a| matches!(a, Atom::Quad(_)));
+        let has_quad = known.is_some_and(|m| {
+            self.x.st.bools.support(m).iter().any(|a| matches!(a, Atom::Quad(_)))
+        });
+        // A mask the console compiler spilled to a VGPR lane and read back (`v_writelane_b32` of
+        // VCC, then `v_readlane_b32`) is written by a vector instruction, so neither a ballot of
+        // its own lanes nor a scalar operation gives its number. It holds the mask it was filled
+        // with on every path (`mask_value`), and its number is that mask's.
+        let read_lane = self
+            .def_inst(lo)
+            .is_some_and(|i| i.name() == "v_readlane_b32");
+        if (known.is_none() || !self.x.st.active.contains(&lo) && read_lane)
+            && !has_quad
+            && !self.ballots.contains_key(&lo)
+            && let Some((source, hi)) = self.mask_source(lo, &mut Vec::new())
+            && source != lo
+        {
+            let at = if hi { self.pair_high(source).ok_or(LANE_MASK)? } else { source };
+            let word = self.mask_dword(at)?;
+            self.half_ballots.insert(v, word);
+            return Ok(word);
+        }
+        let m = known.ok_or(LANE_MASK)?;
         if (!self.x.st.active.contains(&lo) || has_quad) && !self.ballots.contains_key(&lo) {
             let xy = self.mask_number(lo)?;
             self.ballots.insert(lo, xy);
@@ -15705,31 +15719,51 @@ impl<'a> Lower<'a> {
 
     /// The lane mask dword `v` holds, and whether it is a wave64 mask pair's high dword: a mask
     /// value, a copy of one, or a `v_readlane_b32` of a constant lane that `v_writelane_b32`
-    /// filled with a mask's dword on every path (`spilled_word`). The console's compiler swaps
+    /// filled with a mask's dword on every path (`spilled_value`). The console's compiler swaps
     /// registers around a region by spilling VCC to VGPR lanes and reading it back; the joins
     /// after it hold that mask on each edge, though the copies that bring it differ.
     fn mask_word(&self, v: Value, seen: &mut Vec<Value>) -> Option<(Bool, bool)> {
+        let (m, high) = self.mask_value(v, seen)?;
+        Some((*self.x.st.masks.get(&m)?, high))
+    }
+
+    /// [`Self::mask_word`] as the mask's own value (its low dword), which numbers it as the
+    /// ballot of its lanes (`mask_dword`).
+    fn mask_value(&self, v: Value, seen: &mut Vec<Value>) -> Option<(Value, bool)> {
         let st = self.x.st;
-        if let Some(&m) = st.masks.get(&v) {
-            return Some((m, false));
+        if st.masks.contains_key(&v) {
+            return Some((v, false));
         }
         if let Some(&lo) = st.highs.get(&v)
-            && let Some(&m) = st.masks.get(&lo)
+            && st.masks.contains_key(&lo)
         {
-            return Some((m, true));
+            return Some((lo, true));
         }
+        self.mask_source(v, seen)
+    }
+
+    /// Whether two mask values are one mask: the same bits, though their registers differ (a
+    /// copy of a mask on one edge of a join, the mask itself on the other).
+    fn same_mask(&self, a: (Value, bool), b: (Value, bool)) -> bool {
+        a.1 == b.1 && self.x.st.masks.get(&a.0) == self.x.st.masks.get(&b.0)
+    }
+
+    /// The mask `v` is a copy, join or spill-and-restore of, looking past `v`'s own bits: what
+    /// `v` holds is that mask's, on every path.
+    fn mask_source(&self, v: Value, seen: &mut Vec<Value>) -> Option<(Value, bool)> {
         if seen.contains(&v) {
             return None;
         }
         seen.push(v);
+        let st = self.x.st;
         if let Some(&s) = st.restored.get(&v) {
-            return self.mask_word(s, seen);
+            return self.mask_value(s, seen);
         }
         if let Some(&(b, i)) = self.phi_at.get(&v) {
             let mut found = None;
             for &a in &self.x.p.blocks[b].phis[i].args {
-                let w = self.mask_word(a, seen)?;
-                if found.is_some_and(|f| f != w) {
+                let w = self.mask_value(a, seen)?;
+                if found.is_some_and(|f| !self.same_mask(f, w)) {
                     return None;
                 }
                 found = Some(w);
@@ -15738,7 +15772,7 @@ impl<'a> Lower<'a> {
         }
         let inst = self.def_inst(v)?;
         if let Some(c) = crate::structure::copied(inst, v, |x| self.def_inst(x)) {
-            return self.mask_word(c, seen);
+            return self.mask_value(c, seen);
         }
         let Fields::Valu(w) = &inst.fields else { return None };
         if inst.name() == "v_readlane_b32"
@@ -15746,14 +15780,14 @@ impl<'a> Lower<'a> {
             && let Some(lane) = crate::resource::lane_of(at)
             && let Some(x) = inst.read(Reg::V(reg))
         {
-            return self.spilled_word(x, lane, seen);
+            return self.spilled_value(x, lane, seen);
         }
         None
     }
 
-    /// What `v_writelane_b32` puts in lane `lane` of `v` on every path, as a mask dword: the
+    /// What `v_writelane_b32` puts in lane `lane` of `v` on every path, as a mask value: the
     /// mask its source register holds, and whether that register is a pair's high dword.
-    fn spilled_word(&self, v: Value, lane: u32, seen: &mut Vec<Value>) -> Option<(Bool, bool)> {
+    fn spilled_value(&self, v: Value, lane: u32, seen: &mut Vec<Value>) -> Option<(Value, bool)> {
         if seen.contains(&v) {
             return None;
         }
@@ -15761,8 +15795,8 @@ impl<'a> Lower<'a> {
         if let Some(&(b, i)) = self.phi_at.get(&v) {
             let mut found = None;
             for &a in &self.x.p.blocks[b].phis[i].args {
-                let w = self.spilled_word(a, lane, seen)?;
-                if found.is_some_and(|f| f != w) {
+                let w = self.spilled_value(a, lane, seen)?;
+                if found.is_some_and(|f| !self.same_mask(f, w)) {
                     return None;
                 }
                 found = Some(w);
@@ -15778,13 +15812,13 @@ impl<'a> Lower<'a> {
             return None;
         }
         if crate::resource::lane_of(*at)? != lane {
-            return self.spilled_word(inst.read(Reg::V(reg))?, lane, seen);
+            return self.spilled_value(inst.read(Reg::V(reg))?, lane, seen);
         }
         let Operand::Scalar { code, .. } = *value else { return None };
         if code == NULL {
             return None;
         }
-        self.mask_word(inst.read(Reg::S(code))?, seen)
+        self.mask_value(inst.read(Reg::S(code))?, seen)
     }
 
     /// The constant `v` holds, `env` giving phi values: moves of constants.

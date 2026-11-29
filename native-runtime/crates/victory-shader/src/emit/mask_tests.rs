@@ -1153,3 +1153,59 @@ fn a_mask_joins_number_left_unmade_is_not_read_from_the_cache() {
         "{r:?}"
     );
 }
+
+/// A lane mask the console compiler spilled to a VGPR lane and read back (`v_writelane_b32` of
+/// `vcc_lo`, then `v_readlane_b32` of that lane) is written by a vector instruction, so no ballot
+/// of its own lanes (it was written where EXEC left lanes out) and no scalar operation gives its
+/// number. It holds the mask it was filled with on every path, so its number is that mask's:
+/// `vcc_lo`, whose ballot where the compare writes it is `0xffff_ffff`. Refused as "a lane mask
+/// holding lanes elsewhere read as data: not written by a scalar ALU instruction" before.
+#[test]
+fn a_mask_spilled_to_a_vgpr_lane_and_read_back_is_the_mask_it_was_filled_with() {
+    const BODY: &[u32] = &[
+        0x7D88_00A8, // v_cmp_gt_u32 vcc, 40, v0 (lanes 0..39)
+        0xBE86_047E, // s_mov_b64 s[6:7], exec
+        0xBE88_04FF,
+        0x000F_FFFF, // s_mov_b64 s[8:9], 0xfffff (lanes 20..31 leave)
+        0x87FE_087E, // s_and_b64 exec, exec, s[8:9]
+        0xD761_0005,
+        0x0201_0E6A, // v_writelane_b32 v5, vcc_lo, 7
+        0xD760_0014,
+        0x0201_0F05, // v_readlane_b32 s20, v5, 7
+        0xBEFE_0406, // s_mov_b64 exec, s[6:7]
+        0x7E04_0214, // v_mov_b32 v2, s20 (read as data)
+    ];
+    for host32 in [false, true] {
+        let r = lowered(BODY, 64, host32);
+        assert!(r.is_ok(), "{host32}: {:?}", r.err());
+    }
+}
+
+/// The same spill with a different value on each arm of a branch: the lane holds one or the
+/// other, so no mask is known and the read stays refused.
+#[test]
+fn a_lane_spilled_with_a_different_value_each_arm_stays_refused() {
+    const BODY: &[u32] = &[
+        0x7D88_00A8, // v_cmp_gt_u32 vcc, 40, v0
+        0xBE86_036A, // s_mov_b32 s6, vcc_lo
+        0xBEFE_03FF,
+        0x000F_FFFF, // s_mov_b32 exec_lo, 0xfffff
+        0xBE82_03FF,
+        0x0000_1234, // s_mov_b32 s2, 0x1234 (data)
+        0xBE84_246A, // s_and_saveexec_b64 s[4:5], vcc
+        0xBF88_0003, // s_cbranch_execz L1
+        0xD761_0005,
+        0x0201_0E6A, // v_writelane_b32 v5, vcc_lo, 7
+        0xBF82_0002, // s_branch L2
+        0xD761_0005,
+        0x0201_0E02, // L1: v_writelane_b32 v5, s2, 7
+        0xBEFE_0404, // L2: s_mov_b64 exec, s[4:5]
+        0xD760_0014,
+        0x0201_0F05, // v_readlane_b32 s20, v5, 7
+        0x7E04_0214, // v_mov_b32 v2, s20 (read as data)
+    ];
+    for host32 in [false, true] {
+        let r = lowered(BODY, 64, host32);
+        assert!(r.is_err(), "{host32}: {:?}", r.ok().map(|_| ()));
+    }
+}
