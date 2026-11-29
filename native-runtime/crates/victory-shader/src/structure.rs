@@ -4,9 +4,11 @@
 //! Lane masks (EXEC, compare and carry results, the SGPRs they are saved
 //! in) become per-lane booleans ([`Bools`]). A branch on a wave-wide test of
 //! a mask (`s_cbranch_execz`, `vccz`, SCC of a mask operation) becomes a
-//! branch on the lane's own bit: compiled code only skips work that lanes
-//! outside the mask would not change, or tests a value that is the same in
-//! every lane, so either way each lane can decide alone. A path-sensitive
+//! branch on the lane's own bit where that is the console's: an EXEC test
+//! (lanes outside EXEC change nothing), or a mask whose bit is the same in
+//! every lane EXEC runs. Any other (a wave vote, `if (WaveActiveAnyTrue(c))`,
+//! whose body runs in lanes outside `c` too) tests the console wave's whole
+//! mask, the same in all its lanes ([`Lanes::votes`]). A path-sensitive
 //! pass then proves, for each vector instruction, that EXEC holds in every
 //! lane that reaches it; what it cannot prove stays as the instruction's
 //! guard, a per-lane `if` around it.
@@ -47,7 +49,8 @@ pub enum Atom {
     /// The lane's bit of the compare or carry result in this VALU-written
     /// value, before EXEC masking.
     Lane(Value),
-    /// An SCC value, the same in every lane.
+    /// An SCC value, the same in every lane. A key of [`Structured::votes`] (an SCC, or the low
+    /// dword of VCC) is a wave vote taken where its branch is.
     Uniform(Value),
     /// A lane mask joined at a block entry, by its low dword's phi.
     Phi(Value),
@@ -374,6 +377,30 @@ impl Bools {
         r
     }
 
+    /// `b` with every atom whose variable `keep` does not hold existentially quantified: the
+    /// values of the kept atoms for which some lane meets `b`.
+    fn exists(&mut self, b: Bool, keep: &[bool], memo: &mut Map<Bool, Bool>) -> Bool {
+        if self.overflow {
+            return Bool::FALSE;
+        }
+        let (v, lo, hi) = self.nodes[b.0 as usize];
+        if v == TERMINAL {
+            return b;
+        }
+        if let Some(&r) = memo.get(&b) {
+            return r;
+        }
+        let lo = self.exists(lo, keep, memo);
+        let hi = self.exists(hi, keep, memo);
+        let r = if keep.get(v as usize).copied().unwrap_or(false) {
+            self.mk(v, lo, hi)
+        } else {
+            self.or(lo, hi)
+        };
+        memo.insert(b, r);
+        r
+    }
+
     /// `b` with every variable in `values` (sorted by variable) replaced by
     /// its value. Nothing below a node testing a later variable than the
     /// last of them changes.
@@ -476,6 +503,22 @@ pub struct Structured {
     pub discards: Map<(usize, usize), Bool>,
     /// Made by [`lockstep`]: the lowering runs the console wave's one PC in every lane.
     pub lockstep: bool,
+    /// Wave votes taken as branches ([`Lanes::votes`]), by the value of their uniform atom (the
+    /// SCC a branch tests, or VCC's low dword).
+    pub votes: Map<Value, Vote>,
+}
+
+/// A wave vote a branch tests whole ([`Structured::votes`]): whether some lane of the console
+/// wave that reaches the branch has `lane` (or, with `none`, that no lane has it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Vote {
+    /// The branch's block.
+    pub block: usize,
+    /// The lane's own bit of the mask: of VCC, or of a mask operation's result (SCC: it is not
+    /// 0), or where a compare for equality (`s_cmp_eq`) finds the lane's bits differ.
+    pub lane: Bool,
+    /// The vote is 1 where no lane has `lane` (`s_cmp_eq`: SCC is 1 where all are equal).
+    pub none: bool,
 }
 
 /// Whether every atom of `m` is uniform or the join of `v` itself: a mask the structurisation
@@ -519,6 +562,14 @@ pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
     structure_as(program, true, false)
 }
 
+/// [`structure`] with every branch on a lane mask's bit kept the lane's own, wave votes too
+/// ([`Lanes::votes`]): for a program whose stage has no ballot of the console's wave (mesh).
+pub fn per_lane(program: &Program) -> Result<Structured, ShaderError> {
+    let mut l = Lanes::new(program)?;
+    l.no_votes = true;
+    structure_with(l, true)
+}
+
 /// The per-lane form with a pixel's discarded lanes taken out of the live
 /// mask, as the console does: wrong for derivatives after a discard, but
 /// what a program needs whose discarded lanes would read values no
@@ -538,6 +589,10 @@ pub fn lockstep(program: &Program) -> Result<Structured, ShaderError> {
 fn structure_as(program: &Program, helpers: bool, lockstep: bool) -> Result<Structured, ShaderError> {
     let mut l = Lanes::new(program)?;
     l.lockstep = lockstep;
+    structure_with(l, helpers)
+}
+
+fn structure_with(mut l: Lanes, helpers: bool) -> Result<Structured, ShaderError> {
     if !helpers {
         l.kills.clear();
     }
@@ -546,7 +601,12 @@ fn structure_as(program: &Program, helpers: bool, lockstep: bool) -> Result<Stru
         let cond = l.paths()?;
         let wrong = l.wrong_joins(&cond);
         if wrong.is_empty() {
-            return l.finish(&execs, kill_lanes, &cond);
+            // Lockstep tests every mask whole already.
+            let votes = if l.lockstep || l.no_votes { Vec::new() } else { l.votes(&cond, &execs) };
+            if votes.is_empty() {
+                return l.finish(&execs, kill_lanes, &cond);
+            }
+            l.wide.extend(votes);
         }
         l.unresolved.extend(wrong);
         l.reset();
@@ -627,6 +687,41 @@ struct Lanes<'a> {
     kills: HashSet<(usize, usize)>,
     /// [`lockstep`]: SCC of a mask operation is a wave-wide test, not the lane's bit.
     lockstep: bool,
+    /// Blocks whose branch on a lane mask ([`Lanes::votes`]) tests the console wave's whole mask.
+    wide: Set<usize>,
+    /// [`per_lane`]: no branch is made a test of the whole mask.
+    no_votes: bool,
+    /// Per block: its branch tests the lane's own bit of a mask (VCC, or SCC of a mask
+    /// operation).
+    lane_test: Vec<bool>,
+    /// See [`Structured::votes`].
+    votes: Map<Value, Vote>,
+    /// Immediate dominators (`usize::MAX` for an unreachable block).
+    idom: Vec<usize>,
+}
+
+/// The values a wave's lanes may hold differently ([`Lanes::divergence`]): the vector inputs
+/// (lane ids, attributes) and what is made from them; what reads or writes other lanes (DPP,
+/// `v_mbcnt`, `v_writelane`, swizzles, permutes, interpolation) or returns from an atomic; a join
+/// of vector values from different edges where a branch whose lanes may part meets again; a value
+/// from a loop lanes leave at different trips ([`Divergence::left_loop`]). Not a scalar, nor a
+/// load at an address the same in every lane. This is the console compiler's own divergence
+/// analysis, by which it branches on VCC or SCC alone where a condition is uniform.
+struct Divergence {
+    apart: Set<Value>,
+    /// Per block, the headers of the loops it is in.
+    of: Vec<Vec<usize>>,
+    /// Loops a branch whose lanes may part leaves.
+    per_lane: Set<usize>,
+}
+
+impl Divergence {
+    /// Whether value `v` comes from a loop that block `b` is not in and that lanes leave at
+    /// different trips: each lane holds the value of its own last trip.
+    fn left_loop(&self, l: &Lanes, v: Value, b: usize) -> bool {
+        let Some(&(d, _)) = l.defs.get(&v).or(l.phis.get(&v)) else { return false };
+        self.of[d].iter().any(|h| !self.of[b].contains(h) && self.per_lane.contains(h))
+    }
 }
 
 /// A mask join taken as `value` in every lane that reaches `block`: each
@@ -694,7 +789,13 @@ impl<'a> Lanes<'a> {
             restored_const: Map::default(),
             kills: HashSet::new(),
             lockstep: false,
+            wide: Set::default(),
+            no_votes: false,
+            lane_test: vec![false; blocks.len()],
+            votes: Map::default(),
+            idom: Vec::new(),
         };
+        l.idom = crate::ir::idoms(blocks, &l.order, &l.index);
         for block in blocks {
             if let Exit::Branch { taken, not_taken } = block.exit
                 && let Some(last) = block.insts.last()
@@ -783,6 +884,8 @@ impl<'a> Lanes<'a> {
         self.first.fill(Bool::FALSE);
         self.when.fill(None);
         self.active.clear();
+        self.lane_test.fill(false);
+        self.votes.clear();
     }
 
     /// Lane masks, branch conditions and forward-edge knowledge, block by
@@ -891,14 +994,16 @@ impl<'a> Lanes<'a> {
             if let Exit::Branch { taken, not_taken } = p.blocks[b].exit
                 && let Some(last) = p.blocks[b].insts.last()
             {
-                let mut w = self.branch(last);
+                let mut w = self.branch(b, last);
                 // A discard's "no lane is left" exit: no lane takes it (the
                 // live mask keeps every lane, see `kills`).
                 if self.discard_def(last).is_some_and(|d| self.kills.contains(&d)) {
                     if self.kill_exit(taken) {
                         w = Bool::FALSE;
+                        self.lane_test[b] = false;
                     } else if self.kill_exit(not_taken) {
                         w = Bool::TRUE;
+                        self.lane_test[b] = false;
                     }
                 }
                 self.when[b] = Some(w);
@@ -1121,6 +1226,7 @@ impl<'a> Lanes<'a> {
             guards,
             reach: cond.to_vec(),
             lockstep: self.lockstep,
+            votes: self.votes,
         })
     }
 
@@ -2214,18 +2320,29 @@ impl<'a> Lanes<'a> {
         false
     }
 
-    /// The per-lane condition under which a block's closing branch is taken.
-    fn branch(&mut self, inst: &Inst) -> Bool {
+    /// The per-lane condition under which block `b`'s closing branch `inst` is taken.
+    fn branch(&mut self, b: usize, inst: &Inst) -> Bool {
         let exec = self.exec(inst);
         match inst.name() {
             "s_cbranch_execz" => self.b.not(exec),
             "s_cbranch_execnz" => exec,
             n @ ("s_cbranch_vccz" | "s_cbranch_vccnz") => {
-                let vcc = match self.key(|r| inst.read(r), VCC) {
-                    Some(k) => self.mask(k).0,
+                let any = match self.key(|r| inst.read(r), VCC) {
+                    // The console's test: VCC is not 0, in some lane of the wave.
+                    Some((lo, hi)) if self.wide.contains(&b) => {
+                        let vcc = self.mask((lo, hi)).0;
+                        let lane = self.b.and(vcc, exec);
+                        self.votes.insert(lo, Vote { block: b, lane, none: false });
+                        let born = self.born(lo).max(self.born(hi));
+                        self.b.atom(Atom::Uniform(lo), born)
+                    }
+                    Some(k) => {
+                        self.lane_test[b] = true;
+                        let vcc = self.mask(k).0;
+                        self.b.and(vcc, exec)
+                    }
                     None => Bool::FALSE,
                 };
-                let any = self.b.and(vcc, exec);
                 if n.ends_with("nz") {
                     any
                 } else {
@@ -2237,8 +2354,16 @@ impl<'a> Lanes<'a> {
                     return Bool::FALSE;
                 };
                 let set = match self.scc_lane.get(&scc) {
-                    Some(&m) if !self.lockstep => m,
-                    _ => {
+                    Some(&m) if !self.lockstep && !self.wide.contains(&b) => {
+                        self.lane_test[b] = true;
+                        m
+                    }
+                    lane => {
+                        if let Some(&m) = lane.filter(|_| !self.lockstep) {
+                            let none = self.equality(scc);
+                            let lane = if none { self.b.not(m) } else { m };
+                            self.votes.insert(scc, Vote { block: b, lane, none });
+                        }
                         let born = self.born(scc);
                         self.b.atom(Atom::Uniform(scc), born)
                     }
@@ -2249,6 +2374,516 @@ impl<'a> Lanes<'a> {
                     self.b.not(set)
                 }
             }
+        }
+    }
+
+    /// Whether SCC value `scc` is a compare for equality of masks (`s_cmp_eq`, `s_cmpk_eq`): 1
+    /// where every lane's bits are equal, not where some lane's bit is set.
+    fn equality(&self, scc: Value) -> bool {
+        self.defs.get(&scc).is_some_and(|&(b, i)| {
+            let name = self.p.blocks[b].insts[i].name();
+            name.starts_with("s_cmp_eq") || name.starts_with("s_cmpk_eq")
+        })
+    }
+
+    /// Blocks whose branch on the lane's own bit of a mask (`s_cbranch_vccz`/`vccnz`, or SCC of
+    /// a mask operation) is not the console's: the console's wave branches whole on the mask's
+    /// number (VCC is 0, some bit of the result is set), and here the lanes it runs (on in EXEC,
+    /// reaching the branch) may disagree. That is a wave vote (`if (WaveActiveAnyTrue(c))`),
+    /// whose lanes outside `c` run the body too; the lane's own bit gave them the other side.
+    /// Such a branch is made a test of the whole mask ([`Atom::Uniform`]). Kept per lane: a test
+    /// whose bit is a function of atoms the same in all those lanes (an SCC, a compare of values
+    /// no lane has its own of, [`Divergence`]: the compiler's branch on a uniform condition), or
+    /// of EXEC itself (SCC of `s_and_saveexec`), where they all agree.
+    fn votes(&mut self, cond: &[Bool], execs: &Execs) -> Vec<usize> {
+        if !self.lane_test.contains(&true) {
+            return Vec::new();
+        }
+        let pd = self.post_dominators();
+        let d = self.divergence(&pd);
+        let mut found = Vec::new();
+        for (b, &reach) in cond.iter().enumerate() {
+            let Some(w) = self.when[b].filter(|_| self.lane_test[b]) else { continue };
+            let exec = self.exec_out(b).unwrap_or(Bool::TRUE);
+            let known = self.b.and(reach, exec);
+            let mut keep = vec![false; self.b.atoms.len()];
+            let mut vars = self.b.vars(known);
+            vars.extend(self.b.vars(w));
+            let mut fresh = Map::default();
+            for v in vars {
+                keep[v as usize] = match self.b.atoms[v as usize] {
+                    Atom::Uniform(_) => true,
+                    Atom::Lane(c) => {
+                        !d.apart.contains(&c)
+                            && !d.left_loop(self, c, b)
+                            && self.fresh(c, known, cond, execs, &mut fresh, 0)
+                    }
+                    _ => false,
+                };
+            }
+            let set = self.b.and(known, w);
+            let nw = self.b.not(w);
+            let clear = self.b.and(known, nw);
+            let mut memo = Map::default();
+            let set = self.b.exists(set, &keep, &mut memo);
+            let clear = self.b.exists(clear, &keep, &mut memo);
+            // Some values of the uniform atoms leave lanes on either side: a vote, unless the
+            // lanes it sends the other way would change nothing on the console's side.
+            if self.b.and(set, clear) != Bool::FALSE && !self.idle_skip(b, w, known, execs, &pd) {
+                found.push(b);
+            }
+        }
+        found
+    }
+
+    /// Whether every lane of `known` holds what the vector instructions making `v` (a value
+    /// [`Divergence`] finds alike) wrote, not an older value of the register: each ran in all
+    /// lanes reaching it, or in all of `known`.
+    fn fresh(
+        &mut self,
+        v: Value,
+        known: Bool,
+        cond: &[Bool],
+        execs: &Execs,
+        seen: &mut Map<Value, bool>,
+        depth: u32,
+    ) -> bool {
+        if let Some(&f) = seen.get(&v) {
+            return f;
+        }
+        // A join: its edges' values were checked where they were made.
+        let Some(&(b, i)) = self.defs.get(&v) else { return true };
+        if depth > 32 {
+            return false;
+        }
+        seen.insert(v, true);
+        let p = self.p;
+        let inst = &p.blocks[b].insts[i];
+        let scalar = matches!(inst.fields, Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. });
+        let mut f = scalar
+            || match execs[b][i] {
+                Some(e) => self.b.implies(cond[b], e) || self.b.implies(known, e),
+                None => false,
+            };
+        if f {
+            for &(r, x) in &inst.reads {
+                if matches!(r, Reg::V(_)) && !self.fresh(x, known, cond, execs, seen, depth + 1) {
+                    f = false;
+                    break;
+                }
+            }
+        }
+        seen.insert(v, f);
+        f
+    }
+
+    /// Post-dominators, as bitsets over the blocks (a virtual exit after every end).
+    fn post_dominators(&self) -> Vec<Vec<u64>> {
+        let p = self.p;
+        let n = p.blocks.len();
+        let succ = |b: usize| p.blocks[b].exit.successors();
+        let words = n.div_ceil(64);
+        let mut pdom: Vec<Vec<u64>> = (0..n)
+            .map(|b| {
+                let mut v = vec![if succ(b).is_empty() { 0 } else { u64::MAX }; words];
+                v[b / 64] |= 1 << (b % 64);
+                v
+            })
+            .collect();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for b in (0..n).rev() {
+                let s = succ(b);
+                if s.is_empty() {
+                    continue;
+                }
+                let mut v = vec![u64::MAX; words];
+                for t in s {
+                    for (w, x) in v.iter_mut().zip(&pdom[t]) {
+                        *w &= x;
+                    }
+                }
+                v[b / 64] |= 1 << (b % 64);
+                if v != pdom[b] {
+                    pdom[b] = v;
+                    changed = true;
+                }
+            }
+        }
+        pdom
+    }
+
+    /// Whether branch `q` (taken where `w`) only skips work its lanes outside the vote would not
+    /// change on the console, so each lane may decide alone: the console's skip of an
+    /// if-converted region (it runs the whole region where some lane needs it, and each lane
+    /// keeps its old value by a select on the condition), or of a region that narrows EXEC to
+    /// the vote first. The lanes the console sends into the region against their own bit
+    /// (`known` lanes outside the vote) must store nothing there (EXEC off at every store,
+    /// export, atomic or LDS write), and leave every register read after it as it was (each
+    /// value joined where the region ends is, in those lanes, the one the other edge brings: a
+    /// write with EXEC off in them, or `v_cndmask_b32` choosing the old value); the other side
+    /// must be the join itself, and no loop may lead back to the branch. What these lanes' EXEC
+    /// and selects test is known only where it is made of values from before the region.
+    fn idle_skip(&mut self, q: usize, w: Bool, known: Bool, execs: &Execs, pdom: &[Vec<u64>]) -> bool {
+        let p = self.p;
+        let n = p.blocks.len();
+        let Exit::Branch { taken, not_taken } = p.blocks[q].exit else { return false };
+        let Some(last) = p.blocks[q].insts.last() else { return false };
+        // The side the console takes where some lane is in the vote, and the lanes going there
+        // by their own bit. A compare for equality (`s_cmp_eq`) votes for its other side: SCC
+        // is 1 only where every lane's bit is.
+        let all = last.read(Reg::Scc).is_some_and(|v| self.equality(v));
+        let to_taken = match last.name() {
+            "s_cbranch_vccnz" => true,
+            "s_cbranch_vccz" => false,
+            "s_cbranch_scc1" => !all,
+            _ => all,
+        };
+        let (body, other) = if to_taken { (taken, not_taken) } else { (not_taken, taken) };
+        let vote = if to_taken { w } else { self.b.not(w) };
+        let nv = self.b.not(vote);
+        let clear = self.b.and(known, nv);
+        let bit = |v: &[u64], b: usize| v[b / 64] >> (b % 64) & 1 == 1;
+        // The other side is the join, and the body's region is the blocks from it up to there.
+        if !bit(&pdom[q], other) {
+            return false;
+        }
+        let mut region = vec![false; n];
+        let mut stack = vec![body];
+        while let Some(b) = stack.pop() {
+            if b == q {
+                return false;
+            }
+            if region[b] || bit(&pdom[q], b) {
+                continue;
+            }
+            region[b] = true;
+            stack.extend(p.blocks[b].exit.successors());
+        }
+        let limit = self.index[q];
+        let early = |l: &Self, b: Bool| l.b.vars(b).iter().all(|&v| l.b.born[v as usize] <= limit);
+        // EXEC (or a select's mask) is off in every lane of `clear`.
+        let off = |l: &mut Self, e: Bool| early(l, e) && l.b.and(e, clear) == Bool::FALSE;
+        for (b, block) in p.blocks.iter().enumerate().filter(|&(b, _)| region[b]) {
+            for (i, inst) in block.insts.iter().enumerate() {
+                let name = inst.name();
+                let effect = matches!(inst.fields, Fields::Exp { .. })
+                    || name.contains("store")
+                    || name.contains("atomic")
+                    || name.starts_with("s_sendmsg")
+                    || name == "s_barrier"
+                    || matches!(inst.fields, Fields::Ds { .. })
+                        && !(name.starts_with("ds_read")
+                            || name.starts_with("ds_swizzle")
+                            || name.contains("permute"));
+                if effect && !execs[b][i].is_some_and(|e| off(self, e)) {
+                    return false;
+                }
+            }
+        }
+        // Values read anywhere.
+        let mut used: Set<Value> = Set::default();
+        for block in &p.blocks {
+            used.extend(block.phis.iter().flat_map(|f| f.args.iter().copied()));
+            used.extend(block.insts.iter().flat_map(|i| i.reads.iter().map(|r| r.1)));
+        }
+        for (j, block) in p.blocks.iter().enumerate() {
+            if region[j] || !block.preds.iter().any(|&x| region[x]) {
+                continue;
+            }
+            for phi in &block.phis {
+                if !used.contains(&phi.value) {
+                    continue;
+                }
+                let mut skip = None;
+                for (k, &x) in block.preds.iter().enumerate() {
+                    if !region[x] {
+                        if skip.is_some_and(|s| s != phi.args[k]) {
+                            return false;
+                        }
+                        skip = Some(phi.args[k]);
+                    }
+                }
+                let Some(s) = skip else { return false };
+                for (k, &x) in block.preds.iter().enumerate() {
+                    let r = phi.args[k];
+                    if !region[x] || r == s {
+                        continue;
+                    }
+                    let same = match phi.reg {
+                        Reg::V(_) => self.kept(r, s, &region, execs, &off, 0),
+                        Reg::S(c) if c == EXEC || c == EXEC + 1 => {
+                            // EXEC as the region leaves it and as the branch had it.
+                            match (self.exec_out(x), self.exec_out(q)) {
+                                (Some(a), Some(e)) => {
+                                    let d = self.b.xor(a, e);
+                                    off(self, d)
+                                }
+                                _ => false,
+                            }
+                        }
+                        _ => false,
+                    };
+                    if !same {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Whether VGPR value `r` is `s` in every lane `off` holds for: a copy of such a value made
+    /// in those lanes, or, in `region`, a write with EXEC off there (the register keeps what it
+    /// held) or `v_cndmask_b32` choosing its first source there.
+    fn kept(
+        &mut self,
+        r: Value,
+        s: Value,
+        region: &[bool],
+        execs: &Execs,
+        off: &impl Fn(&mut Self, Bool) -> bool,
+        depth: u32,
+    ) -> bool {
+        if r == s {
+            return true;
+        }
+        let Some(&(b, i)) = self.defs.get(&r).filter(|_| depth < 64) else { return false };
+        let p = self.p;
+        let inst = &p.blocks[b].insts[i];
+        let Some(&(reg @ Reg::V(_), _)) = inst.writes.iter().find(|w| w.1 == r) else { return false };
+        // A copy made in all those lanes: what it copies.
+        if inst.name() == "v_mov_b32"
+            && let Fields::Valu(v) = &inst.fields
+            && v.sdwa.is_none()
+            && v.dpp.is_none()
+            && let Some(Operand::Vector { reg: from, .. }) = v.src.first()
+            && let Some(e) = execs[b][i]
+            && let Some(x) = inst.read(Reg::V(*from))
+        {
+            let skipped = self.b.not(e);
+            if off(self, skipped) {
+                return self.kept(x, s, region, execs, off, depth + 1);
+            }
+        }
+        if !region[b] {
+            return false;
+        }
+        if execs[b][i].is_some_and(|e| off(self, e)) {
+            return match inst.read(reg) {
+                Some(old) => self.kept(old, s, region, execs, off, depth + 1),
+                None => false,
+            };
+        }
+        if inst.name() == "v_cndmask_b32"
+            && let Fields::Valu(v) = &inst.fields
+            && v.sdwa.is_none()
+            && v.dpp.is_none()
+            && v.neg == 0
+            && v.abs == 0
+            && let (Some(Operand::Vector { reg: src0, .. }), Some(&Operand::Scalar { code, .. })) =
+                (v.src.first(), v.src.get(2))
+            && let Some(k) = self.key(|x| inst.read(x), code)
+            && let Some(m) = self.masks.get(&k).or(self.other.get(&k)).copied()
+            && off(self, m)
+            && let Some(first) = inst.read(Reg::V(*src0))
+        {
+            return self.kept(first, s, region, execs, off, depth + 1);
+        }
+        false
+    }
+
+    /// See [`Divergence`].
+    fn divergence(&mut self, pdom: &[Vec<u64>]) -> Divergence {
+        let p = self.p;
+        let n = p.blocks.len();
+        let succ = |b: usize| p.blocks[b].exit.successors();
+        // Loops: per block, the headers of the natural loops of the back edges it is in.
+        let mut of = vec![Vec::new(); n];
+        for q in 0..n {
+            for h in succ(q) {
+                if self.index[q] == usize::MAX || self.index[h] > self.index[q] {
+                    continue;
+                }
+                let mut stack = vec![q];
+                let mut seen = vec![false; n];
+                seen[h] = true;
+                while let Some(x) = stack.pop() {
+                    if std::mem::replace(&mut seen[x], true) {
+                        continue;
+                    }
+                    stack.extend(self.incoming[x].iter().map(|&(y, _)| y));
+                }
+                for (x, &s) in seen.iter().enumerate() {
+                    if s && !of[x].contains(&h) {
+                        of[x].push(h);
+                    }
+                }
+            }
+        }
+        let bit = |v: &[u64], b: usize| v[b / 64] >> (b % 64) & 1 == 1;
+        let branches: Vec<usize> = (0..n).filter(|&b| self.when[b].is_some()).collect();
+        // Per branch: the joins its lanes meet again at (blocks outside its region entered from
+        // it or its region).
+        let mut joins: Map<usize, Vec<usize>> = Map::default();
+        for &d in &branches {
+            let mut region = vec![false; n];
+            let mut stack = succ(d);
+            while let Some(b) = stack.pop() {
+                if region[b] || b != d && bit(&pdom[d], b) {
+                    continue;
+                }
+                region[b] = true;
+                stack.extend(succ(b));
+            }
+            let mut j = Vec::new();
+            for (b, &r) in region.iter().enumerate() {
+                if r || b == d {
+                    for t in succ(b) {
+                        if !region[t] && !j.contains(&t) {
+                            j.push(t);
+                        }
+                    }
+                }
+            }
+            joins.insert(d, j);
+        }
+        let mut d = Divergence {
+            apart: p.inputs.iter().filter(|i| matches!(i.0, Reg::V(_))).map(|i| i.1).collect(),
+            of,
+            per_lane: Set::default(),
+        };
+        let mask_values: Set<Value> = self.masks.keys().flat_map(|&(lo, hi)| [lo, hi]).collect();
+        let mut split_joins: Set<usize> = Set::default();
+        loop {
+            let size = (d.apart.len(), d.per_lane.len(), split_joins.len());
+            // Branches whose lanes may part: a test of a bit that is not the same in every lane.
+            for &q in &branches {
+                let w = self.when[q].expect("a branch");
+                let parts = self.b.support(w).iter().any(|a| match *a {
+                    Atom::Uniform(_) => false,
+                    Atom::Lane(c) => d.apart.contains(&c) || d.left_loop(self, c, q),
+                    _ => true,
+                });
+                if parts {
+                    split_joins.extend(joins[&q].iter().copied());
+                    for t in succ(q) {
+                        let left: Vec<usize> =
+                            d.of[q].iter().filter(|h| !d.of[t].contains(h)).copied().collect();
+                        d.per_lane.extend(left);
+                    }
+                }
+            }
+            for (b, block) in p.blocks.iter().enumerate() {
+                let forward: Vec<usize> = (0..block.preds.len())
+                    .filter(|&k| self.index[block.preds[k]] < self.index[b])
+                    .collect();
+                for phi in &block.phis {
+                    if !matches!(phi.reg, Reg::V(_)) || d.apart.contains(&phi.value) {
+                        continue;
+                    }
+                    let split = split_joins.contains(&b)
+                        && forward.windows(2).any(|w| phi.args[w[0]] != phi.args[w[1]]);
+                    let from = phi
+                        .args
+                        .iter()
+                        .zip(&block.preds)
+                        .any(|(a, &q)| d.apart.contains(a) || d.left_loop(self, *a, q));
+                    if split || from {
+                        d.apart.insert(phi.value);
+                    }
+                }
+                for inst in &block.insts {
+                    let name = inst.name();
+                    let vector = !matches!(inst.fields, Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. });
+                    let outs: Vec<Value> = inst
+                        .writes
+                        .iter()
+                        .filter(|w| {
+                            matches!(w.0, Reg::V(_))
+                                || vector
+                                    && matches!(w.0, Reg::S(_))
+                                    && !matches!(name, "v_readlane_b32" | "v_readfirstlane_b32")
+                                || mask_values.contains(&w.1)
+                        })
+                        .map(|w| w.1)
+                        .filter(|v| !d.apart.contains(v))
+                        .collect();
+                    if outs.is_empty() {
+                        continue;
+                    }
+                    let own = match &inst.fields {
+                        Fields::Valu(x) => {
+                            x.dpp.is_some()
+                                || ["v_mbcnt", "v_writelane", "v_permlane", "v_interp"]
+                                    .iter()
+                                    .any(|n| name.starts_with(n))
+                        }
+                        Fields::Vintrp { .. } => true,
+                        Fields::Ds { .. } => {
+                            name.contains("swizzle")
+                                || name.contains("permute")
+                                || !(name.starts_with("ds_read") || name.starts_with("ds_load"))
+                        }
+                        Fields::Buffer { .. } | Fields::Image { .. } | Fields::Flat { .. } => {
+                            name.contains("atomic")
+                        }
+                        _ => false,
+                    };
+                    let reads = inst.reads.iter().any(|&(r, x)| {
+                        let data = match r {
+                            Reg::V(_) => true,
+                            Reg::S(c) => c != EXEC && c != EXEC + 1 && mask_values.contains(&x),
+                            Reg::Scc => false,
+                        };
+                        data && (d.apart.contains(&x) || d.left_loop(self, x, b))
+                    });
+                    if own || reads {
+                        d.apart.extend(outs);
+                    }
+                }
+            }
+            if (d.apart.len(), d.per_lane.len(), split_joins.len()) == size {
+                return d;
+            }
+        }
+    }
+
+    /// EXEC at the end of block `b`, where the pass knows it: the last write or read of it in
+    /// the block, its join at the block's entry, or else what the block's immediate dominator
+    /// ends with.
+    fn exec_out(&self, mut b: usize) -> Option<Bool> {
+        let known = |k: Key| self.masks.get(&k).or(self.other.get(&k)).copied();
+        loop {
+            let block = &self.p.blocks[b];
+            for inst in block.insts.iter().rev() {
+                if let Some(k) = self.key(|r| inst.write(r), EXEC) {
+                    return known(k);
+                }
+                // A write of one half of EXEC in wave64.
+                if inst.write(Reg::S(EXEC)).is_some() || inst.write(Reg::S(EXEC + 1)).is_some() {
+                    return None;
+                }
+                if let Some(k) = self.key(|r| inst.read(r), EXEC) {
+                    return known(k);
+                }
+            }
+            let phi = |r: Reg| block.phis.iter().find(|f| f.reg == r).map(|f| f.value);
+            let hi_reg = Reg::S(if self.p.wave64 { EXEC + 1 } else { EXEC });
+            match (phi(Reg::S(EXEC)), phi(hi_reg)) {
+                (Some(lo), Some(hi)) => return known((lo, hi)),
+                (None, None) => {}
+                _ => return None,
+            }
+            let up = self.idom[b];
+            if up == b || up == usize::MAX {
+                let input = |r: Reg| self.p.inputs.iter().find(|i| i.0 == r).map(|i| i.1);
+                let lo = input(Reg::S(EXEC))?;
+                let hi = if self.p.wave64 { input(Reg::S(EXEC + 1)).unwrap_or(lo) } else { lo };
+                return known((lo, hi));
+            }
+            b = up;
         }
     }
 
@@ -3447,5 +4082,117 @@ mod tests {
                 given_old / given_new
             );
         }
+    }
+
+    /// `if (WaveActiveAnyTrue(v0 < 20)) v1 += 1`: `v_cmp_gt_u32 vcc, 20, v0`, `s_cbranch_vccz`
+    /// over `v_add_nc_u32 v1, 1, v1`, then a read of `v1`.
+    const VOTE: &[u32] = &[
+        0x7D88_0094, // v_cmp_gt_u32 vcc, 20, v0
+        0xBF86_0001, // s_cbranch_vccz -> use
+        0x4A02_0281, // v_add_nc_u32 v1, 1, v1
+        0x7E06_0301, // use: v_mov_b32 v3, v1
+        S_ENDPGM,
+    ];
+
+    #[test]
+    fn a_vcc_vote_branches_on_the_console_waves_whole_mask() {
+        // The console adds 1 in every lane once some lane is below 20; the lane's own bit of VCC
+        // added it in lanes 0 to 19 only.
+        for wave64 in [false, true] {
+            let p = build(VOTE, wave64);
+            let s = structure(&p).unwrap();
+            let LaneExit::Branch { when, taken: 2, not_taken: 1 } = s.exits[0] else {
+                panic!("{:?}", s.exits)
+            };
+            let cmp = &p.blocks[0].insts[0];
+            let lo = cmp.write(Reg::S(VCC)).unwrap();
+            let hi = if wave64 { cmp.write(Reg::S(VCC + 1)).unwrap() } else { lo };
+            assert_eq!(s.bools.node(when), Some((Atom::Uniform(lo), Bool::TRUE, Bool::FALSE)));
+            let _ = hi;
+            assert!(s.votes.get(&lo).is_some_and(|v| v.block == 0 && !v.none));
+            // The add runs in every lane that gets there, as EXEC holds them all.
+            assert_eq!(guarded(&s), 0, "{:?}", s.guards);
+        }
+    }
+
+    #[test]
+    fn a_vcc_branch_on_a_compare_of_sgprs_stays_the_lanes_own() {
+        // The compiler's uniform condition: `v_cmp_gt_u32_e64 vcc, s0, 20` (the same bit in every
+        // lane), ANDed with EXEC.
+        for wave64 in [false, true] {
+            let and = if wave64 { 0x87EA_6A7E } else { 0x876A_6A7E }; // s_and vcc, exec, vcc
+            let p = build(
+                &[0xD4C4_006A, 0x0001_2800, and, 0xBF86_0001, 0x4A02_0281, S_ENDPGM],
+                wave64,
+            );
+            let s = structure(&p).unwrap();
+            let LaneExit::Branch { when, .. } = s.exits[0] else { panic!("{:?}", s.exits) };
+            let cmp = p.blocks[0].insts[0].write(Reg::S(VCC)).unwrap();
+            assert_eq!(s.bools.support(when), vec![Atom::Lane(cmp)]);
+            assert!(s.votes.is_empty());
+        }
+    }
+
+    #[test]
+    fn an_scc_vote_of_a_mask_branches_on_the_whole_mask() {
+        for wave64 in [false, true] {
+            // `s_and s0, vcc, exec` (WaveActiveAnyTrue) and `s_cmp_eq vcc, exec`
+            // (WaveActiveAllTrue), then `s_cbranch_scc0` over the add.
+            let and = if wave64 { 0x8780_7E6A } else { 0x8700_7E6A };
+            let eq = if wave64 { 0xBF12_7E6A } else { 0xBF06_7E6A };
+            for vote in [and, eq] {
+                let p = build(
+                    &[0x7D88_0094, vote, 0xBF84_0001, 0x4A02_0281, 0x7E06_0301, S_ENDPGM],
+                    wave64,
+                );
+                let s = structure(&p).unwrap();
+                let LaneExit::Branch { when, .. } = s.exits[0] else { panic!("{:?}", s.exits) };
+                let scc = p.blocks[0].insts[1].write(Reg::Scc).unwrap();
+                assert_eq!(s.bools.support(when), vec![Atom::Uniform(scc)], "{vote:#x}");
+                assert!(s.votes.get(&scc).is_some_and(|v| v.none == (vote == eq)));
+            }
+        }
+    }
+
+    #[test]
+    fn a_vote_over_work_the_outvoted_lanes_would_not_keep_stays_the_lanes_own() {
+        // The console's skip of an if-converted region: the add runs in every lane, then each
+        // lane outside the compare takes its old value back (`v_cndmask_b32 v1, v4, v1, vcc`).
+        // A lane skipping it alone ends the same.
+        let p = build(
+            &[
+                0x7D88_0094, // v_cmp_gt_u32 vcc, 20, v0
+                0x7E08_0301, // v_mov_b32 v4, v1
+                0xBF86_0002, // s_cbranch_vccz -> use
+                0x4A02_0281, // v_add_nc_u32 v1, 1, v1
+                0x0202_0304, // v_cndmask_b32 v1, v4, v1, vcc
+                0x7E06_0301, // use: v_mov_b32 v3, v1
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let s = structure(&p).unwrap();
+        assert!(s.votes.is_empty(), "{:?}", s.exits);
+    }
+
+    #[test]
+    fn scc_of_a_saveexec_stays_the_lanes_own() {
+        // The lanes on in the new EXEC all have their bit: an EXEC skip.
+        let p = build(
+            &[
+                0x7D88_0094, // v_cmp_gt_u32 vcc, 20, v0
+                0xBE80_246A, // s_and_saveexec_b64 s[0:1], vcc
+                0xBF84_0001, // s_cbranch_scc0 -> join
+                0x4A02_0281, // v_add_nc_u32 v1, 1, v1
+                0x88FE_007E, // join: s_or_b64 exec, exec, s[0:1]
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let s = structure(&p).unwrap();
+        let LaneExit::Branch { when, .. } = s.exits[0] else { panic!("{:?}", s.exits) };
+        let cmp = p.blocks[0].insts[0].write(Reg::S(VCC)).unwrap();
+        assert_eq!(s.bools.support(when), vec![Atom::Lane(cmp)]);
+        assert!(s.votes.is_empty());
     }
 }
