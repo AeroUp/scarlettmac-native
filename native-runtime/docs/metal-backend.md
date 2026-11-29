@@ -1044,3 +1044,156 @@ The fault itself is not attributed to reuse. A reused view is the object the old
 from the same parent texture or `Buffer`. The host hands out a `Buffer` (pool, wrap of title pages, page range
 over holes) only while it holds it as current, so every heap entry names the same memory as on the old path.
 The kept views only lengthen the life of view objects, inside their parent. World runs fault on `main` too.
+
+## The pipeline archive: what it keeps, and what loses it (29 November)
+
+Compiled pipelines are kept in one `MTLBinaryArchive` per GPU, `<cache>/native-shaders/metal/pipelines-<gpu>.metalarchive`,
+looked up with `MTLPipelineOption::FailOnBinaryArchiveMiss` before every compile and added after it
+(`crates/victory-metal/src/archive.rs`). The file is rewritten every 5 s while pipelines are being added and when the
+backend is dropped.
+
+**The lookup path itself is sound, measured offline with no title running** (`victory translate --cache --pipelines`
+against a copy of the cache, so the original was untouched). A warm that had 819 pipelines to compile added all of them
+(`archive 36 pipelines from the archive, 819 added to it`, 25 s); the very next warm of the same folder reported
+`archive 855 pipelines from the archive, 0 added to it` in 1.2 s. Small caches show the same for the loaded *and* the
+new entries: an archive holding 2 entries, warmed with a third, serves all 3 on the run after (`2 from the archive,
+1 added`, then `3 from the archive, 0 added`). A render/mesh entry behaves the same (`0 added` then `1 from the
+archive, 0 added`). So the key is the pipeline's content, the library's URL does not enter it, and adds, writes and
+loads all survive a process boundary.
+
+What a game run reports instead (`pipelines_archived=26..74`, `pipelines_added=1423..1558`) therefore is not a
+descriptor or keying mismatch; it is one of the two paths that used to lose a run's pipelines silently, both now fixed
+and both reported:
+
+- A file Metal will not load (another GPU or OS, or a file cut short) is kept beside the archive as
+  `pipelines-<gpu>.rejected`, not deleted, and the run says so with Metal's own text:
+  `metal: pipeline archive <path> not loaded (<reason>): kept as <path>.rejected`. A run that logs that line compiled
+  every pipeline again and is the run to look at. `VICTORY_NO_ARCHIVE_REJECTED=1` deletes the file as before.
+- A write that fails no longer forgets the pipelines it was going to write: their count stays, so the next save (5 s
+  later, or at the drop) writes them. `metal: pipeline archive not written (<reason>): N pipelines kept for the next
+  save` is logged with `VICTORY_ARCHIVE_LOG=1`.
+- `VICTORY_ARCHIVE_LOG=1` also reports the file and its size at open (`metal: archive <path> held N bytes`), the size
+  after each write, and the reason for every pipeline Metal refuses to add
+  (`metal: <kind> pipeline added to the archive refused: <reason>`). Off by default; one line a save otherwise.
+
+The warm step prints the archive's counters as well (`archive N pipelines from the archive, M added to it`), so a
+warm that hits nothing is visible without a title run: that is the line to read after any change to the archive, the
+converter or the translator.
+
+Tests (`cargo test -p victory-metal --lib archive`): `a_file_metal_will_not_load_is_kept_aside` and
+`a_write_that_fails_keeps_its_pipelines_for_the_next_save` fail without the two changes and pass with them; the
+existing `a_mesh_pipeline_is_kept_in_the_archive` and `compute_archive_hits_after_flush_across_reloaded_libraries` keep
+the hit paths covered.
+
+### A miss, in Metal's own words (29 November, second pass)
+
+Two back-to-back game runs of this tree (`pipelines_archived=38`/`37`, `pipelines_added=1479`/`1440`)
+agree that the file is not the problem: run 2 opened the 11,598,832 bytes run 1 wrote, and still
+found only 37 own pipelines. Run 2's later writes were 11,039,904 and 11,396,192 bytes, i.e. 1,440
+adds grew the file by nothing — so either the archive already held those pipelines (the entries are
+there and the *lookup* is what fails) or the adds stored nothing. Metal's reason was thrown away:
+the three lookups only asked `if let Ok(..)`, so every failure looked like a miss.
+
+`VICTORY_ARCHIVE_LOG=1` now prints one line per miss, with the kind, the pipeline's own key (the
+translator's hash of its DXIL — the same for the same shaders in any run), whether this run had
+already added it, Metal's text on one line, and the descriptor fields that decide the key:
+
+```
+metal: compute pipeline miss key=2d404c31...cd (added by this run): Unable to find function "main"
+  (compute pipeline) in binary archives. Expected <MTLBinaryKey: 0x...> Key: 56E6D1DE...64
+  Function hash 0000...0000 air-nt E3B0C442...55 air-nt plugin 0000...0000 metal framework
+  | fn=main multiple_of_width=false max_threads=0 indirect=false
+```
+
+Metal's text carries the archive key it computed: the **Function hash**, plus the `air-nt` library,
+the `air-nt plugin` and the `metal framework` components. That is the value to compare between two
+runs, and the rule is short:
+
+- the same pipeline with a **different** Function hash in the second run: the descriptor or the
+  function's metallib differs between runs (a per-run variant, a different stage, a different
+  library) — the pipeline was never the same pipeline.
+- the same Function hash in both: the key is stable and the entry is missing or unusable, which
+  points at the add (or at the file), not at the lookup. The keys are stored raw (32 bytes) in the
+  archive, so the file can be asked directly whether it holds the key a run logged.
+
+Keys are process-independent, measured: two fresh caches built from the same two records, in two
+separate processes, print the same `Function hash` (`106FD271...13`, `56E6D1DE...64`) and the same
+`air-nt plugin` value; only the `<MTLBinaryKey: 0x...>` address differs. Both the compute and the
+render path round-trip with this logging on (a fresh cache: `0 from the archive, 1 added`, then
+`1 from the archive, 0 added`).
+
+### One archive file per run (29 November, third pass)
+
+The archive used to be one file per GPU that **every** run rewrote, from the picture it took at
+start-up. A run that is still going rewrites that file every 5 s, so it overwrites everything a
+second run wrote after it started — two runs on one cache (a game and a warm, or two titles) delete
+each other's pipelines every few seconds. Watched on a live cache, the file went 12.9 → 59.8 → 32.2
+→ 41.0 → 23.1 MB between writes, and a pipeline that was in it at 12.9 MB was gone at 59.8 MB.
+
+Now each run writes its own `pipelines-<gpu>-<pid>-<n>.metalarchive`, every file of that GPU in the
+folder is looked in (the old single `pipelines-<gpu>.metalarchive` too), and the newest
+`LAYERS = 4` files are kept. `VICTORY_NO_ARCHIVE_LAYERS=1` restores the single rewritten file.
+
+Test: `archive::tests::a_run_that_started_first_does_not_drop_a_run_that_wrote_first` — two runs
+that open the folder, the first writing before the second has added anything — fails with
+`VICTORY_NO_ARCHIVE_LAYERS=1` ("the first run's pipeline survives") and passes with layers. Offline
+with the real binary: run 1 adds two pipelines (one file), run 2 finds both and adds a third (its
+own file), run 3 finds all three (`3 pipelines from the archive, 0 added`).
+
+**Not verified:** why a game run finds so few of its own pipelines. The offline runs rule out the keying, the writes
+and the loads as far as a warm can exercise them, but a game run is the only place that mixes 1,500 pipelines, mesh and
+render states, and a 300 s lifetime, and it cannot be run here. The line to read first is the one above:
+`metal: pipeline archive ... not loaded` — if a run prints it, its archive is being thrown away every run (kept as
+`.rejected` since this change) and the reason is in the brackets.
+
+### One archive file per pipeline (29 November, fourth pass)
+
+A game run's own log settled what earlier passes could only guess at. The run-wide archive, followed save by save
+(`VICTORY_ARCHIVE_LOG=1`, 300 s of a world run):
+
+| pipelines added so far | the file it wrote | bytes an entry |
+|---|---|---|
+| 1 | 46,144 | 46,144 |
+| 40 | 1,602,672 | 40,067 |
+| 539 | 66,420,704 | 123,230 |
+| 690 | 40,691,040 | 58,973 |
+| 1,179 | 4,424,544 | 3,753 |
+| 1,193 | 8,724,016 | 7,313 |
+
+The archive grows to 66 MB with its pipelines' compiled bodies and then loses them: the same in-memory archive, minutes
+later, serializes to 4.4 MB for the same 1,179 entries. Bodies gone, keys kept. Every save of the run overwrites its
+own file, so the last, bodiless snapshot is the one the next run loads — and the next run compiles those pipelines
+again. Measured with the game's own file: a quiet process on a copy of it (`victory translate --cache --pipelines`)
+served **18 of the 837** pipelines a warm had to compile from the same containers. An entry added *earlier in the same
+run* misses as well (`... (added by this run): Unable to find function "main" ... in binary archives`), so the loss is
+in Metal's archive while the process runs, not in the file format, the key or the load.
+
+What drives it is Metal's archiver, whose packs also fail on their own in these runs (`metal: pipeline archive not
+written (Failed to generate machO:error: cannot pack '…/com.apple.gpuarchiver/…': cannot write '…/com.apple.MTLCompilerService//default-….metallib': expecting 'fragment' stage in pipeline no. '133')`),
+and each failed pack is followed by a smaller file: the compiled bodies live in that staging folder while the archive is
+in memory, and what it no longer has cannot be written.
+
+So each pipeline now goes in a file of its own, `…/metal/pipelines-<gpu>-pipelines/<key>.metalarchive`, written right
+after its add (a fresh one-entry archive, serialized to a temporary name and renamed). Nothing else shares the pack, the
+file is never rewritten, and a body written at compile time cannot be lost by a later save. A lookup opens that one file
+and offers it to Metal with `FailOnBinaryArchiveMiss`; the run-wide files of earlier runs are still looked in behind it,
+so a cache made before this change keeps serving what it can. `VICTORY_NO_ARCHIVE_FIX=1` restores the run-wide file,
+its 5 s saves and its 4-file retention. There is no save thread and no pruning in the new path: a file is written once,
+when its pipeline is compiled.
+
+Measured with the real binary on a copy of a cache, no title running: a warm that had 855 pipelines to compile wrote
+847 files (`archive 8 pipelines from the archive, 847 added to it`, 45.8 s, 288 MB), and the next warm of the same
+folder served **all 855 from those files, 0 added**, in 0.6 s — opening one file per pipeline costs less than half a
+millisecond (the run-wide file it replaces served 855 in 1.2 s). 288 MB for 847 pipelines is 340 KB each, comparable
+with the 4 × 66 MB the old path kept for the same GPU.
+
+Test: `archive::tests::a_pipeline_survives_a_run_that_is_killed_before_it_saves` — a run adds a pipeline, is killed
+before any save, and the next run's archive must serve it; it fails with `VICTORY_NO_ARCHIVE_FIX=1` (nothing is on disk
+until the run's next 5 s save).
+
+**Not verified:** that a game run's pipelines now survive the next run. The loss is in Metal's archive under that run's
+own load (11 GB of title memory, 1,200 pipelines, minutes), which this machine cannot reproduce offline; what is proven
+here is that the loss happens, and that what is written at the moment of the add is not subject to it. The two runs
+after this change are the test. Read `metal: pipeline archive <gpu> held N bytes in M files, N pipeline files in
+<folder>` (the folder's count is what the next run can serve from) and then `pipelines_archived` against
+`pipelines_added`.

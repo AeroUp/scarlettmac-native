@@ -80,6 +80,8 @@ fn warm_pipelines(dir: &std::path::Path) -> anyhow::Result<()> {
         computes + graphics,
         started.elapsed().as_secs_f64()
     );
+    let [.., archived, added] = victory_gpu::shader_cache::summary();
+    println!("archive      {archived} pipelines from the archive, {added} added to it");
     for r in reasons.iter().take(16) {
         println!("  {r}");
     }
