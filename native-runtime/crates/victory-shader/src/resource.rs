@@ -186,6 +186,25 @@ fn collect_memory_inputs(t: &Tracer) -> Vec<u8> {
     v
 }
 
+/// Whether to say why a per-lane descriptor access stayed the console's
+/// waterfall loop, on stderr: `VICTORY_WATERFALL_REASONS=1`. The console's
+/// compiler writes such an access as a loop that retries until every lane has
+/// had a turn, and a loop the proof does not accept is emitted whole and
+/// silently, so the reason it was refused is otherwise nowhere. It changes no
+/// translation, so a cache of translations need not key on it.
+fn report_reasons() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WATERFALL_REASONS").is_some())
+}
+
+/// Whether the proof takes a descriptor table offset the console's compiler
+/// scaled from the first lane's index (`s_lshl_b32 s15, s15, 5`, the index
+/// times the entry's 32 bytes) as the same per-lane index, on by default:
+/// `VICTORY_NO_TABLEOFFSET_LOOP=1` refuses that form again.
+fn scaled_offset_loop() -> bool {
+    std::env::var_os("VICTORY_NO_TABLEOFFSET_LOOP").is_none()
+}
+
 pub(crate) fn track_graphics(
     p: &Program,
     layout: &[RootParam],
@@ -227,12 +246,17 @@ pub(crate) fn track_graphics(
             let mut descriptor = |op: &Operand, role| -> Result<(), ShaderError> {
                 let source = t.descriptor(inst, op, b).map_err(fail)?;
                 first_lane.extend(t.first_lane_words(inst, op).unwrap_or_default());
+                let mut at_offset = false;
                 if let Source::Loaded { load, .. } = source
                     && let Some((_, a)) = out.scalar.iter().find(|s| s.0 == load)
                     && let Some(Term::Value(v)) = a.dynamic.map(|d| t.origin(d))
-                    && t.first_lane_source(v).is_some()
+                    && let Some(read) = t.first_lane_read(v)
                 {
-                    offset.push((v, load));
+                    offset.push((read, load));
+                    at_offset = true;
+                }
+                if !at_offset && report_reasons() {
+                    t.say_unproven(inst, &source, &out.scalar);
                 }
                 out.descriptors.push(Descriptor { site, role, source });
                 Ok(())
@@ -327,10 +351,26 @@ pub(crate) fn track_graphics(
     for (block, (accesses, mut reads, loads)) in offset_at {
         reads.sort_unstable();
         reads.dedup();
-        if let Ok(proof) = t.waterfall(block, &accesses, &reads) {
-            out.waterfall.compares.extend(proof.compares);
-            out.waterfall.reads.extend(proof.reads);
-            out.waterfall.loads.extend(loads);
+        match t.waterfall(block, &accesses, &reads) {
+            Ok(proof) => {
+                out.waterfall.compares.extend(proof.compares);
+                out.waterfall.reads.extend(proof.reads);
+                out.waterfall.loads.extend(loads);
+            }
+            Err(why) => {
+                // Only a block that branches back to itself is the console's
+                // waterfall loop; the others read such a descriptor once.
+                let retried = matches!(
+                    t.p.blocks[block].exit,
+                    Exit::Branch { taken, .. } if taken == block
+                );
+                if retried && report_reasons() {
+                    let at = t.inst((block, accesses[0])).machine.offset;
+                    eprintln!(
+                        "waterfall: the access at {at:#x} (block {block}) is left a loop: {why}"
+                    );
+                }
+            }
         }
     }
     out.memory_inputs = collect_memory_inputs(&t);
@@ -1802,6 +1842,27 @@ impl<'a> Tracer<'a> {
         inst.read(Reg::V(reg))
     }
 
+    /// For a value a descriptor's table offset is made of: the
+    /// `v_readfirstlane_b32` result itself, or the one a left shift by a
+    /// constant scales -- the console's compiler turns a table index into its
+    /// entry's byte offset (`s_lshl_b32 s15, s15, 5`, 32 bytes an entry). Each
+    /// lane's own value goes through the same shift, so the entry each lane
+    /// reads is its own, which is what the proof of the unscaled form already
+    /// relies on.
+    fn first_lane_read(&self, v: Value) -> Option<Value> {
+        if self.first_lane_source(v).is_some() {
+            return Some(v);
+        }
+        if !scaled_offset_loop() {
+            return None;
+        }
+        let (_, [a, b]) = self.sop2(v, &["s_lshl_b32"])?;
+        let (Term::Value(x), Term::Const(_)) = (a, b) else {
+            return None;
+        };
+        self.first_lane_source(x).map(|_| x)
+    }
+
     /// The `v_readfirstlane_b32` results the descriptor operand `op` of
     /// `inst` is, when every dword is one.
     fn first_lane_words(&self, inst: &Inst, op: &Operand) -> Option<Vec<Value>> {
@@ -1816,9 +1877,40 @@ impl<'a> Tracer<'a> {
             .collect()
     }
 
+    /// Why the descriptor `source` of `inst` did not join the per-lane proof,
+    /// on stderr for [`report_reasons`]: its load's offset is per lane but not
+    /// a `v_readfirstlane_b32` result, so [`Self::waterfall`] never sees it. A
+    /// descriptor at a fixed offset is the same entry in every lane and needs
+    /// no proof, so it says nothing.
+    fn say_unproven(&self, inst: &Inst, source: &Source, scalar: &[(Site, Address)]) {
+        let Source::Loaded { load, .. } = *source else {
+            return;
+        };
+        let Some((_, a)) = scalar.iter().find(|s| s.0 == load) else {
+            return;
+        };
+        let Some(Term::Value(v)) = a.dynamic.map(|d| self.origin(d)) else {
+            return;
+        };
+        if self.first_lane_read(v).is_some() {
+            return;
+        }
+        let why = match self.def(v) {
+            Some(one) => format!(
+                "the offset of its descriptor load is a {}, not a v_readfirstlane_b32 result",
+                one.name()
+            ),
+            None => "the offset of its descriptor load is an input or a phi".to_string(),
+        };
+        eprintln!(
+            "waterfall: the access {} at {:#x} is left a loop: {why}",
+            inst.name(),
+            inst.machine.offset
+        );
+    }
+
     /// `t` through VGPR copies (of VGPRs or of scalars) and copies.
-    fn lane_term(&self, mut t: Term) -> Term {
-        for _ in 0..MAX_JOINS * 2 {
+    fn lane_term(&self, mut t: Term) -> Term {        for _ in 0..MAX_JOINS * 2 {
             let Term::Value(v) = t else { break };
             let next = self.vorigin(v);
             if next == t {
@@ -2228,9 +2320,7 @@ impl<'a> Tracer<'a> {
         let block = &self.p.blocks[b];
         let lanes = self.lanes.ok_or(LOOP)?;
         let exit = block.insts.last().ok_or(LOOP)?;
-        if !matches!(block.exit, Exit::Branch { taken, not_taken } if taken == b && not_taken != b)
-            || exit.name() != "s_cbranch_execnz"
-        {
+        if !matches!(block.exit, Exit::Branch { taken, not_taken } if taken == b && not_taken != b) {
             return Err(LOOP);
         }
         let mask = |low: Option<Value>, high: Option<Value>| {
@@ -2254,7 +2344,41 @@ impl<'a> Tracer<'a> {
         {
             return Err(SELECT);
         }
-        let retry = exec(exit).ok_or(RETRY)?;
+        // The lanes the back edge retries with, from the condition it tests.
+        // `s_cbranch_execnz` tests EXEC there; the title's compiler writes the
+        // console's other form instead: `s_andn2_wrexec D, S0` leaves
+        // `EXEC = S0 & ~EXEC` (the lanes the pass did not serve), `D = EXEC`,
+        // and `SCC = (EXEC != 0)` (RDNA2 ISA, `S_ANDN2_WREXEC_B32/64`), so
+        // the `s_cbranch_scc1` after it is taken exactly when some lane is
+        // still waiting: the same condition, on the EXEC the wrexec leaves.
+        let retry = match exit.name() {
+            "s_cbranch_execnz" => exec(exit).ok_or(RETRY)?,
+            "s_cbranch_scc1" if std::env::var_os("VICTORY_NO_WREXEC_LOOP").is_none() => {
+                let scc = exit.read(Reg::Scc).ok_or(LOOP)?;
+                let last = block.insts.len() - 1;
+                let at = (0..last)
+                    .rev()
+                    .find(|&i| block.insts[i].write(Reg::Scc).is_some())
+                    .ok_or(LOOP)?;
+                let wrexec = &block.insts[at];
+                // That wrexec is the one the branch reads SCC of, of the form
+                // whose EXEC is the lanes left waiting, and not overwritten
+                // before the branch.
+                let overwritten = (at + 1..last).any(|i| {
+                    block.insts[i].write(Reg::S(EXEC)).is_some()
+                        || self.p.wave64 && block.insts[i].write(Reg::S(EXEC + 1)).is_some()
+                });
+                if wrexec.write(Reg::Scc) != Some(scc)
+                    || !matches!(wrexec.name(), "s_andn2_wrexec_b32" | "s_andn2_wrexec_b64")
+                    || overwritten
+                {
+                    return Err(LOOP);
+                }
+                mask(wrexec.write(Reg::S(EXEC)), wrexec.write(Reg::S(EXEC + 1)))
+                    .ok_or(RETRY)?
+            }
+            _ => return Err(LOOP),
+        };
         let first = self.defs[reads[0].0 as usize].ok_or(LOOP)?;
         let remaining = exec(self.inst(first)).ok_or(SELECT)?;
         if reads.iter().any(|v| {
@@ -4065,6 +4189,98 @@ pub(crate) mod tests {
         assert_eq!(r.waterfall.loads, [load]);
     }
 
+    /// [`WATERFALL_INDEXED_WAVE32`] with the first lane's index scaled to its
+    /// entry's byte offset before the load, as the title's compiler writes
+    /// it: `s_lshl_b32 s20, s20, 5`.
+    fn indexed_waterfall_scaled() -> Vec<u32> {
+        let mut w = WATERFALL_INDEXED_WAVE32.to_vec();
+        let load = word_at(&w, 0xF40C_0302);
+        w.insert(load, 0x8F14_8514); // s_lshl_b32 s20, s20, 5
+        let branch = word_at(&w, 0xBF89_FFF6);
+        w[branch] = 0xBF89_FFF5; // the same back edge, one word further
+        w
+    }
+
+    #[test]
+    fn the_console_waterfall_over_a_scaled_first_lane_offset_is_one() {
+        let r = waterfall(&indexed_waterfall_scaled(), false).unwrap();
+        let image = r
+            .descriptors
+            .iter()
+            .find(|d| d.role == Role::Resource)
+            .unwrap();
+        let Source::Loaded { load, first: 0 } = image.source else {
+            panic!("{:?}", image.source)
+        };
+        // One compare, of the index before the shift, and one descriptor load
+        // at the offset it scales: the entry each lane's own index names.
+        assert_eq!(r.waterfall.compares.len(), 1);
+        assert_eq!(r.waterfall.reads.len(), 1);
+        assert_eq!(r.waterfall.loads, [load]);
+        // SAFETY: only this test reads the switch, and it takes the scaled
+        // table offset away again, which no other test relies on.
+        unsafe { std::env::set_var("VICTORY_NO_TABLEOFFSET_LOOP", "1") };
+        let kept = waterfall(&indexed_waterfall_scaled(), false).unwrap();
+        unsafe { std::env::remove_var("VICTORY_NO_TABLEOFFSET_LOOP") };
+        assert_eq!(kept.waterfall, Waterfall::default());
+    }
+
+    /// [`indexed_waterfall_scaled`] with `shifts` extra words before the
+    /// descriptor load, its back edge moved with them.
+    fn scaled_waterfall_with(shifts: &[u32]) -> Vec<u32> {
+        let mut w = WATERFALL_INDEXED_WAVE32.to_vec();
+        let load = word_at(&w, 0xF40C_0302);
+        w.splice(load..load, shifts.iter().copied());
+        let branch = word_at(&w, 0xBF89_FFF6);
+        // The back edge, one word further off per word spliced in.
+        w[branch] = 0xBF89_0000 | (0xFFF6u32.wrapping_sub(shifts.len() as u32) & 0xFFFF);
+        w
+    }
+
+    #[test]
+    fn a_scaled_offset_of_a_second_shift_is_no_waterfall() {
+        // (index << 5) << 1: the load's offset is another shift's result, not
+        // the first lane's index, so the proof stops where the accepted forms
+        // are.
+        let kept = waterfall(
+            &scaled_waterfall_with(&[
+                0x8F14_8514, // s_lshl_b32 s20, s20, 5
+                0x8F14_8114, // s_lshl_b32 s20, s20, 1
+            ]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(kept.waterfall, Waterfall::default());
+    }
+
+    #[test]
+    fn a_scaled_offset_from_a_register_is_no_waterfall() {
+        // s_lshl_b32 s20, s20, s21: the amount is no constant, so the lanes
+        // that share an index are not the ones the compare narrows to.
+        let kept = waterfall(
+            &scaled_waterfall_with(&[0x8F14_1514]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(kept.waterfall, Waterfall::default());
+    }
+
+    #[test]
+    fn a_scaled_offset_of_another_lanes_read_is_no_waterfall() {
+        // The load's offset is lane 0's v4 shifted, while the compare narrows
+        // to the lanes whose v7 matches lane 0's: the access would serve other
+        // lanes than the offset was read from.
+        let kept = waterfall(
+            &scaled_waterfall_with(&[
+                0x7E2C_0504, // v_readfirstlane_b32 s22, v4
+                0x8F14_8516, // s_lshl_b32 s20, s22, 5
+            ]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(kept.waterfall, Waterfall::default());
+    }
+
     /// [`WATERFALL_JOINED_WAVE32`] with other sources on each path: lanes
     /// below 16 load table entry (lane & 1) with two `global_load_dwordx4`,
     /// the others pick per lane with `v_cndmask_b32` (lanes below 24 the
@@ -4506,6 +4722,55 @@ pub(crate) mod tests {
                 assert_eq!(r.waterfall.reads.len(), 8, "{wave64} {folded}");
             }
         }
+    }
+
+    /// [`cmpx_waterfall`]'s loop with the back edge the title's compiler
+    /// writes for it: the `s_andn2_wrexec` leaves the lanes still waiting in
+    /// EXEC and sets SCC to "some are left", and `s_cbranch_scc1` reads that
+    /// SCC instead of testing EXEC.
+    fn scc_waterfall(wave64: bool) -> Vec<u32> {
+        let mut w = cmpx_waterfall(wave64, true);
+        let wrexec = word_at(&w, if wave64 { 0xBE96_3A16 } else { 0xBE95_4715 });
+        w[wrexec + 1] = 0xBF85_FFF0; // s_cbranch_scc1, the same back edge
+        w
+    }
+
+    #[test]
+    fn a_waterfall_retried_through_a_wrexecs_scc_is_one() {
+        // The same loop, its exit taken on the SCC `s_andn2_wrexec` sets
+        // (`EXEC = S0 & ~EXEC`, `SCC = EXEC != 0`) rather than on EXEC.
+        for wave64 in [false, true] {
+            let execnz = waterfall(&cmpx_waterfall(wave64, true), wave64)
+                .unwrap_or_else(|e| panic!("wave64 {wave64} execnz: {e:?}"));
+            let scc = waterfall(&scc_waterfall(wave64), wave64)
+                .unwrap_or_else(|e| panic!("wave64 {wave64} scc: {e:?}"));
+            assert_eq!(scc.waterfall.compares.len(), 4, "wave64 {wave64}");
+            assert_eq!(scc.waterfall.reads.len(), 8, "wave64 {wave64}");
+            // One per-lane descriptor access either way, the same one.
+            assert_eq!(scc, execnz, "wave64 {wave64}");
+        }
+    }
+
+    #[test]
+    fn a_wrexec_retry_of_other_lanes_than_those_waiting_is_no_waterfall() {
+        // s_andn2_wrexec_b32 s21, vcc_lo: VCC holds the lanes an earlier
+        // compare made (below 16), not the lanes the loop has left waiting,
+        // so the retry drops lanes that had no pass yet.
+        let mut words = scc_waterfall(false);
+        let wrexec = word_at(&words, 0xBE95_4715);
+        words[wrexec] = 0xBE95_476A;
+        assert_eq!(refusal(&words, false), BAD_RETRY);
+    }
+
+    #[test]
+    fn a_wrexec_retry_whose_scc_is_overwritten_is_no_waterfall() {
+        // s_cmp_eq_u32 s0, s0 between the wrexec and the back edge: the SCC
+        // the branch reads is no longer the one the wrexec set.
+        let mut words = scc_waterfall(false);
+        let branch = word_at(&words, 0xBF85_FFF0);
+        words.insert(branch, 0xBF06_0000);
+        words[branch + 1] = 0xBF85_FFEF; // the back edge, one word on
+        assert_eq!(refusal(&words, false), NO_LOOP);
     }
 
     #[test]

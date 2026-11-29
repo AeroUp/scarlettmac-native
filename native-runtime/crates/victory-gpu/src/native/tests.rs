@@ -20,6 +20,8 @@ pub(crate) mod addr_tests;
 mod float_rules_tests;
 #[path = "f16_round_tests.rs"]
 mod f16_round_tests;
+#[path = "hot_tests.rs"]
+mod hot_tests;
 #[path = "gpu_vertex_tests.rs"]
 mod gpu_vertex_tests;
 #[path = "heap_tests.rs"]
