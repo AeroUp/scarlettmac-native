@@ -180,6 +180,8 @@ pub(crate) struct Parts<'a> {
     pub rect_list: bool,
     /// See [`Options::copy_params`](super::Options).
     pub copy_params: [u8; 32],
+    /// See [`Options::refuse_unknown_kept_lanes`](super::Options).
+    pub refuse_unknown_kept_lanes: bool,
 }
 
 enum Stop {
@@ -2828,13 +2830,24 @@ impl<'a> Lower<'a> {
     }
 
     /// The DXIL form of an IR value, read: a value a guarded write made is read in the lanes
-    /// outside its guard too, unless the reader's lanes are inside it.
+    /// outside its guard too, unless the reader's lanes are inside it, so the joins those lanes
+    /// kept are read there ([`Lower::live_edges`]).
+    ///
+    /// Known gap: where those lanes have no value (they reach lanes given up on, or a value with
+    /// no DXIL form), the write took 0 for them, which the console does not hold. Refusing such a
+    /// read ([`Options::refuse_unknown_kept_lanes`](super::Options)) refuses 1,248 programs of
+    /// the kept store that translate, most of them reading lanes the console compiler left
+    /// undefined (docs/metal-backend.md, "Lanes a guarded write keeps"), so by default the read
+    /// goes on with the 0.
     fn get(&mut self, v: Value) -> Result<Val, Why> {
         let val = self.value(v)?;
         if !self.keeping && self.keeps.contains_key(&v) {
             let mut phis = Vec::new();
-            self.kept_lanes(v, self.reader_lanes(), &mut phis)?;
+            let unknown = self.kept_lanes(v, self.reader_lanes(), &mut phis);
             self.kept_reads.extend(phis);
+            if self.x.refuse_unknown_kept_lanes {
+                unknown?;
+            }
         }
         Ok(val)
     }
@@ -16366,10 +16379,11 @@ impl<'a> Lower<'a> {
     /// (the loop redefines their conditions). Fewer conditions are weaker,
     /// so keeping only the last few stays sound, and so does walking a phi
     /// knowing nothing once it has been walked with `MAX_PATHS` sets.
-    /// A value a guarded write made brings what it kept outside its guard
-    /// along ([`Lower::kept_lanes`]): the phis it reaches are live there, and
-    /// an edge whose lanes reach a value with none is in the map, with why.
-    fn live_edges(&self) -> (Set<(Value, usize)>, Unkept) {
+    /// With `kept`, a value a guarded write made brings what it kept outside
+    /// its guard along ([`Lower::kept_lanes`]): the phis it reaches are live
+    /// there, and an edge whose lanes reach a value with none is in the map,
+    /// with why.
+    fn live_edges(&self, kept: bool) -> (Set<(Value, usize)>, Unkept) {
         const MAX_KNOWN: usize = 4;
         // A branchy pixel shader of the title reached thousands of sets per
         // phi, each compared with all before it, and never finished.
@@ -16377,7 +16391,9 @@ impl<'a> Lower<'a> {
         let (p, st) = (self.x.p, &self.x.st);
         let mut work: Vec<(Value, Vec<(Bool, bool)>)> =
             self.read_phis.iter().map(|&v| (v, Vec::new())).collect();
-        work.extend(self.kept_reads.iter().cloned());
+        if kept {
+            work.extend(self.kept_reads.iter().cloned());
+        }
         let mut live = Set::default();
         let mut unkept = Map::default();
         let mut seen = Map::<Value, Vec<Vec<(Bool, bool)>>>::default();
@@ -16422,7 +16438,8 @@ impl<'a> Lower<'a> {
                 let arg = p.blocks[b].phis[i].args[n];
                 if self.phi_at.contains_key(&arg) {
                     work.push((arg, k));
-                } else if self.keeps.contains_key(&arg)
+                } else if kept
+                    && self.keeps.contains_key(&arg)
                     && let Err(why) = self.kept_lanes(arg, k, &mut work)
                 {
                     unkept.entry((v, n)).or_insert(why);
@@ -16599,7 +16616,14 @@ impl<'a> Lower<'a> {
 
     fn fill_phis(&mut self) -> Result<(), Stop> {
         let p = self.x.p;
-        let (live, unkept) = self.live_edges();
+        let (live, unkept) = self.live_edges(true);
+        // Edges only what guarded writes kept reads: made where they can be, else 0 (the known
+        // gap of `Lower::get`) unless `refuse_unknown_kept_lanes`.
+        let direct = if self.x.refuse_unknown_kept_lanes || self.kept_reads.is_empty() {
+            None
+        } else {
+            Some(self.live_edges(false).0)
+        };
         let mut retry = Vec::new();
         'phi: for (v, b, i) in std::mem::take(&mut self.data_phis) {
             let phi = &p.blocks[b].phis[i];
@@ -16610,6 +16634,8 @@ impl<'a> Lower<'a> {
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                 let arg = phi.args[n];
                 let read = live.contains(&(phi.value, n));
+                let strict = read && direct.as_ref().is_none_or(|d| d.contains(&(phi.value, n)));
+                let zero = |l: &mut Self| if bit { l.s.m.bool(false) } else { l.s.m.i32(0) };
                 // A root parameter's dword joined: made now, as any read of it is (`get`),
                 // rather than left out of the join as a value nothing has.
                 if !self.vals.contains_key(&arg)
@@ -16623,6 +16649,7 @@ impl<'a> Lower<'a> {
                     // with no DXIL form (`Lower::kept_lanes`).
                     (Some(Val::I32(_)), false)
                         if read
+                            && self.x.refuse_unknown_kept_lanes
                             && let Some(&why) = unkept.get(&(phi.value, n))
                             && !(self.never_taken(q, b) || self.dead_on_edge(b, n, phi.reg)) =>
                     {
@@ -16655,13 +16682,14 @@ impl<'a> Lower<'a> {
                         match self.get(arg) {
                             Ok(Val::I32(x)) => x,
                             Ok(_) => unreachable!("a barycentric is a dword"),
+                            Err(_) if !strict => zero(self),
                             Err(why) => {
                                 retry.push((phi.value, why));
                                 continue 'phi;
                             }
                         }
                     }
-                    (Some(Val::Bit(_)), false) if read => {
+                    (Some(Val::Bit(_)), false) if strict => {
                         retry.push((phi.value, "an SCC joined with SGPR values"));
                         continue 'phi;
                     }
@@ -16680,6 +16708,7 @@ impl<'a> Lower<'a> {
                     {
                         match self.mask_dword(arg) {
                             Ok(x) => x,
+                            Err(_) if !strict => zero(self),
                             Err(why) => {
                                 retry.push((phi.value, why));
                                 continue 'phi;
@@ -16693,11 +16722,11 @@ impl<'a> Lower<'a> {
                     {
                         x
                     }
-                    (Some(Val::Missing(why)), _) if read => {
+                    (Some(Val::Missing(why)), _) if strict => {
                         retry.push((phi.value, why));
                         continue 'phi;
                     }
-                    _ if read => {
+                    _ if strict => {
                         retry.push((phi.value, "a join of mismatched values"));
                         continue 'phi;
                     }
@@ -17425,6 +17454,17 @@ mod tests {
         rsrc2: u32,
         float_mode: Option<u8>,
     ) -> Result<Lowered, crate::ShaderError> {
+        lowered_with(words, rsrc2, float_mode, false)
+    }
+
+    /// [`lowered_in_mode`], refusing reads of kept lanes with no value when `strict`
+    /// ([`Parts::refuse_unknown_kept_lanes`]).
+    fn lowered_with(
+        words: &[u32],
+        rsrc2: u32,
+        float_mode: Option<u8>,
+        strict: bool,
+    ) -> Result<Lowered, crate::ShaderError> {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let native = NativeProgram {
             stage: HwStage::Cs,
@@ -17460,6 +17500,7 @@ mod tests {
             zero_copy_memory: false,
             rect_list: false,
             copy_params: [0; 32],
+            refuse_unknown_kept_lanes: strict,
             view_marks: false,
         })
     }
@@ -17544,6 +17585,7 @@ mod tests {
             zero_copy_memory: false,
             rect_list: false,
             copy_params: [0; 32],
+            refuse_unknown_kept_lanes: false,
             view_marks: false,
         })
     }
@@ -17772,6 +17814,7 @@ mod tests {
             zero_copy_memory: false,
             rect_list: false,
             copy_params: [0; 32],
+            refuse_unknown_kept_lanes: false,
             view_marks: false,
         })
         .unwrap();
@@ -18517,16 +18560,22 @@ mod tests {
 
     #[test]
     fn lanes_a_guarded_write_keeps_from_a_value_given_up_on_are_not_zero() {
-        let refusal = |code: &[u32]| match lowers(code, 1 << 7) {
-            Ok(()) => None,
+        let refused = |code: &[u32], strict: bool| match lowered_with(code, 1 << 7, None, strict) {
+            Ok(_) => None,
             Err(crate::ShaderError::Unsupported { what, .. }) => Some(what),
             Err(error) => panic!("{error}"),
+        };
+        // Refused either way: the lanes have a value or none is read.
+        let refusal = |code: &[u32]| {
+            let r = refused(code, true);
+            assert_eq!(r, refused(code, false));
+            r
         };
         const GIVE_UP: [u32; 2] = [0xD54D_0001, 0x0202_0702]; // v_lerp_u8 v1, v2, v3, 0
         const ALL: u32 = 0xBEFE_03C1; // s_mov_b32 exec_lo, -1
         // v1 is given up on in the lanes below 16 and written again in those below 8; a branch
-        // on it reads lanes 8 to 15, which hold the value given up on: the translation took 0
-        // for them and went on.
+        // on it reads lanes 8 to 15, which hold the value given up on: the translation takes 0
+        // for them (the known gap of `Lower::get`), and refuses with the switch.
         let mut code = vec![
             0x7E02_0285, // v_mov_b32 v1, 5
             0x7DA8_0090, // v_cmpx_gt_u32 exec, 16, v0
@@ -18541,7 +18590,8 @@ mod tests {
             0xBE83_0380, // s_mov_b32 s3, 0
             S_ENDPGM,
         ];
-        assert_eq!(refusal(&code), Some("v_lerp_u8"));
+        assert_eq!(refused(&code, true), Some("v_lerp_u8"));
+        assert_eq!(refused(&code, false), None);
         // Written again in every lane: nothing given up on is left to read.
         code[5] = 0xBF80_0000; // s_nop
         assert_eq!(refusal(&code), None);
@@ -18848,6 +18898,7 @@ mod tests {
             zero_copy_memory: false,
             rect_list: false,
             copy_params: [0; 32],
+            refuse_unknown_kept_lanes: false,
             view_marks: false,
         })
         .expect("lower")
@@ -19088,6 +19139,7 @@ mod tests {
                 zero_copy_memory: false,
                 rect_list: false,
                 copy_params: [0; 32],
+                refuse_unknown_kept_lanes: false,
             })
             .unwrap()
         };
@@ -19170,6 +19222,7 @@ mod tests {
             zero_copy_memory: false,
             rect_list: false,
             copy_params: [0; 32],
+            refuse_unknown_kept_lanes: false,
         })
         .expect("the section lowers");
         assert_eq!(

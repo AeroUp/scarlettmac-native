@@ -536,6 +536,13 @@ pub struct Options {
     /// For the extra parameters: `copy_params[m] = n + 1` writes the values of `TEXCOORD` n to
     /// `TEXCOORD` m too (a pixel input split off one read two ways, [`HostShader::splits`]).
     pub copy_params: [u8; 32],
+    /// Refuses a read of the lanes a guarded VGPR write kept outside its guard where they have
+    /// no value (lanes given up on, or a value with no DXIL form), instead of reading the 0 the
+    /// write took for them. Off by default: 1,248 programs of the kept store that translate read
+    /// such lanes, most of them lanes the console compiler left undefined (docs/metal-backend.md,
+    /// "Lanes a guarded write keeps"). The native host sets it under
+    /// `VICTORY_REFUSE_UNKNOWN_KEPT_LANES=1`.
+    pub refuse_unknown_kept_lanes: bool,
     /// A compute program for dispatches that give thread counts, not group counts (the console's
     /// `DispatchX` with thread dimensions): the last group in a dimension is partial. The host
     /// runs whole groups, rounded up, and passes the counts ([`DISPATCH_THREADS`]); every thread
@@ -866,6 +873,7 @@ fn emit_fast(
         zero_copy_memory: options.zero_copy_memory,
         rect_list: options.rect_list,
         copy_params: options.copy_params,
+        refuse_unknown_kept_lanes: options.refuse_unknown_kept_lanes,
     };
     let guessed = graphics::is_guessed(c);
     let l = match lower::lower_graphics(&parts(st, res), guessed) {

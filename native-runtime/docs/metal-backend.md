@@ -769,40 +769,49 @@ and raises fence values.
   and 64-lane waves (`VICTORY_TEST_MASK_JOIN_PROGRAMS=5000`) match the console, 2,607 of which main
   refuses. Seen there and not changed: a vector instruction whose value is given up on under a guard,
   then written again under another guard, left the lanes outside both guards 0 instead of refusing
-  (fixed in the next item); and the translation takes a join of two data values per lane, which the
+  (the next item: the earlier value where there is one, a known gap where there is none); and the translation takes a join of two data values per lane, which the
   console compiler never needs (it keeps such a value in a VGPR), so the random programs avoid that.
-- **Lanes a guarded write keeps are the register's earlier value, or a refusal** (29 November; issue
-  #5, on top of the item above). A VGPR write under a lane guard is `select(guard, new, old)`, and
-  where `old` had no DXIL form (`Val::Missing`: an instruction given up on, a first interpolation
-  half, a lane mask read as data) `Lower::write_placed` took 0 for it, so the lanes outside the guard
-  read 0 where the console keeps what the register held: a silent wrong value. Now each guarded VGPR
-  write, and each VGPR an instruction given up on writes under a guard, records what it keeps
-  (`Lower::keeps`: the old value and the guard). The lanes outside are made from the earliest value
-  that has a form, through writes given up on (whose own outside lanes kept it) (`Lower::kept_value`),
-  so a value given up on in some lanes and written again in the same ones leaves the others what they
-  held. They are checked only when the write is read (`Lower::get`, `Lower::kept_lanes`): the reader's
-  lanes (its guard, when it reads each lane's own: not DPP, a lane read or write, a swizzle, a permute,
-  an image instruction or an export; every lane elsewhere) are followed back through the guards, and
-  where some may reach lanes given up on, or a value with no form, the read fails with that value's
-  reason, as a direct read of it does. A phi reached that way is live in those lanes
-  (`Lower::live_edges`, with their conditions); before, keeping a phi never made it live, so its
-  edges with no value were zeros. The conditions are the structurisation's lane booleans: two
-  compares whose lanes nest (below 16, below 20) are not known to, and refuse. Sweep of the 31,597
-  kept containers (#40's branch against this one): 0 newly translated; 179 change output (lanes that
-  were 0 now hold the earlier value or a join's real value; 9 of them bound in the runs on this
-  machine); 1,248 that translated are refused (27 bound in those runs): 1,040 for "the first half of
-  an interpolation" (a first `v_interp_p1` half kept, through a join, outside a later guarded write
-  and read by unguarded arithmetic), 138 "a lane mask holding lanes elsewhere read as data: not written
-  by a scalar ALU instruction", 26 "...: the EXEC a saveexec keeps...", 26 "a hardware SGPR input",
-  and 18 of five other reasons; 21 refused programs stop at another reason first. The Metal Shader
-  Converter takes all 179 changed programs (one process each, 0 crashes). Tests:
-  `lower::tests::lanes_a_guarded_write_keeps_from_a_value_given_up_on_are_not_zero`, and on the GPU
-  `mask_join_tests::lanes_outside_a_guarded_write_keep_what_they_held_before_a_value_given_up_on` and
-  `...::a_lane_given_up_on_is_never_read_as_zero` (an instruction the translation gives up on,
-  `v_lerp_u8`, as `Node::GiveUp`; all fail on #40's branch with zeros), and the random programs now
-  give values up (half of them; the wave model marks those lanes unknown, and a program reading one
-  must be refused) and read the register into data VGPRs that later guarded writes keep: 5,000
-  programs, 0 mismatches, 0 translated that read a lane given up on.
+- **Lanes a guarded write keeps: the register's earlier value where there is one; a known gap where
+  there is none** (29 November; issue #5, on top of the item above). A VGPR write under a lane guard
+  is `select(guard, new, old)`, and where `old` had no DXIL form (`Val::Missing`: an instruction given
+  up on, a first interpolation half, a lane mask read as data) `Lower::write_placed` took 0 for it, so
+  the lanes outside the guard read 0 where the console keeps what the register held. Each guarded
+  VGPR write, and each VGPR an instruction given up on writes under a guard, now records what it keeps
+  (`Lower::keeps`: the old value and the guard). The lanes outside are made from the earlier value
+  through writes given up on, whose own outside lanes kept it (`Lower::kept_value`): a value given up
+  on in some lanes and written again in the same or more lanes leaves the others what they held, not
+  0. A read of such a write also reads the joins its outside lanes kept (`Lower::get`,
+  `Lower::kept_lanes`, `Lower::live_edges`), so their edges are made (a mask's number, a loaded
+  input) instead of left 0; an edge only such a read needs that cannot be made stays 0.
+  - **Known gap: lanes with no earlier value still read 0.** Where the lanes a read reaches (the
+    reader's guard when it reads each lane's own value, else every lane, followed back through the
+    guards with the structurisation's lane booleans) include lanes given up on or a value with no
+    form, the translation goes on with the 0, as before. Refusing those reads instead
+    (`Options::refuse_unknown_kept_lanes`, set by the native host under
+    `VICTORY_REFUSE_UNKNOWN_KEPT_LANES=1`, off by default) refuses 1,248 programs of the kept store
+    that translate (27 bound in the runs on this machine): 1,040 "the first half of an
+    interpolation" (a `v_interp_p1` half kept through a join outside a later guarded write and read
+    by unguarded arithmetic), 138 "a lane mask holding lanes elsewhere read as data: not written by
+    a scalar ALU instruction", 26 "...: the EXEC a saveexec keeps, or a mask written with EXEC", 26
+    "a hardware SGPR input", 6 "an opaque lane mask", 4 "...: shifted on the host's lanes", 4 "a lane
+    mask read as data", 2 "a carry-in from an untracked mask", 1 "a lane-mask join of an untracked
+    mask: data whose high dword is not known", 1 "a constant lane mask"; 21 refused programs also
+    stop earlier, at "the first half of an interpolation". Most read lanes the console compiler left
+    undefined (arithmetic hoisted out of a branch, its result in those lanes unused), where any value
+    is right, but the translation cannot tell those from lanes a program uses, and two compares whose
+    lanes nest (below 16, below 20) are not known to. So dropping those draws was judged worse than
+    the 0; the switch is there to measure them in a run.
+  - Sweep of the 31,597 kept containers (#40's branch against this one, default options): 0 newly
+    translated, 0 regressions, 6 programs change output (none bound in the runs on this machine; with
+    the switch they are refused, "an opaque lane mask"); the Metal Shader Converter takes all 6 (one
+    process each, 0 crashes).
+  - Tests: `lower::tests::lanes_a_guarded_write_keeps_from_a_value_given_up_on_are_not_zero`; on the
+    GPU `mask_join_tests::lanes_outside_a_guarded_write_keep_what_they_held_before_a_value_given_up_on`
+    (an instruction the translation gives up on, `v_lerp_u8`, as `Node::GiveUp`; 5 shapes, which read
+    0 on #40's branch) and `...::a_lane_given_up_on_and_read_is_refused_with_the_switch`. The random
+    programs give values up in half of them and read the register into data VGPRs that later guarded
+    writes keep; a program with a value given up on and not written over at once runs with the
+    switch, where reading a lane given up on must be refused: 5,000 programs, 0 mismatches.
 - **Title memory at computed addresses: the pool-offset contract** (`native/addr.rs`, compute shaders). A
   shader that reads or writes through a pointer it computes (`global_*`, `s_load` from a loaded address,
   atomics, BVH nodes) finds the memory through the translator's page table (`emit` "Title memory"): per

@@ -25,8 +25,19 @@ pub fn options() -> Options {
     Options {
         wave32_host: true,
         zero_copy_memory: true,
+        refuse_unknown_kept_lanes: refuse_unknown_kept_lanes(),
         ..Options::default()
     }
+}
+
+/// `VICTORY_REFUSE_UNKNOWN_KEPT_LANES=1`: refuse programs that read lanes a guarded write kept
+/// from a value the translation has none of ([`Options::refuse_unknown_kept_lanes`]), to measure
+/// what the 0 they read now costs. Unset or anything else: off.
+fn refuse_unknown_kept_lanes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_REFUSE_UNKNOWN_KEPT_LANES").is_ok_and(|v| v.trim() == "1")
+    })
 }
 
 /// A console shader container as DXIL for the native host.
