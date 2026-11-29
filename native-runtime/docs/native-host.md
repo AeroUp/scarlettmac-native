@@ -3124,6 +3124,25 @@ but no formats, and would have to first.
 title's pieces, the host's options. The story-load log of issue #110 (Series S) has three
 compute programs refused with the old message.
 
+One load can hold several descriptors: the console compiler loads two adjacent image
+descriptors of a table with one `s_load_dwordx16`. Every dword of a load used to be taken
+relative to the first descriptor the program uses from it, so the second image's size dwords
+(load dwords 9 and 10) were "a dword outside the descriptor". A pass that stops there is lowered
+once more with each dword given by the descriptor it is in, the one the program uses at the
+greatest first dword at or below it (`Lower::descriptor_groups`; `lower_graphics` retries as it
+does for image dwords 5 to 7), so programs that read no such dword lower as before. A dword past
+the end of its descriptor, or of one the program never uses as a descriptor, is still refused;
+another descriptor's own refusal (a cube view, a constant buffer) is kept for its dwords and
+stops the program only where they are read. The world's 64x64x64 volume compute
+`7b38de487d3fa16a` (Series S) had this shape: refused, its dispatches were dropped every frame,
+and the RGBA16F volume it writes (and `cd4e49742135ce3b` then reads and writes in place) kept
+what its memory held. That volume is the first texture in pass order with non-finite texels in
+the pass traces of the pink-screen runs (11 to 24,416 of 262,144; main and branch alike), ahead
+of 8k to 23k non-finite texels in a 960x540 bloom target. Tests:
+`the_dwords_of_a_loads_second_image_descriptor_read_as_data_are_its_own` (`victory-shader`)
+and `heap_tests::the_second_image_descriptor_of_a_load_gives_its_own_size` (`victory-gpu`,
+on the GPU: an 8x4 texture beside a 1x1 one reads its own width and height bits).
+
 Most pixel programs refused with these reasons (and with "a descriptor read only as data") read no
 descriptor word at all (27 November, offline corpus). The console compiler reuses a register that
 last held a descriptor dword (often a sampler's, loaded from the sampler heap) for a constant it

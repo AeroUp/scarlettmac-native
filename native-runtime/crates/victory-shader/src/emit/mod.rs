@@ -1242,6 +1242,87 @@ mod tests {
         }
     }
 
+    /// A compute program that loads two image descriptors with one `s_load_dwordx16` (table
+    /// dwords 0 and 8), loads texel (0, 0) through the first and, if `second`, through the
+    /// second too, and stores the scalars `read` names (`v_mov_b32 v10, s<n>`,
+    /// `v_mov_b32 v11, s<n>`) and the two texels' green channels through the raw UAV at table
+    /// dword 16: dwords 0 to 3 of the UAV.
+    fn two_images_in_one_load(read: [u32; 2], second: bool) -> Vec<u8> {
+        use crate::native::tests::{fspx, fspx_resource};
+        let words = [
+            0xBE8A_0304, // s_mov_b32 s10, s4
+            0xBE8B_0380, // s_mov_b32 s11, 0
+            0xF410_0405,
+            0xFA00_0000, // s_load_dwordx16 s[16:31], s[10:11], 0x0
+            0xF408_0305,
+            0xFA00_0040, // s_load_dwordx4 s[12:15], s[10:11], 0x40
+            0x7E00_0280, // v_mov_b32 v0, 0
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0x7E0E_0280, // v_mov_b32 v7, 0
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xF000_1F08,
+            0x0004_0200, // image_load v[2:5], v[0:1], s[16:23] dmask:0xf dim:2D unorm
+            if second { 0xF000_1F08 } else { 0xBF80_0000 },
+            if second { 0x0006_0600 } else { 0xBF80_0000 }, // image_load v[6:9], v[0:1], s[24:31] (or s_nop)
+            read[0],     // v_mov_b32 v10, s<n>
+            read[1],     // v_mov_b32 v11, s<n>
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0xE070_0000,
+            0x8003_0A00, // buffer_store_dword v10, off, s[12:15], 0
+            0xE070_0004,
+            0x8003_0B00, // buffer_store_dword v11, off, s[12:15], 0 offset:4
+            0xE070_0008,
+            0x8003_0300, // buffer_store_dword v3, off, s[12:15], 0 offset:8
+            0xE070_000C,
+            0x8003_0700, // buffer_store_dword v7, off, s[12:15], 0 offset:12
+            0xBF81_0000, // s_endpgm
+        ];
+        let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        // Two 2D SRVs of 8 dwords at table dwords 0 and 8, a raw UAV at 16 (the table in s4).
+        let image = |offset: u32, register: u32| {
+            let mut r = fspx_resource(0, 3, offset, register, 4, 0);
+            (r[16], r[20]) = (4, 8);
+            r
+        };
+        let records = [image(0, 0), image(8, 1), fspx_resource(3, 3, 16, 0, 4, 0)];
+        let part = fspx(&code, 5 << 1, [32, 1, 1], true, &records);
+        crate::dxbc::build(&[(FourCC::ACCC, &part)])
+    }
+
+    /// Dwords 1 and 2 (the width and height bits) of the second of two image descriptors one
+    /// `s_load_dwordx16` holds, read as data, are that descriptor's: they were taken for dwords
+    /// 9 and 10 of the first and refused ("a dword outside the descriptor"), so a world volume
+    /// compute of this shape (`7b38de487d3fa16a`) dropped every dispatch and the volume it
+    /// writes kept whatever its memory held. Read beside the first descriptor alone (the
+    /// second never used as one), the same dwords stay refused.
+    #[test]
+    fn the_dwords_of_a_loads_second_image_descriptor_read_as_data_are_its_own() {
+        let (s25, s26) = (0x7E14_0219, 0x7E16_021A); // v_mov_b32 v10, s25 / v11, s26
+        for wave32_host in [false, true] {
+            let options = Options {
+                wave32_host,
+                ..Options::default()
+            };
+            let c = two_images_in_one_load([s25, s26], true);
+            translate_with(&c, options).expect("the second image's sizes translate");
+            // s17, s18: the first image's own dwords 1 and 2.
+            let c = two_images_in_one_load([0x7E14_0211, 0x7E16_0212], true);
+            translate_with(&c, options).expect("the first image's sizes translate");
+            let c = two_images_in_one_load([s25, s26], false);
+            let err = translate_with(&c, options).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ShaderError::Unsupported {
+                        what: "a descriptor's address or format read as data: a dword outside the descriptor",
+                        ..
+                    }
+                ),
+                "{err}"
+            );
+        }
+    }
+
     #[test]
     fn indexed_move_initializes_an_input_before_its_first_use() {
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]

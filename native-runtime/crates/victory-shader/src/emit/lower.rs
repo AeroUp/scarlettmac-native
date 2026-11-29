@@ -193,6 +193,9 @@ pub(crate) fn lower_graphics(parts: &Parts, guessed: bool) -> Result<Lowered, Sh
     // A dword of an image's descriptor that the program reads but the lazy pass could not make
     // (a loop-carried value, a use that is no number) is made at its load on one more pass.
     let mut eager_image_dwords = false;
+    // The dwords of a load's other descriptors (beside the first it holds) read as data are made
+    // from their own views on one more pass.
+    let mut descriptor_groups = false;
     // Barycentric input VGPRs a program reads as data are loaded from `SV_Barycentrics` only on
     // a pass after one they refused. The passes before keep them unknown, so a program that
     // never needs them (a value that keeps one only in lanes or a half nothing reads) translates
@@ -203,6 +206,7 @@ pub(crate) fn lower_graphics(parts: &Parts, guessed: bool) -> Result<Lowered, Sh
         PASSES.set(PASSES.get() + 1);
         let mut lower = Lower::new(parts, &bad, console, guessed);
         lower.eager_image_dwords |= eager_image_dwords;
+        lower.descriptor_groups = descriptor_groups;
         lower.eager_barycentrics = eager_barycentrics;
         match lower.run() {
             Ok(l) => return Ok(l),
@@ -227,6 +231,16 @@ pub(crate) fn lower_graphics(parts: &Parts, guessed: bool) -> Result<Lowered, Sh
                 // pass puts at the load, so let them be tried again.
                 bad.retain(|_, w| *w != DESCRIPTOR_IMAGE_REST);
                 eager_image_dwords = true;
+            }
+            // A dword of a load's other descriptor read as data, or a join with one that gave up:
+            // once more with those dwords made from their own descriptors' views.
+            Err(Stop::Fail(ShaderError::Unsupported { what, .. }))
+                if !descriptor_groups
+                    && (what == DESCRIPTOR_OUTSIDE
+                        || bad.values().any(|&w| w == DESCRIPTOR_OUTSIDE)) =>
+            {
+                bad.retain(|_, w| *w != DESCRIPTOR_OUTSIDE);
+                descriptor_groups = true;
             }
             // Refused for a barycentric read as data, or after a join with one gave up: once more
             // with them loaded.
@@ -342,6 +356,10 @@ struct Lower<'a> {
     /// Make image dwords 5 to 7 at the load: the pass after a phi could not be made from the
     /// values the first pass had (a loop-carried dword is then defined where the load is).
     eager_image_dwords: bool,
+    /// Give each dword of a descriptor load from the descriptor it is in (the one the program
+    /// uses at the greatest first dword at or below it), not all from the load's first
+    /// descriptor: the pass after one stopped at [`DESCRIPTOR_OUTSIDE`].
+    descriptor_groups: bool,
     floats: Map<Value, V>,
     /// Values (missing in `vals`) whose low 16 bits are known: a 16-bit
     /// result written over a value with no DXIL form keeps its high half.
@@ -360,8 +378,8 @@ struct Lower<'a> {
     pending_masks: Vec<(V, usize, usize)>,
     /// [`Lower::unneeded_edges`], made at the first join that asks.
     unneeded: std::cell::OnceCell<Set<(Value, usize)>>,
-    /// [`Lower::load_use`], made at the first descriptor load read as data.
-    load_uses: std::cell::OnceCell<Map<Site, (Site, u8)>>,
+    /// [`Lower::load_uses`], made at the first descriptor load read as data.
+    load_uses: std::cell::OnceCell<Map<Site, Vec<(Site, u8)>>>,
     data_phis: Vec<(V, usize, usize)>,
     /// [`Lower::spill_slot`]: the phi made for lane `.1` of VGPR phi `.0`, and those whose
     /// incoming values are still to fill (block, phi index, lane).
@@ -694,6 +712,23 @@ const LANE_MASK: Why = "a lane mask read as data";
 /// the program reads them otherwise ([`Lower::get`]); a refused shader names this.
 const DESCRIPTOR_IMAGE_REST: Why =
     "a descriptor's address or format read as data: an image's dwords 5 to 7";
+
+/// What [`Lower::descriptor_words`] gives of one descriptor: its dwords the host has a value for
+/// (by dword of the descriptor), whether it is an image's, and an image's level count for
+/// dwords 5 to 7 made where they are read.
+struct DescriptorWords {
+    words: Vec<(u32, V)>,
+    image: bool,
+    rest: Option<V>,
+}
+
+/// A dword of a descriptor load that is in no descriptor the program uses from it, as far as the
+/// load's first descriptor tells, read as data. One load can hold several descriptors (an
+/// `s_load_dwordx16` of two images): [`Lower::descriptor_data`] gives the dwords of the others
+/// from their own views when lowering again after a pass stopped here, so a program that reads
+/// none of them lowers as it did.
+const DESCRIPTOR_OUTSIDE: Why =
+    "a descriptor's address or format read as data: a dword outside the descriptor";
 
 /// `VICTORY_DEBUG_PS=id`: the colour every float export of a pixel program writes, the low three
 /// bytes (red first) of the 32-bit FNV-1a hash of its console code (a container's `ACCC` code
@@ -1237,6 +1272,7 @@ impl<'a> Lower<'a> {
             vals: Map::default(),
             image_dwords: Map::default(),
             eager_image_dwords: bad.values().any(|&w| w == DESCRIPTOR_IMAGE_REST),
+            descriptor_groups: false,
             floats: Map::default(),
             low16: Map::default(),
             high16: Map::default(),
@@ -7420,24 +7456,28 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// Where the program uses the descriptor that load `site` reads, and the load's first
-    /// dword of it: the first resource descriptor (in their order) with that load among its
-    /// sources. One table for all loads: searching every descriptor's sources for each load
-    /// read as data, and again for each load of the same address, took a pixel shader with
-    /// some hundreds of each tens of seconds.
-    fn load_use(&self, site: Site) -> Option<(Site, u8)> {
+    /// Where the program uses the descriptors that load `site` reads, and the load's first
+    /// dword of each: for each first dword, the first resource descriptor (in their order)
+    /// with that load and dword among its sources, the load's first descriptor first. One table
+    /// for all loads: searching every descriptor's sources for each load read as data, and
+    /// again for each load of the same address, took a pixel shader with some hundreds of each
+    /// tens of seconds.
+    fn load_uses(&self, site: Site) -> &[(Site, u8)] {
         let uses = self.load_uses.get_or_init(|| {
-            let mut uses = Map::default();
+            let mut uses: Map<Site, Vec<(Site, u8)>> = Map::default();
             for d in self.x.res.descriptors.iter().filter(|d| d.role == Role::Resource) {
                 for l in d.source.leaves() {
                     if let Source::Loaded { load, first } = *l {
-                        uses.entry(load).or_insert((d.site, first));
+                        let at = uses.entry(load).or_default();
+                        if !at.iter().any(|u| u.1 == first) {
+                            at.push((d.site, first));
+                        }
                     }
                 }
             }
             uses
         });
-        uses.get(&site).copied()
+        uses.get(&site).map_or(&[], Vec::as_slice)
     }
 
     /// A descriptor load (`s_load_dword*` from a table or heap) whose dwords
@@ -7464,8 +7504,6 @@ impl<'a> Lower<'a> {
             "a descriptor's address or format read as data: a buffer's dword 3 (format and type)";
         const IMAGE_ADDRESS: Why =
             "a descriptor's address or format read as data: an image's base address (dword 0)";
-        const OUTSIDE: Why =
-            "a descriptor's address or format read as data: a dword outside the descriptor";
         let Fields::Smem {
             data: Some(Operand::Scalar { code, .. }),
             ..
@@ -7485,7 +7523,7 @@ impl<'a> Lower<'a> {
         // read only as data takes it from a load of the same descriptor that
         // the program uses (the compiler loads a descriptor again rather than
         // keep it, and queries sizes in loops of their own).
-        let use_of = |site: Site| self.load_use(site);
+        let use_of = |site: Site| self.load_uses(site).to_vec();
         // The VGPR a waterfall loop reads the first lane of.
         let lane_source = |v: Value| {
             let i = self.def_inst(v)?;
@@ -7505,17 +7543,90 @@ impl<'a> Lower<'a> {
                         && a.dynamic.and_then(lane_source) == b.dynamic.and_then(lane_source))
         };
         let address = self.scalar.get(&site);
-        let use_at = use_of(site).or_else(|| {
-            self.x
+        let mut uses = use_of(site);
+        if uses.is_empty() {
+            uses = self
+                .x
                 .res
                 .scalar
                 .iter()
                 .filter(|&(s, a)| *s != site && address.is_some_and(|b| same(a, b)))
-                .find_map(|&(s, _)| use_of(s))
-        });
-        let Some((at, first)) = use_at else {
+                .map(|&(s, _)| use_of(s))
+                .find(|u| !u.is_empty())
+                .unwrap_or_default();
+        }
+        let Some(&primary) = uses.first() else {
             return self.view_addresses(inst, site, code, count);
         };
+        // The descriptor each dword is given from: the load's first one, or (`descriptor_groups`)
+        // the one at the greatest first dword at or below it (a dword below them all stays with
+        // the first, and reads as outside it).
+        let groups = self.descriptor_groups;
+        let owner = |k: u32| {
+            if !groups {
+                return primary;
+            }
+            uses.iter()
+                .filter(|u| u32::from(u.1) <= k)
+                .max_by_key(|u| u.1)
+                .copied()
+                .unwrap_or(primary)
+        };
+        // The first descriptor's refusal stops the program, as before; another's stops it only
+        // where its dwords are read.
+        let mut made = vec![(primary, Ok(self.descriptor_words(site, primary)?))];
+        for k in 0..count {
+            let o = owner(k);
+            if !made.iter().any(|m| m.0 == o) {
+                let w = self.descriptor_words(site, o);
+                made.push((o, w));
+            }
+        }
+        for k in 0..count {
+            let o = owner(k);
+            let rel = k.wrapping_sub(u32::from(o.1));
+            let words = match &made.iter().find(|m| m.0 == o).expect("made above").1 {
+                Ok(w) => w,
+                Err(why) => {
+                    if let Some(v) = inst.write(Reg::S(code + k as u8)) {
+                        self.vals.insert(v, Val::Missing(why));
+                    }
+                    continue;
+                }
+            };
+            match words.words.iter().find(|w| w.0 == rel) {
+                Some(&(_, x)) => self.write(inst, Reg::S(code + k as u8), x, None),
+                None => {
+                    let why = match (words.image, rel) {
+                        (false, 0) => BUFFER_ADDRESS,
+                        (false, 1) => BUFFER_DWORD1,
+                        (false, 3) => BUFFER_FORMAT,
+                        (true, 0) => IMAGE_ADDRESS,
+                        (true, 5..=7) => DESCRIPTOR_IMAGE_REST,
+                        _ => DESCRIPTOR_OUTSIDE,
+                    };
+                    if let Some(v) = inst.write(Reg::S(code + k as u8)) {
+                        if let Some(levels) = words.rest
+                            && (5..=7).contains(&rel)
+                        {
+                            self.image_dwords.insert(v, (levels, rel as u8));
+                        }
+                        self.vals.insert(v, Val::Missing(why));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The dwords [`Lower::descriptor_data`] gives of the descriptor at dword `first` of load
+    /// `site`, which the program uses at `at`: by dword of that descriptor, those the host has a
+    /// value for (the view's sizes, and the addresses the view addresses table holds).
+    fn descriptor_words(
+        &mut self,
+        site: Site,
+        (at, first): (Site, u8),
+    ) -> Result<DescriptorWords, Why> {
         let src = Source::Loaded { load: site, first };
         let used = self.used_kind(&src);
         let ui: &Inst = &self.x.p.blocks[at.0].insts[at.1];
@@ -7663,31 +7774,11 @@ impl<'a> Lower<'a> {
                 w
             }
         };
-        for k in 0..count {
-            let rel = k.wrapping_sub(u32::from(first));
-            match words.iter().find(|w| w.0 == rel) {
-                Some(&(_, x)) => self.write(inst, Reg::S(code + k as u8), x, None),
-                None => {
-                    let why = match (image.is_some(), rel) {
-                        (false, 0) => BUFFER_ADDRESS,
-                        (false, 1) => BUFFER_DWORD1,
-                        (false, 3) => BUFFER_FORMAT,
-                        (true, 0) => IMAGE_ADDRESS,
-                        (true, 5..=7) => DESCRIPTOR_IMAGE_REST,
-                        _ => OUTSIDE,
-                    };
-                    if let Some(v) = inst.write(Reg::S(code + k as u8)) {
-                        if let Some(levels) = rest
-                            && (5..=7).contains(&rel)
-                        {
-                            self.image_dwords.insert(v, (levels, rel as u8));
-                        }
-                        self.vals.insert(v, Val::Missing(why));
-                    }
-                }
-            }
-        }
-        Ok(())
+        Ok(DescriptorWords {
+            words,
+            image: image.is_some(),
+            rest,
+        })
     }
 
     /// `s_load_dword*` from the root signature's memory: user-data dwords.
