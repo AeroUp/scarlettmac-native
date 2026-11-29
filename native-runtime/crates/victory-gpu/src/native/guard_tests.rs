@@ -69,9 +69,9 @@ enum Node {
     /// `dst = op(src0, v[src1])`.
     Valu(BinOp, u32, Src, u32),
     /// `vcc = src0 op v[src1]` in each lane on (off lanes get 0), then `v_cndmask_b32 dst, a,
-    /// v[b], vcc`. A compare is read where it is made: the console compiler reads VCC after the
-    /// branch structure that wrote it never, and a lane that left a loop early holds 0 there
-    /// (the lanes the translation follows one by one each hold their own last compare).
+    /// v[b], vcc`. A compare is read where it is made: a lane that left a loop early holds 0 in
+    /// VCC after it on the console, and its own last compare in the translation
+    /// (`vcc_after_a_loop_holds_only_the_lanes_of_its_last_iteration`).
     Select((CmpOp, Src, u32), u32, Src, u32),
     /// A compare, `s_and_saveexec`, the arm, and for an else `s_andn2 exec, saved, exec` and its
     /// arm, then `s_or exec, exec, saved`; `skip`s are `s_cbranch_execz` over an arm.
@@ -640,6 +640,52 @@ fn the_upper_half_of_a_wave64_reads_the_waves_first_lane() {
     }
 }
 
+/// A loop each lane leaves after `1 + lane % 4` iterations, adding one to `v1` in each.
+fn uneven_loop(k: u32) -> Node {
+    Node::Loop {
+        k,
+        add: 0,
+        body: vec![V1_PLUS_1],
+    }
+}
+
+// Not fixed: each lane leaves a loop on its own, and what runs after it relies on the host
+// compiler running the lanes together again, which Apple's does not always do. The fix (lanes
+// that leave a loop together, as on the console) is designed in `docs/metal-backend.md`, "Lane
+// reads in divergent code".
+
+#[test]
+#[ignore = "lanes leave a divergent loop one by one (docs/metal-backend.md)"]
+fn a_lane_read_after_two_divergent_loops_waits_for_every_lane() {
+    let Some(mut g) = Gpu::new() else { return };
+    // Lane 30 leaves the first loop after 3 iterations, lanes 3, 7, ... after 4; those read
+    // lane 30 apart from it and get 0. (A 64-lane wave reads through the exchange: right.)
+    let p = [
+        uneven_loop(0),
+        Node::ReadLane {
+            src: 4,
+            lane: 30,
+            dst: 4,
+        },
+        uneven_loop(1),
+    ];
+    g.check(&p, false).unwrap();
+}
+
+#[test]
+#[ignore = "lanes leave a divergent loop one by one (docs/metal-backend.md)"]
+fn vcc_after_a_loop_holds_only_the_lanes_of_its_last_iteration() {
+    let Some(mut g) = Gpu::new() else { return };
+    for wave64 in [false, true] {
+        // The loop's last compare: lanes 3, 7, ... (four iterations) set, the others 0.
+        let p = [
+            uneven_loop(0),
+            Node::Valu(BinOp::Cndmask, 2, Src::V(3), 4),
+        ];
+        g.check(&p, wave64).unwrap();
+    }
+}
+
 // ---- random programs ----
 
 struct Rng(u64);
@@ -723,9 +769,9 @@ impl Gen {
                 Node::Store(r.data(), self.sites - 1)
             }
             36..=39 => Node::Atomic(r.data()),
-            // Not after a loop: lanes that left it early may run on before the others do (the
-            // host reconverges at no fixed point), and a lane read then misses them, in the
-            // translation before #20's change too.
+            // Not after a loop: lanes that left it early may run the read apart from those that
+            // left last, and then miss them (`a_lane_read_after_two_divergent_loops_waits_for_every_lane`,
+            // `docs/metal-backend.md`).
             40..=47 if converged && self.loops == 0 => Node::ReadLane {
                 src: r.data(),
                 lane: r.below(u64::from(self.lanes)),

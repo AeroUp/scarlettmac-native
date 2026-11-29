@@ -910,7 +910,7 @@ The random programs of #20 (`victory-gpu`, `native/guard_tests.rs`) found four g
 
 **`v_readfirstlane_b32` under a guard with no branch** (fixed). The result is a scalar, so the instruction has
 no guard of its own, and the host's `WaveReadLaneFirst` reads the first thread that runs. Where EXEC was
-narrowed by a branch that is EXEC's first lane. Where it was narrowed without a branch, every thread runs the
+narrowed by a branch, that is EXEC's first lane. Where it was narrowed without a branch, every thread runs the
 read, so it read the host wave's first thread. Now such a read (`Lower::first_lane`) takes the lowest bit of
 the ballot of its guard and reads that lane with `WaveReadLaneAt`; with no bit set it reads lane 0, as the
 console does with EXEC empty. A read with no guard, or with a guard that has no form, is unchanged, and so are
@@ -929,12 +929,57 @@ of more than 32 lanes on a 32-lane host; a waterfall loop's reads do not. Where 
 together (behind a per-lane branch, in a per-lane loop) each still reads its own half's first lane: the halves
 never meet there, so no exchange is possible, and the program is not refused for it. Where `halves` is on only
 for these reads (`exchange_optional`), another operation reaching across the halves where they do not arrive
-together (a lane mask read as data) keeps its host wave's result as before (`Lower::host_fallback`) instead of
+together (`wide_ballot`, `wide_read_lane`) keeps its host wave's result as before (`Lower::host_fallback`) instead of
 refusing the program; two programs of the corpus need that. A scalar branch on a first-lane read's result is
 still not taken as uniform across the halves (`split_scc`), though at an exchange site it now is; trusting
 those would let more programs place barriers (not done). Corpus: 234 outputs changed, all wave64 compute
 programs of more than 32 lanes with such a read (400 translate), and no regression.
 
+**A lane read after a loop whose lanes leave at different iterations, and VCC read after one** (not fixed;
+design below). The fast path makes the loop's `s_cbranch_execnz` a branch on the lane's own bit, so each lane
+leaves the loop on its own, and code after the loop relies on the host compiler running the lanes that left
+early together with those that left last. HLSL and DXIL do not promise that, and Apple's compiler does not
+always do it. The smallest program found by the random generator, in a 32-lane wave: a loop that lane `l`
+leaves after `1 + l % 4` iterations, `v_readlane_b32` of lane 30, a second loop with the same counts. The
+lanes that left the first loop last (3, 7, ...) read 0: they ran the lane read apart from lane 30. Probes of
+that shape (`guard_tests`, all on the GPU):
+
+- It depends on what the compiler can see. Of seven pairs of loop counts, six fail with the limits as the
+  generator writes them (`1 + (l + k) % 4`), three when each limit adds a user SGPR the compiler cannot know
+  is 0, and one when the read takes its lane from an SGPR. Two loops counted alike fail in all three.
+- A store between the read and the second loop, or no second loop, hides it.
+- Declaring `waveReadLaneAt` `noduplicate`, or `convergent` (attribute kind 43, which the converter accepts),
+  changes nothing.
+- In a 64-lane wave the same read goes through the exchange, whose group barriers every thread reaches, and
+  reads right.
+
+So no attribute or operand of the read fixes it: the lanes have to leave the loop together, as on the
+console. VCC (bug 4) has the same cause: on the console a compare in a later iteration writes 0 for a lane
+that has left (it is off), so after the loop only the lanes of the last iteration hold its compare; on the
+host a lane that left early holds its own last compare, 1. Fixing it from the lane alone needs the iteration
+the whole wave left at, a cross-lane fact after the loop, which has the same problem.
+
+Design: **loops whose lanes leave together** (`structure` and `lower`), where a lane read follows.
+
+1. In `structure`, a loop latch's `s_cbranch_execnz` (or `execz` out of the loop) becomes a branch on a new
+   atom `Atom::Any(mask)`: some lane of the console wave has the mask's bit, the same in every lane, like an
+   SCC. Lanes whose EXEC bit is off then go round with the others, as on the console. The path-sensitive pass
+   already handles that: `reach` in the body no longer implies EXEC, so the body's instructions get the EXEC
+   guards they need, and a compare's mask is ANDed with EXEC, which gives VCC its console value after the loop
+   (bug 4) with no special case. Stores and atomics follow their guards.
+2. In `lower`, `Atom::Any` is `WaveActiveAnyTrue` of the bit over the host wave where a host wave is a console
+   wave. With `halves` it is a wide ballot through the exchange (two barriers per iteration), so only for a
+   loop whose entry is an exchange site; elsewhere each host wave's own any-true still makes the loop uniform
+   in each half, so reads within a half are right, and reads across the halves are refused there as now.
+3. Only for loops that need it: a loop from whose exits a cross-lane operation (a lane read, a ballot read as
+   data, DPP, `ds_swizzle`, a whole-wave section) or a read of a mask a compare in the loop wrote is reached
+   before the program ends. Other loops keep per-lane exits, which cost no guards. The cost where it applies:
+   guards on the body (`Guarded` runs remove most of their selects) and lanes idling through the last
+   iterations, as on the console.
+4. Checks: the two ignored tests in `guard_tests` (`a_lane_read_after_two_divergent_loops_waits_for_every_lane`,
+   `vcc_after_a_loop_holds_only_the_lanes_of_its_last_iteration`), then the random generator with lane reads
+   after loops and `v_cndmask_b32` reading VCC anywhere (its model must then skip an arm a branch skips with no
+   lane on, which today it runs with EXEC empty: a compare there would write VCC).
 
 ## Where the host's lock goes (`VICTORY_TRACE_LOCK=1`, 29 November)
 
