@@ -402,6 +402,165 @@ impl Bools {
         r
     }
 
+    /// A copy to make more nodes in (the `ite` cache left behind): node ids stay the same.
+    pub(crate) fn fork(&self) -> Bools {
+        Bools {
+            nodes: self.nodes.clone(),
+            unique: self.unique.clone(),
+            memo: Map::default(),
+            atoms: self.atoms.clone(),
+            born: self.born.clone(),
+            ids: self.ids.clone(),
+            overflow: self.overflow,
+        }
+    }
+
+    /// A function equal to `f` in every lane where `care` holds, and smaller than `f` if it can
+    /// be (Coudert and Madre's restrict): what `f` says in lanes outside `care` is left to
+    /// whatever makes it smallest. It tests only atoms `f` tests, so it can be written wherever
+    /// `f` can. `care` is first weakened to what it says about those atoms (the others
+    /// quantified out), which only widens the lanes it must agree in. The result is checked
+    /// ([`Bools::agree`]); if that fails, it is not smaller, `f` writes no select
+    /// ([`Bools::chooses`]) or the table would overflow, `f` is returned unchanged.
+    pub(crate) fn within(&mut self, f: Bool, care: Bool) -> Bool {
+        if self.overflow || care == Bool::TRUE || care == Bool::FALSE {
+            return f;
+        }
+        // Only a select costs much to write: a condition with none is left as it is.
+        if !self.chooses(f) {
+            return f;
+        }
+        let nodes = self.nodes.len();
+        // What the care set says about `f`'s atoms alone: the others quantified out once.
+        let mut keep = self.vars(f);
+        keep.sort_unstable();
+        let care = self.project(care, &keep, &mut Map::default());
+        let r = if care == Bool::TRUE { f } else { self.within_in(f, care, &mut Map::default()) };
+        if self.overflow {
+            // Undo every node made here: the caller's table stays as it was.
+            self.overflow = false;
+            self.nodes.truncate(nodes);
+            self.unique.retain(|_, b| (b.0 as usize) < nodes);
+            // A cache: its keys may name the nodes undone.
+            self.memo.clear();
+            return f;
+        }
+        if r != f && self.agree(r, f, care, &mut Set::default()) && self.size(r) < self.size(f) {
+            r
+        } else {
+            f
+        }
+    }
+
+    fn within_in(&mut self, f: Bool, c: Bool, memo: &mut Map<(Bool, Bool), Bool>) -> Bool {
+        if self.overflow {
+            return f;
+        }
+        // No lane: anything will do, and `f` itself is smallest to keep.
+        if c == Bool::FALSE || c == Bool::TRUE || f == Bool::TRUE || f == Bool::FALSE {
+            return f;
+        }
+        if f == c {
+            return Bool::TRUE;
+        }
+        if let Some(&r) = memo.get(&(f, c)) {
+            return r;
+        }
+        let (fv, flo, fhi) = self.nodes[f.0 as usize];
+        let (cv, clo, chi) = self.nodes[c.0 as usize];
+        let r = if cv < fv {
+            // `f` does not test `c`'s top atom: the lanes cared about are those of either value.
+            let c = self.or(clo, chi);
+            self.within_in(f, c, memo)
+        } else {
+            let (c0, c1) = self.split(c, fv);
+            if c0 == Bool::FALSE {
+                self.within_in(fhi, c1, memo)
+            } else if c1 == Bool::FALSE {
+                self.within_in(flo, c0, memo)
+            } else {
+                let lo = self.within_in(flo, c0, memo);
+                let hi = self.within_in(fhi, c1, memo);
+                self.mk(fv, lo, hi)
+            }
+        };
+        memo.insert((f, c), r);
+        r
+    }
+
+    /// `c` with every variable not in `keep` (sorted) existentially quantified.
+    fn project(&mut self, c: Bool, keep: &[u32], memo: &mut Map<Bool, Bool>) -> Bool {
+        if self.overflow {
+            return Bool::TRUE;
+        }
+        let (v, lo, hi) = self.nodes[c.0 as usize];
+        if v == TERMINAL {
+            return c;
+        }
+        // Nothing kept from here down, and a node is met by some lane.
+        if keep.last().is_none_or(|&last| v > last) {
+            return Bool::TRUE;
+        }
+        if let Some(&r) = memo.get(&c) {
+            return r;
+        }
+        let l = self.project(lo, keep, memo);
+        let h = self.project(hi, keep, memo);
+        let r = if keep.binary_search(&v).is_ok() { self.mk(v, l, h) } else { self.or(l, h) };
+        memo.insert(c, r);
+        r
+    }
+
+    /// Whether `a` and `b` are the same in every lane where `c` holds: a walk of the three
+    /// together that makes no node. The diagrams are canonical, so once `c` is true, `a` and `b`
+    /// agree only as the same node; until then `c` tests a variable, which the walk splits on.
+    fn agree(&self, a: Bool, b: Bool, c: Bool, seen: &mut Set<(Bool, Bool, Bool)>) -> bool {
+        if c == Bool::FALSE || a == b {
+            return true;
+        }
+        if c == Bool::TRUE {
+            return false;
+        }
+        if !seen.insert((a, b, c)) {
+            return true;
+        }
+        let top = |x: Bool| self.nodes[x.0 as usize].0;
+        let v = top(a).min(top(b)).min(top(c));
+        let ((a0, a1), (b0, b1), (c0, c1)) = (self.split(a, v), self.split(b, v), self.split(c, v));
+        self.agree(a0, b0, c0, seen) && self.agree(a1, b1, c1, seen)
+    }
+
+    /// Whether a node of `b` is written as a select: one whose low cofactor is not false and
+    /// whose high one is not true (the others are an `and`, an `or` or the atom).
+    pub(crate) fn chooses(&self, b: Bool) -> bool {
+        let (mut seen, mut stack) = (Seen::default(), vec![b]);
+        while let Some(b) = stack.pop() {
+            let (v, lo, hi) = self.nodes[b.0 as usize];
+            if v == TERMINAL || !seen.insert(b) {
+                continue;
+            }
+            if lo != Bool::FALSE && hi != Bool::TRUE {
+                return true;
+            }
+            stack.extend([lo, hi]);
+        }
+        false
+    }
+
+    /// The number of decision nodes of `b`.
+    pub(crate) fn size(&self, b: Bool) -> usize {
+        let (mut seen, mut stack, mut n) = (Seen::default(), vec![b], 0);
+        while let Some(b) = stack.pop() {
+            let (v, lo, hi) = self.nodes[b.0 as usize];
+            if v == TERMINAL || !seen.insert(b) {
+                continue;
+            }
+            n += 1;
+            stack.extend([lo, hi]);
+        }
+        n
+    }
+
     /// `b` with each atom that `known` decides replaced by its value. The
     /// atoms are replaced together, in one walk of `b`: cofactors for
     /// different variables commute, and a walk per atom made this cost the
@@ -456,6 +615,12 @@ pub struct Structured {
     pub reach: Vec<Bool>,
     /// The lane's bit of each lane-mask value, by its low dword's value.
     pub masks: Map<Value, Bool>,
+    /// A lane mask a join's phi takes along an edge, by block, edge (predecessor index) and the
+    /// mask's low dword, where a smaller function than [`Structured::masks`] gives the same bit
+    /// in every lane that takes the edge (those [`Structured::reach`] says enter the predecessor
+    /// and branch this way; [`Bools::within`]). Only those lanes read what the phi takes along
+    /// the edge. Not made in [`lockstep`], where every lane takes every edge.
+    pub joined: Map<(usize, usize, Value), Bool>,
     /// Lane masks not derived from EXEC or VALU results (constants, opaque
     /// values, uniform selects) resolved at uses such as `v_cndmask_b32`.
     pub other: Map<Value, Bool>,
@@ -1094,8 +1259,11 @@ impl<'a> Lanes<'a> {
         if self.b.overflow {
             return Err(TOO_LARGE);
         }
+        let masks: Map<Value, Bool> = self.masks.iter().map(|(&(lo, _), &m)| (lo, m)).collect();
+        let joined = if self.lockstep { Map::default() } else { self.joined(&masks, cond) };
         Ok(Structured {
-            masks: self.masks.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
+            masks,
+            joined,
             other: self.other.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
             highs: self
                 .masks
@@ -1122,6 +1290,41 @@ impl<'a> Lanes<'a> {
             reach: cond.to_vec(),
             lockstep: self.lockstep,
         })
+    }
+
+    /// [`Structured::joined`].
+    fn joined(
+        &mut self,
+        masks: &Map<Value, Bool>,
+        cond: &[Bool],
+    ) -> Map<(usize, usize, Value), Bool> {
+        let p = self.p;
+        let mut joined = Map::default();
+        for (block, b) in p.blocks.iter().enumerate() {
+            if b.phis.is_empty() {
+                continue;
+            }
+            for n in 0..self.incoming[block].len() {
+                let (q, taken) = self.incoming[block][n];
+                if b.preds.get(n) != Some(&q) {
+                    continue;
+                }
+                // Lanes taking the edge: those entering `q` that branch this way (either way
+                // when both edges lead here, as the lowering joins them in one block).
+                let both =
+                    p.blocks[q].exit.successors().iter().filter(|&&s| s == block).count() > 1;
+                let care = if both { cond[q] } else { self.edge(cond[q], q, taken) };
+                for phi in &b.phis {
+                    let Some(&arg) = phi.args.get(n) else { continue };
+                    let Some(&m) = masks.get(&arg) else { continue };
+                    let r = self.b.within(m, care);
+                    if r != m {
+                        joined.insert((block, n, arg), r);
+                    }
+                }
+            }
+        }
+        joined
     }
 
     fn key(&self, value: impl Fn(Reg) -> Option<Value>, code: u8) -> Option<Key> {
@@ -3362,6 +3565,61 @@ mod tests {
         }
         for f in fs {
             assert_eq!(b.vars(f), vars_by_scan(&b, f));
+        }
+    }
+
+    #[test]
+    fn within_agrees_where_the_care_set_holds_and_is_no_larger() {
+        let (mut b, xs) = atoms(12);
+        let mut shrunk = 0;
+        for seed in 0..200 {
+            let f = mixed(&mut b, &xs, seed, 24);
+            let care = mixed(&mut b, &xs, seed ^ 0x51ed, 2 + seed as usize % 12);
+            let r = b.within(f, care);
+            assert!(b.size(r) <= b.size(f), "seed {seed}");
+            if r != f {
+                shrunk += 1;
+            }
+            let (fs, rs) = (b.vars(f), b.vars(r));
+            assert!(rs.iter().all(|v| fs.contains(v)), "seed {seed}: an atom `f` does not test");
+            for bits in 0..1u64 << 12 {
+                if value_at(&b, care, bits) {
+                    let (rv, fv) = (value_at(&b, r, bits), value_at(&b, f, bits));
+                    assert_eq!(rv, fv, "seed {seed}, {bits:b}");
+                }
+            }
+        }
+        assert!(shrunk > 50, "{shrunk} of 200 made smaller");
+        // No lane, or every lane: `f` as it is.
+        let f = mixed(&mut b, &xs, 7, 24);
+        assert_eq!(b.within(f, Bool::FALSE), f);
+        assert_eq!(b.within(f, Bool::TRUE), f);
+        // A select whose condition the care set decides: the arm taken.
+        let f = b.ite(xs[0], xs[1], xs[2]);
+        assert_eq!(b.within(f, xs[0]), xs[1]);
+        let n0 = b.not(xs[0]);
+        assert_eq!(b.within(f, n0), xs[2]);
+        // A condition with no select is left as it is.
+        let g = b.and(xs[0], xs[1]);
+        assert_eq!(b.within(g, xs[1]), g);
+    }
+
+    #[test]
+    fn within_undoes_its_nodes_when_the_table_overflows() {
+        let (mut b, xs) = atoms(12);
+        let f = mixed(&mut b, &xs, 3, 24);
+        let care = mixed(&mut b, &xs, 4, 6);
+        let nodes = b.nodes.len();
+        // Room for no new node.
+        let fill = MAX_NODES - nodes;
+        b.nodes.extend(std::iter::repeat_n((TERMINAL, Bool::FALSE, Bool::FALSE), fill));
+        let r = b.within(f, care);
+        assert!(!b.overflow);
+        assert_eq!(b.nodes.len(), MAX_NODES);
+        for bits in 0..1u64 << 12 {
+            if value_at(&b, care, bits) {
+                assert_eq!(value_at(&b, r, bits), value_at(&b, f, bits), "{bits:b}");
+            }
         }
     }
 
