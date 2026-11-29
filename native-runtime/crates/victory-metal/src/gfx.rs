@@ -7,7 +7,7 @@
 
 use crate::backend::{
     ComputeBackend, Heaps, RootArgs, MAX_DISPATCH_GROUPS, MAX_DRAW_COUNTS, MAX_DRAW_INSTANCES,
-    MAX_GROUPS_PER_DIMENSION, clamp_dispatch_groups, clamp_draw_counts,
+    MAX_GROUPS_PER_DIMENSION, clamp_dispatch_groups, clamp_draw_counts, draw_caps,
 };
 use crate::metal::{Buffer, Metal, PIPE_NAMES, Queue};
 use crate::resources::*;
@@ -2607,9 +2607,12 @@ fn gated_args(serial: u64, forget: bool) -> String {
                 asked.iter().any(|g| u64::from(*g) > MAX_GROUPS_PER_DIMENSION)
                     || asked.iter().map(|g| u128::from(*g)).product::<u128>() > u128::from(MAX_DISPATCH_GROUPS)
             }
-            // A draw's count past its own cap runs nothing; a product past it runs clamped.
+            // A draw's count past its own cap runs nothing; a product past it runs clamped (and
+            // with the caps off, `VICTORY_NO_DRAW_CAPS=1`, nothing runs nothing).
             _ if words >= 2 => {
-                u64::from(asked[0]) > MAX_DRAW_COUNTS || u64::from(asked[1]) > MAX_DRAW_INSTANCES
+                draw_caps()
+                    && (u64::from(asked[0]) > MAX_DRAW_COUNTS
+                        || u64::from(asked[1]) > MAX_DRAW_INSTANCES)
             }
             _ => false,
         };
@@ -3088,11 +3091,11 @@ fn rt_zero_is_one() -> bool {
 }
 
 fn gate_source() -> String {
-    gate_source_for(rt_zero_is_one())
+    gate_source_for(rt_zero_is_one(), draw_caps())
 }
 
-/// [`gate_source`] with the zero-dimension rule on or off, for tests.
-fn gate_source_for(zero_one: bool) -> String {
+/// [`gate_source`] with the zero-dimension rule and the draw caps on or off, for tests.
+fn gate_source_for(zero_one: bool, draw_caps: bool) -> String {
     let (max_groups, max_draw, max_instances, max_dimension) = (
         MAX_DISPATCH_GROUPS,
         MAX_DRAW_COUNTS,
@@ -3108,6 +3111,7 @@ constant ulong MAX_DRAW = {max_draw}ul;
 constant uint MAX_INSTANCES = {max_instances}u;
 constant uint MAX_DIMENSION = {max_dimension}u;
 constant bool ZERO_ONE = {zero_one};
+constant bool DRAW_CAPS = {draw_caps};
 
 // Whether three group counts are a dispatch D3D12 can express at all: each within its
 // per-dimension limit. A record with a count past it is a garbage record (an address, a float, a
@@ -3176,10 +3180,15 @@ kernel void gate(device const uint *count [[buffer(20)]],
         // A draw's first word is its vertex (or index) count, the second its instance count. A
         // count past its cap is garbage (a float's bits, an address, a record its writer never
         // wrote) and runs nothing, as the dispatch branch drops such a record; one within the caps
-        // whose product is past MAX_DRAW runs clamped, with fewer instances.
+        // whose product is past MAX_DRAW runs clamped, with fewer instances. With the caps off
+        // (`VICTORY_NO_DRAW_CAPS=1`) both are clamped instead, as runs did before them.
         uint vertices = record[0];
         uint instances = record[1];
-        if (ulong(vertices) > MAX_DRAW || ulong(instances) > ulong(MAX_INSTANCES)) {{
+        if (!DRAW_CAPS) {{
+            vertices = uint(min(ulong(vertices), MAX_DRAW));
+            instances = min(instances, MAX_INSTANCES);
+        }}
+        if (DRAW_CAPS && (ulong(record[0]) > MAX_DRAW || ulong(record[1]) > ulong(MAX_INSTANCES))) {{
             out[0] = 0u;
             out[1] = 0u;
         }} else if (index_bound.y != 0ul && ulong(record[2]) + ulong(vertices) > index_bound.x) {{
@@ -5375,21 +5384,25 @@ mod failure_tests {
 
 #[cfg(test)]
 mod gate_tests {
-    /// The gate's source carries the zero-dimension rule only when asked for.
+    /// The gate's source carries the zero-dimension rule and the draw caps only when asked for.
     #[test]
     fn the_gate_source_takes_the_zero_dimension_rule() {
-        assert!(super::gate_source_for(true).contains("ZERO_ONE = true"));
-        assert!(super::gate_source_for(false).contains("ZERO_ONE = false"));
-        assert!(super::gate_source_for(true).contains("g[1] = max(g[1], 1u)"));
+        assert!(super::gate_source_for(true, true).contains("ZERO_ONE = true"));
+        assert!(super::gate_source_for(false, true).contains("ZERO_ONE = false"));
+        assert!(super::gate_source_for(true, true).contains("g[1] = max(g[1], 1u)"));
+        assert!(super::gate_source_for(true, false).contains("DRAW_CAPS = false"));
+        assert!(super::gate_source_for(true, true).contains("DRAW_CAPS = true"));
     }
 
     use super::{
         ComputeBackend, Metal, NonNull, MAX_DISPATCH_GROUPS, MAX_DRAW_COUNTS, MAX_DRAW_INSTANCES,
         gate_source, size,
     };
+    use objc2::runtime::ProtocolObject;
+    use objc2_foundation::NSString;
     use objc2_metal::{
-        MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLComputeCommandEncoder, MTLDevice,
-        MTLResourceOptions,
+        MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLComputeCommandEncoder,
+        MTLComputePipelineState, MTLDevice, MTLLibrary, MTLResourceOptions,
     };
 
     /// Runs the gate kernel on one record; `out` is what the indirect command would read (plus,
@@ -5418,6 +5431,34 @@ mod gate_tests {
         index: u32,
         index_bound: Option<u64>,
     ) -> Vec<u32> {
+        let pipeline = m.gate_pipeline().unwrap();
+        gate_with(m, pipeline, kind, words, record, counted, count, index, index_bound)
+    }
+
+    /// [`gate_bounded`] with `VICTORY_NO_DRAW_CAPS=1`'s gate: the same kernel with the draw caps
+    /// off, compiled here (the switch is read once per process, so a run cannot flip it for a test).
+    fn gate_no_caps(m: &Metal, kind: u32, words: u32, record: [u32; 5]) -> Vec<u32> {
+        let lib = m
+            .dev
+            .newLibraryWithSource_options_error(&NSString::from_str(&super::gate_source_for(true, false)), None)
+            .unwrap();
+        let f = lib.newFunctionWithName(&NSString::from_str("gate")).unwrap();
+        let pipeline = m.dev.newComputePipelineStateWithFunction_error(&f).unwrap();
+        gate_with(m, &pipeline, kind, words, record, false, 0, 0, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gate_with(
+        m: &Metal,
+        pipeline: &ProtocolObject<dyn MTLComputePipelineState>,
+        kind: u32,
+        words: u32,
+        record: [u32; 5],
+        counted: bool,
+        count: u32,
+        index: u32,
+        index_bound: Option<u64>,
+    ) -> Vec<u32> {
         let shared = MTLResourceOptions::StorageModeShared;
         let rec = m.dev.newBufferWithLength_options(20, shared).unwrap();
         let cnt = m.dev.newBufferWithLength_options(4, shared).unwrap();
@@ -5431,7 +5472,7 @@ mod gate_tests {
         let q = m.create_queue().unwrap();
         let cb = m.new_command_buffer(&q).unwrap();
         let e = cb.computeCommandEncoder().unwrap();
-        e.setComputePipelineState(m.gate_pipeline().unwrap());
+        e.setComputePipelineState(pipeline);
         // SAFETY: the buffers are live for the call; `args` is copied below.
         unsafe {
             e.setBuffer_offset_atIndex(Some(&cnt), 0, 20);
@@ -5517,6 +5558,24 @@ mod gate_tests {
         let out = gate(&m, 0, 4, [1_000, 8_000, 3, 0, 0], false, 0, 0);
         assert_eq!(&out[..2], &[count, instances], "a product past the cap runs clamped");
         assert_eq!(instances, 4_194);
+    }
+
+    /// With the caps off (`VICTORY_NO_DRAW_CAPS=1`, the A/B) the gate draws what it would have run
+    /// as nothing, clamped as runs did before the caps came in.
+    #[test]
+    fn without_the_draw_caps_the_gate_clamps_what_it_would_drop() {
+        let m = Metal::new().unwrap();
+        let garbage = [3_220_697_921u32, 1_057_576_440, 0, 0, 0];
+        let out = gate_no_caps(&m, 0, 4, garbage);
+        assert_eq!(&out[..2], &[MAX_DRAW_COUNTS as u32, 1], "{garbage:?} runs clamped");
+        // One count past its own cap, either of them.
+        let out = gate_no_caps(&m, 0, 4, [MAX_DRAW_COUNTS as u32 + 1, 1, 0, 0, 0]);
+        assert_eq!(&out[..2], &[MAX_DRAW_COUNTS as u32, 1]);
+        let out = gate_no_caps(&m, 0, 4, [36, MAX_DRAW_INSTANCES as u32 + 1, 0, 0, 0]);
+        assert_eq!(&out[..2], &[36, MAX_DRAW_INSTANCES as u32]);
+        // A record within both caps runs as it asks, as it does with them.
+        let out = gate_no_caps(&m, 0, 4, [36, 1_024, 5, 0, 0]);
+        assert_eq!(&out[..2], &[36, 1_024]);
     }
 
     /// An indexed record's start index counts from the bound index buffer's view: past its end the

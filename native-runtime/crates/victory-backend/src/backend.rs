@@ -140,17 +140,48 @@ pub fn clamp_dispatch_groups(mut groups: [usize; 3]) -> [usize; 3] {
     groups
 }
 
+/// `VICTORY_NO_DRAW_CAPS=1`: a count past [`MAX_DRAW_COUNTS`] or [`MAX_DRAW_INSTANCES`] is clamped
+/// and drawn, as runs did before the caps, instead of running nothing. The A/B for the caps: a title
+/// draw that legitimately asks for more than one of them draws nothing under them, and this says
+/// which of the two a run lost a picture to.
+pub fn draw_caps() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !*OFF.get_or_init(|| {
+        std::env::var_os("VICTORY_NO_DRAW_CAPS").is_some_and(|v| !v.is_empty() && v != "0")
+    })
+}
+
+/// Draws the caps ran as nothing since [`take_zeroed`] last asked ([`clamp_draw_counts`] counts one
+/// where it decides), so a run's per-second line says whether any of a title's own draws reach them.
+static ZEROED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The draws a cap ran as nothing since this was last called.
+pub fn take_zeroed() -> u64 {
+    ZEROED.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// `(count, instances)` as a draw runs them. A count past [`MAX_DRAW_COUNTS`], or an instance count
 /// past [`MAX_DRAW_INSTANCES`], is garbage -- not a count the title can mean, as a dispatch record
 /// with a dimension past D3D12's limit is -- and `(0, 0)` **runs nothing**: clamping one ran
 /// 4,194,304 vertices of a record holding two floats and faulted the GPU a moment later. Within
 /// both caps, a product past [`MAX_DRAW_COUNTS`] is clamped (fewer instances), and zero stays zero.
 pub fn clamp_draw_counts(count: u32, instances: u32) -> (u32, u32) {
+    clamp_draw_counts_for(count, instances, draw_caps())
+}
+
+/// [`clamp_draw_counts`] with the caps on, or off ([`draw_caps`]), which clamps as runs did before
+/// them; the flag is a parameter so a test can hold both.
+pub fn clamp_draw_counts_for(count: u32, instances: u32, caps: bool) -> (u32, u32) {
     let max = u32::try_from(MAX_DRAW_COUNTS).unwrap_or(u32::MAX);
     let max_instances = u32::try_from(MAX_DRAW_INSTANCES).unwrap_or(u32::MAX);
-    if count > max || instances > max_instances {
+    if caps && (count > max || instances > max_instances) {
+        // An empty draw runs nothing either way: only a draw that asked for work is counted.
+        if count != 0 && instances != 0 {
+            ZEROED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         return (0, 0);
     }
+    let (count, instances) = (count.min(max), instances.min(max_instances));
     if count == 0 || instances == 0 {
         return (count, instances);
     }
@@ -234,7 +265,7 @@ pub trait ComputeBackend {
 mod tests {
     use super::{
         MAX_DISPATCH_GROUPS, MAX_DRAW_COUNTS, MAX_DRAW_INSTANCES, MAX_GROUPS_PER_DIMENSION,
-        clamp_dispatch_groups, clamp_draw_counts,
+        clamp_dispatch_groups, clamp_draw_counts, clamp_draw_counts_for, take_zeroed,
     };
 
     #[test]
@@ -267,6 +298,30 @@ mod tests {
         assert_eq!(clamp_draw_counts(MAX_DRAW_COUNTS as u32 + 1, 1), (0, 0));
         assert_eq!(clamp_draw_counts(36, MAX_DRAW_INSTANCES as u32 + 1), (0, 0));
         assert_eq!(clamp_draw_counts(0, u32::MAX), (0, 0), "an empty draw runs nothing either way");
+    }
+
+    /// `VICTORY_NO_DRAW_CAPS=1` draws what the caps would have run as nothing, clamped as runs did
+    /// before them -- the A/B a title draw lost to a cap needs -- and the draws a cap drops are
+    /// counted, so a run without the switch says whether any of them reached one.
+    #[test]
+    fn the_caps_switch_draws_what_it_clamped_before() {
+        let garbage = (3_220_697_921, 1_057_576_440);
+        assert_eq!(clamp_draw_counts_for(garbage.0, garbage.1, false), (MAX_DRAW_COUNTS as u32, 1));
+        assert_eq!(
+            clamp_draw_counts_for(MAX_DRAW_COUNTS as u32 + 1, 1, false),
+            (MAX_DRAW_COUNTS as u32, 1),
+            "a vertex count past its cap is clamped"
+        );
+        assert_eq!(
+            clamp_draw_counts_for(36, MAX_DRAW_INSTANCES as u32 + 1, false),
+            (36, MAX_DRAW_INSTANCES as u32)
+        );
+        // The counter moves where a cap drops a draw (other tests drop draws at the same time, so
+        // only "at least one" is the assertion).
+        take_zeroed();
+        assert_eq!(clamp_draw_counts_for(garbage.0, garbage.1, false), (MAX_DRAW_COUNTS as u32, 1));
+        assert_eq!(clamp_draw_counts_for(garbage.0, garbage.1, true), (0, 0));
+        assert!(take_zeroed() >= 1, "a draw the caps ran as nothing is counted");
     }
 
     #[test]

@@ -1108,3 +1108,20 @@ reported records) and `gfx::gate_tests::` `the_gate_compiles_with_the_hosts_caps
 `native::list::tests::a_draw_past_a_cap_is_recorded_running_nothing`, `a_draw_within_the_caps_is_recorded_as_it_asks`,
 `a_draw_whose_product_is_past_the_cap_is_recorded_clamped` and
 `native::tests::mesh_tests::an_indirect_mesh_dispatch_past_a_cap_is_clamped_or_runs_nothing`.
+
+### The A/B, and how a run says it hit a cap
+
+`VICTORY_NO_DRAW_CAPS=1` puts the draw caps back the way runs had them before them: a vertex (or
+index) count past 4,194,304, or an instance count past 65,536, is clamped and drawn instead of
+running nothing, on the host (`clamp_draw_counts`) and in the gate kernel (`DRAW_CAPS = false`,
+which clamps both before the product is cut). Dispatches are not affected. A run that loses part of a
+picture to a draw cap can thus be compared with the same run without it, and a draw that legitimately
+asks for more than a cap draws under the switch where it drew nothing before.
+
+Whether any title draw reaches a cap at all is what a run says itself: every draw a cap runs as
+nothing is counted (`victory_backend::backend::take_zeroed`), and `pace::presented` logs
+`metal: draws in the last second ran nothing past a draw cap` once a second while the count is not
+zero, with the count in that second. No line in a run means no draw of the title's reached a cap, and
+no picture was lost to one. Tests: `victory-backend`
+`the_caps_switch_draws_what_it_clamped_before`, `victory-metal` `gfx::gate_tests::`
+`without_the_draw_caps_the_gate_clamps_what_it_would_drop` and `the_gate_source_takes_the_zero_dimension_rule`.

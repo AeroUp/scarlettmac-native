@@ -47,6 +47,27 @@ pub fn presented() {
         let slot = CURSOR.fetch_add(1, Ordering::Relaxed) % SAMPLES as u64;
         GAPS[slot as usize].store(now.saturating_sub(previous), Ordering::Relaxed);
     }
+    log_draw_caps(now);
+}
+
+/// The clock reading of the last draw-cap line, and whether that holds one.
+static CAPS_LOGGED: AtomicU64 = AtomicU64::new(0);
+static CAPS_LOGGED_SET: AtomicBool = AtomicBool::new(false);
+
+/// Logs the draws a draw cap has run as nothing since the last line, once a second while there are
+/// any: a run whose picture loses something to a cap says so here, with no switch to set. A draw
+/// the caps drop is counted where the host decides (`victory_backend::backend::clamp_draw_counts`),
+/// which is every direct draw and every indirect record's gate.
+fn log_draw_caps(now: u64) {
+    let first = !CAPS_LOGGED_SET.swap(true, Ordering::Relaxed);
+    if !first && now.saturating_sub(CAPS_LOGGED.load(Ordering::Relaxed)) < 1_000_000 {
+        return;
+    }
+    CAPS_LOGGED.store(now, Ordering::Relaxed);
+    let zeroed = crate::backend::take_zeroed();
+    if zeroed > 0 {
+        tracing::warn!(zeroed, "metal: draws in the last second ran nothing past a draw cap");
+    }
 }
 
 /// A lock-free copy of the pacing counters, newest last.
