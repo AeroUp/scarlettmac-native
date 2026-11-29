@@ -4142,17 +4142,36 @@ impl<B: PresentBackend> Title<B> {
         if !self.release_pages || self.budget.limit == 0 || self.budget.live > self.budget.limit {
             return;
         }
+        // What is released already, summed once: `release_pages` sums the released copies for
+        // its limit at every call, and this pass offered it every idle copy at every sync. Under a
+        // budget the world's copies fit in (30 November: some 31,000 copies, 3 GiB released, the
+        // limit), that was 850 ms of each world frame under the host's lock (`jobs_ms`).
+        let mut released = self.released_bytes();
+        if released >= self.release_limit {
+            return;
+        }
         let (quiet_secs, quiet_frames) = (release_seconds(), release_frames());
-        let keys: Vec<usize> = self
+        let mut keys: Vec<(usize, u64)> = self
             .textures
             .iter()
             .filter(|(k, t)| {
                 !self.released.contains_key(k)
                     && !self.budget.named.contains_key(k)
+                    && !t.zero_copy
+                    && !t.gpu_written
                     && idle_enough(now, t.last_used_at, t.last_frame, frame, quiet_secs, quiet_frames)
             })
-            .map(|(&k, _)| k)
+            .map(|(&k, t)| (k, t.info.size as u64))
             .collect();
+        // Within the limit, in the map's order as before.
+        keys.retain(|&(_, size)| {
+            let fits = released.saturating_add(size) <= self.release_limit;
+            if fits {
+                released += size;
+            }
+            fits
+        });
+        let keys: Vec<usize> = keys.into_iter().map(|(k, _)| k).collect();
         // `VICTORY_TRACE_RELEASE_RSS`: whether giving pages back frees any RAM. The pool's Metal
         // buffer maps the same pages (`newBufferWithBytesNoCopy`), which may keep them resident.
         let trace = env_set!("VICTORY_TRACE_RELEASE_RSS") && !keys.is_empty();
