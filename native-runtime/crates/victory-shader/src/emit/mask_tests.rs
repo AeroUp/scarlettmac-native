@@ -71,6 +71,7 @@ fn lowered(body: &[u32], lanes: u32, wave32_host: bool) -> Result<Lowered, crate
         zero_copy_memory: false,
         rect_list: false,
         copy_params: [0; 32],
+        refuse_unknown_kept_lanes: false,
         view_marks: false,
     })
 }
@@ -113,6 +114,7 @@ fn lowered32(body: &[u32], lanes: u32) -> Result<Lowered, crate::ShaderError> {
         zero_copy_memory: false,
         rect_list: false,
         copy_params: [0; 32],
+        refuse_unknown_kept_lanes: false,
         view_marks: false,
     })
 }
@@ -643,6 +645,7 @@ fn pixel_and_other_width_mask_number_negatives_stay_refused() {
             zero_copy_memory: false,
             rect_list: false,
             copy_params: [0; 32],
+            refuse_unknown_kept_lanes: false,
             view_marks: false,
         })
     };
@@ -849,6 +852,7 @@ fn pixel_and_other_width_mask_number_negatives_stay_refused() {
         zero_copy_memory: false,
         rect_list: false,
         copy_params: [0; 32],
+        refuse_unknown_kept_lanes: false,
         view_marks: false,
     })
     .err();

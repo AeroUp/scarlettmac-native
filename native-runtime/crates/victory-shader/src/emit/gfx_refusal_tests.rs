@@ -261,6 +261,7 @@ pub(super) fn computed_subword_test_shader(op: u32, bounds: u32) -> super::HostS
         atomic_locks: false, bias_as_gradients: false, narrow_waves: false,
         wave32_host: false, zero_copy_memory: true, view_marks: false,
         rect_list: false, copy_params: [0; 32],
+        refuse_unknown_kept_lanes: false,
     }).unwrap();
     super::HostShader {
         stage: HwStage::Cs, dxil: l.dxil, splits: l.splits, table_entries: l.table_entries,
@@ -350,6 +351,7 @@ fn lower_ps(
         view_marks: false,
         rect_list: false,
         copy_params: [0; 32],
+        refuse_unknown_kept_lanes: false,
     })
 }
 
@@ -396,6 +398,7 @@ fn lower_vs(
         view_marks: false,
         rect_list,
         copy_params: [0; 32],
+        refuse_unknown_kept_lanes: false,
     })
 }
 
@@ -1983,6 +1986,7 @@ fn store_cs(dwords: u8, setup: &[u32], store: [u32; 2]) -> Result<Lowered, Shade
         view_marks: false,
         rect_list: false,
         copy_params: [0; 32],
+        refuse_unknown_kept_lanes: false,
     })
 }
 
@@ -2399,6 +2403,7 @@ fn computed_descriptor_cs(computed: bool) -> Result<Lowered, ShaderError> {
         view_marks: false,
         rect_list: false,
         copy_params: [0; 32],
+        refuse_unknown_kept_lanes: false,
     })
 }
 
@@ -2491,6 +2496,7 @@ fn indexed_srv_cs(stride: u32) -> Result<Lowered, ShaderError> {
         view_marks: false,
         rect_list: false,
         copy_params: [0; 32],
+        refuse_unknown_kept_lanes: false,
     })
 }
 
@@ -3468,6 +3474,7 @@ fn lower_ms_wave(words: &[u32], threads: u32, wave64: bool) -> Result<Lowered, S
         view_marks: false,
         rect_list: false,
         copy_params: [0; 32],
+        refuse_unknown_kept_lanes: false,
     })
 }
 

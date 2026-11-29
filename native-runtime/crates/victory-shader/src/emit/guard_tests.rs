@@ -80,6 +80,7 @@ fn lowered(body: &[u32]) -> Lowered {
         zero_copy_memory: false,
         rect_list: false,
         copy_params: [0; 32],
+        refuse_unknown_kept_lanes: false,
         view_marks: false,
     })
     .unwrap()

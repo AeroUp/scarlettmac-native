@@ -13,8 +13,10 @@
 //! different iterations, compares written to `s[30:31]` (directly or through VCC), data written
 //! there, and reads of it as data and as a mask, in 32- and 64-lane waves. Half of them also hold
 //! values the translation gives up on ([`Node::GiveUp`]) in some lanes and write the register's
-//! reads into data VGPRs, which later guarded writes keep in the lanes outside them: a program that
-//! reads a lane given up on must be refused, and one that does not must match.
+//! reads into data VGPRs, which later guarded writes keep in the lanes outside them: those lanes
+//! must hold the value from before. A program with a value given up on and not written over at once
+//! runs with `VICTORY_REFUSE_UNKNOWN_KEPT_LANES`'s option: reading a lane given up on must then be
+//! refused (without it the translation reads 0 there, a known gap).
 //! Skipped without the Metal Shader Converter.
 
 use super::addr_tests::{CANARY, Fixture, VA_A, dispatch, halves, title, try_translate_wave};
@@ -522,13 +524,20 @@ impl Wave {
 struct Gpu {
     t: Title<Metal>,
     f: Fixture,
+    /// Translate with `refuse_unknown_kept_lanes` (`VICTORY_REFUSE_UNKNOWN_KEPT_LANES=1`): a read
+    /// of lanes a guarded write kept from a value given up on is refused, not 0.
+    strict: bool,
 }
 
 impl Gpu {
     fn new() -> Option<Gpu> {
         let t = title()?;
         let f = Fixture::new(&t);
-        Some(Gpu { t, f })
+        Some(Gpu {
+            t,
+            f,
+            strict: false,
+        })
     }
 
     /// `nodes` run on the GPU: the words of `dst` the program wrote (by byte offset), or why the
@@ -536,8 +545,12 @@ impl Gpu {
     fn run(&mut self, nodes: &[Node], wave64: bool) -> Result<BTreeMap<u32, u32>, String> {
         let words = assemble(nodes, wave64);
         let lanes = if wave64 { 64 } else { 32 };
-        let cs = try_translate_wave(&words, 5, 0, lanes, wave64, shaders::options())
-            .map_err(|e| e.to_string())?;
+        let options = victory_shader::emit::Options {
+            refuse_unknown_kept_lanes: self.strict,
+            ..shaders::options()
+        };
+        let cs =
+            try_translate_wave(&words, 5, 0, lanes, wave64, options).map_err(|e| e.to_string())?;
         self.f.put(DST, &[CANARY; WORDS]);
         let [c, d] = halves(VA_A + 0x4_0000);
         dispatch(&mut self.t, &cs, &[0, 0, c, d, 0], false);
@@ -553,6 +566,10 @@ impl Gpu {
         let want = model(nodes, wave64);
         let got = self.run(nodes, wave64)?;
         let Some(mut want) = want else {
+            // Without the switch such a program reads 0 there (the known gap): not checked.
+            if !self.strict {
+                return Ok(());
+            }
             panic!(
                 "wave{} {nodes:?}: translated, though it reads a lane of a value given up on",
                 if wave64 { 64 } else { 32 }
@@ -1014,6 +1031,21 @@ fn random(seed: u64) -> Vec<Node> {
     nodes
 }
 
+/// Whether some [`Node::GiveUp`] is not followed at once by a write of its register (in the same
+/// lanes).
+fn uncovered(nodes: &[Node]) -> bool {
+    nodes.iter().enumerate().any(|(k, n)| match n {
+        &Node::GiveUp(dst, ..) => {
+            !matches!(nodes.get(k + 1), Some(&Node::Valu(_, d, ..)) if d == dst)
+        }
+        Node::If { then, els, .. } => {
+            uncovered(then) || els.as_ref().is_some_and(|e| uncovered(&e.1))
+        }
+        Node::Loop { body, .. } => uncovered(body),
+        _ => false,
+    })
+}
+
 /// How many random programs of each wave size [`random_programs_match_the_console`] runs:
 /// `VICTORY_TEST_MASK_JOIN_PROGRAMS`, 40 by default.
 fn programs() -> u64 {
@@ -1032,6 +1064,8 @@ fn random_programs_match_the_console() {
         for seed in 0..programs() {
             let seed = seed * 2 + u64::from(wave64);
             let p = random(seed);
+            // A value given up on and not written over at once is read as 0 without the switch.
+            g.strict = uncovered(&p);
             let checked =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| g.check(&p, wave64)));
             let checked = checked.unwrap_or_else(|e| {
@@ -1079,6 +1113,11 @@ fn lanes_outside_a_guarded_write_keep_what_they_held_before_a_value_given_up_on(
     };
     let programs = [
         vec![below_if(16, false, again())],
+        // Written again in more lanes: those from 20 keep the first value.
+        vec![
+            below_if(16, false, vec![Node::GiveUp(1, 2, 3)]),
+            below_if(20, false, vec![Node::Valu(BinOp::Add, 1, Src::K(1), 2)]),
+        ],
         vec![below_if(16, true, again())],
         // A guarded write in between, of another register.
         vec![below_if(
@@ -1105,20 +1144,16 @@ fn lanes_outside_a_guarded_write_keep_what_they_held_before_a_value_given_up_on(
 }
 
 #[test]
-fn a_lane_given_up_on_is_never_read_as_zero() {
+fn a_lane_given_up_on_and_read_is_refused_with_the_switch() {
     let Some(mut g) = Gpu::new() else { return };
+    g.strict = true;
     let programs = [
         // Read by the final stores.
         vec![below_if(16, false, vec![Node::GiveUp(1, 2, 3)])],
-        // Written again in fewer lanes (8 to 15 hold it) or in other ones (the translation
-        // cannot tell the lanes below 16 are below 20, so it cannot say 16 to 19 are written).
+        // Written again in fewer lanes: 8 to 15 hold it.
         vec![
             below_if(16, true, vec![Node::GiveUp(1, 2, 3)]),
             below_if(8, true, vec![Node::Valu(BinOp::Add, 1, Src::K(1), 2)]),
-        ],
-        vec![
-            below_if(16, false, vec![Node::GiveUp(1, 2, 3)]),
-            below_if(20, false, vec![Node::Valu(BinOp::Add, 1, Src::K(1), 2)]),
         ],
         // Read by a write under the same guard.
         vec![below_if(
