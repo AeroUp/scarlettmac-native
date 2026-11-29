@@ -12939,6 +12939,48 @@ impl<'a> Lower<'a> {
         !self.x.st.bools.meet(&self.lane_edge(q, b))
     }
 
+    /// Whether the data form of `v` is the register's number in every lane, so a lane-mask join
+    /// may take its lane's bit of it: not a join of `data_phis` (filled as data in
+    /// [`Lower::fill_phis`]) with an edge no reader takes (not in `live`) that brings a value with
+    /// no DXIL form, for which that join took 0. A lane-mask join reading the data as a number does
+    /// not make it live: a loop whose lanes leave together leaves by a uniform exit with the mask
+    /// its lanes gathered (`structure::converged_loops`), and the header's join of that mask, read
+    /// only so, was 0 on its back edge.
+/// Whether the structure gives the lane-mask join `v` a form of its own ([`Structured::other`])
+    /// and each edge of it brings a mask the structure tracks or a value with a DXIL form: the form
+    /// a join whose data is not made (`data_made`) is read by instead of the number. One level
+    /// only: a deeper join of a value with neither can still refuse.
+    fn join_has_form(&self, v: Value) -> bool {
+        let st = self.x.st;
+        let Some(&(b, i)) = self.phi_at.get(&v) else { return false };
+        st.other.contains_key(&v)
+            && self.x.p.blocks[b].phis[i].args.iter().all(|a| {
+                st.masks.contains_key(a) || matches!(self.vals.get(a), Some(Val::I32(_)))
+            })
+    }
+
+        fn data_made(&self, v: Value, data_phis: &Set<Value>, live: &Set<(Value, usize)>) -> bool {
+        let p = self.x.p;
+        let mut seen = Set::default();
+        let mut todo = vec![v];
+        while let Some(v) = todo.pop() {
+            if !data_phis.contains(&v) || !seen.insert(v) {
+                continue;
+            }
+            let Some(&(b, i)) = self.phi_at.get(&v) else { continue };
+            for (n, &arg) in p.blocks[b].phis[i].args.iter().enumerate() {
+                if live.contains(&(v, n)) {
+                    continue;
+                }
+                match self.vals.get(&arg) {
+                    Some(Val::I32(_)) => todo.push(arg),
+                    _ => return false,
+                }
+            }
+        }
+        true
+    }
+
     /// Whether, at a per-lane join `b` of a lane mask whose register holds
     /// data along edge `n`, some edge brings a mask and no lane taking edge
     /// `n` is in any of them (a compare inside a region those lanes skip).
@@ -16439,6 +16481,10 @@ impl<'a> Lower<'a> {
         let p = self.x.p;
         let live = self.live_edges();
         let mut retry = Vec::new();
+        // The joins filled here as data: an edge no reader takes may bring 0 for a value with no
+        // DXIL form (below), so such a join is not the register's number there (`data_made`).
+        let data_phis: Set<Value> =
+            self.data_phis.iter().map(|&(_, b, i)| p.blocks[b].phis[i].value).collect();
         'phi: for (v, b, i) in std::mem::take(&mut self.data_phis) {
             let phi = &p.blocks[b].phis[i];
             let bit = phi.reg == Reg::Scc;
@@ -16621,7 +16667,12 @@ impl<'a> Lower<'a> {
                     (None, _) if self.unneeded_edges().contains(&(phi.value, n)) => {
                         self.s.m.bool(false)
                     }
-                    (None, Some(&Val::I32(word))) if number => {
+                    (None, Some(&Val::I32(word)))
+                        if number
+                            && (self.data_made(arg, &data_phis, &live)
+                                && high.is_none_or(|h| self.data_made(h.args[n], &data_phis, &live))
+                                || !self.join_has_form(arg)) =>
+                    {
                         let hi = if self.x.native.wave64 {
                             match high.and_then(|h| self.vals.get(&h.args[n])) {
                                 Some(&Val::I32(hi)) => Some(hi),
@@ -16667,6 +16718,21 @@ impl<'a> Lower<'a> {
                                 &mut Set::default(),
                             ) =>
                     {
+                        let hi = if self.x.native.wave64 {
+                            match high.and_then(|h| self.vals.get(&h.args[n])) {
+                                Some(&Val::I32(hi)) => Some(hi),
+                                _ => return Err(unsupported(offset, HIGH)),
+                            }
+                        } else {
+                            None
+                        };
+                        self.lane_bit(qb, word, hi)
+                    }
+                    // Known gap: data not made in every lane (`data_made`) whose join no case above
+                    // makes otherwise is read as the number all the same, 0 where an edge brought
+                    // none, as before such data was told apart; refusing it refused programs that
+                    // translate.
+                    (None, Some(&Val::I32(word))) if number => {
                         let hi = if self.x.native.wave64 {
                             match high.and_then(|h| self.vals.get(&h.args[n])) {
                                 Some(&Val::I32(hi)) => Some(hi),

@@ -996,6 +996,16 @@ What changed (`structure.rs`, `emit/lower.rs`):
   before, lanes that had left missed it. Where each half asks alone the halves can still differ, as before.
 - **Seeding.** The second structuring starts with the joins the first found wrong and the converged headers'
   mask joins taken as atoms, which saves the rounds that would find them so one by one.
+- **A mask the loop gathers, read after a uniform exit** (`Lower::data_made`). Lanes that left go round with
+  EXEC off and leave with the rest, so a mask they gathered in the loop (`s_or_b64 s[8:9], s[8:9], exec`)
+  reaches the code after a uniform (SCC) exit through the header's join, where before they left by the back
+  edge's own exit. With console lanes a lane-mask join took such a join's data as the register's number, but
+  that read did not make the data live, so it was filled as unread: 0 on the back edge, and every lane read 0
+  (`split_wave_tests::a_mask_of_the_lanes_leaving_a_loop_by_a_uniform_exit_holds_them`, upper 32 lanes). Data
+  that is not made in every lane is no longer taken as the number where the structure gives the join a form
+  of its own whose edges each bring a tracked mask or a value (`Lower::join_has_form`; here the header's
+  join as `Atom::Phi`): the join's other cases come first. Elsewhere the number is read as before (a known
+  gap): refusing there, or making such data live, refused 39 programs of the kept store that translate.
 - Not done: reads inside a loop's own body of lanes that left it early (a `v_readlane` of such a lane in a
   later iteration), and VCC read after an else arm a branch skips (lanes of the first arm skip it one by one
   and keep their own compare; the console writes 0 for them: a probe on the GPU, lanes under 5 with a
