@@ -1173,6 +1173,9 @@ pub(crate) fn present(queue: This, planes: &[This]) {
     }
     super::hosttime::presented(present_started.elapsed());
     frame_line();
+    // `VICTORY_TRACE_GPU_TIME=1`: GPU time by shader, every 64 presents.
+    #[cfg(target_os = "macos")]
+    victory_metal::gputime::presented();
 }
 
 /// The last presented frame's size, read without waiting for the GPU (see
