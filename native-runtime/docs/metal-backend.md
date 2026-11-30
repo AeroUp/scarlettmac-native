@@ -1181,6 +1181,11 @@ depends on what the outvoted lanes compute on each side (a fast/slow pair of pat
 value), so not every one was visibly wrong. All 6,202 changed programs pass `metal-shaderconverter` (one process
 each, 0 crashes, 0 errors).
 
+After the merge with #71 (`origin/main` 43b5cf0 against the merge, default options, `-j 4`): 6,245 outputs
+changed, 0 newly translated, 2 refused for another reason (the lane-mask join above), and the same 2
+regressions as before the merge (wave64 compute, past lockstep's budget of pair barriers). All 6,245 changed
+programs pass `metal-shaderconverter` (one process each, 0 crashes, 0 errors).
+
 Tests: `structure::tests` (a VCC vote, SCC votes of `s_and` and `s_cmp_eq`, a uniform compare of SGPRs, SCC of
 a saveexec, an if-converted skip; each vote test fails without the change), `wave32_tests::a_vcc_vote_ballots_the_whole_console_wave`
 (the exchange's two barriers), and on Metal `victory-gpu` `vote_tests`: a console wave model (one PC and
