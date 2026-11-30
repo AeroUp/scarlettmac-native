@@ -3993,6 +3993,119 @@ fn over_budget_nothing_is_released() {
     assert!(t.restore_pages(key), "and put back, so the pool's pages are open again");
 }
 
+/// The pass over idle copies keeps the cap as `release_pages` does for one copy at a time: copies
+/// go while what is out stays within the cap, a copy `release_pages` refuses for another reason (a
+/// render target) takes none of the cap's room, and a pass at the cap releases nothing. The pass
+/// sums what is out once and adds as it goes instead of summing every released copy per copy.
+#[test]
+fn the_release_pass_keeps_the_cap_copy_by_copy() {
+    assert!(victory_platform::faults::install(|_| false), "the page helper starts");
+    let Some((mut t, pool)) = budget_title() else { return };
+    let base = pool.va(0) as usize;
+    let at = (0x4000 - base % 0x4000) % 0x4000;
+    let mut size = 0;
+    let keys: Vec<usize> = (0..3usize)
+        .map(|i| {
+            let at = at + i * 0x10000;
+            let res = crate::resource::test_texture_at(pool.va(at), (128, 128), 1, 28, Swizzle::SW_4KB_S.0, 0);
+            let info = crate::resource::texture_info(res).unwrap();
+            size = info.size as u64;
+            pool.write(at, &vec![0x40u8 + i as u8; info.size]);
+            t.texture_created(res as usize, info);
+            assert!(t.realize(res as usize));
+            res as usize
+        })
+        .collect();
+    // D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET: idle like the rest, and never released.
+    let target = budget_texture(&mut t, &pool, at + 0x30000, 1, 0x44);
+    t.sync_textures();
+    t.set_release_pages(true);
+    t.set_texture_budget(u64::MAX);
+    let now = std::time::Instant::now();
+    for &k in keys.iter().chain([&target]) {
+        t.set_texture_last_used_at(k, now - std::time::Duration::from_secs(3600));
+    }
+    let out = |t: &Title<victory_metal::metal::Metal>| keys.iter().filter(|&&k| t.is_released(k)).count();
+
+    // Room for two of the three, to the byte: whichever order the pass meets them in, two go, and
+    // the render target it also meets takes none of the room.
+    t.set_release_limit(2 * size);
+    t.release_quiescent_at(crate::queue::presented(), now);
+    assert_eq!(out(&t), 2, "two copies fit the cap");
+    assert_eq!(t.released_bytes(), 2 * size);
+    assert!(!t.is_released(target), "a render target's pages stay");
+    // At the cap: the pass stops, as each `release_pages` call refused.
+    t.release_quiescent_at(crate::queue::presented(), now);
+    assert_eq!((out(&t), t.released_bytes()), (2, 2 * size), "at the cap nothing more goes");
+    let left = *keys.iter().find(|&&k| !t.is_released(k)).unwrap();
+    assert!(!t.release_pages(left), "and one copy offered alone is refused the same");
+    // One byte short of room for the third: still refused. With the room, it goes.
+    t.set_release_limit(3 * size - 1);
+    t.release_quiescent_at(crate::queue::presented(), now);
+    assert_eq!(out(&t), 2, "a copy that would cross the cap stays");
+    t.set_release_limit(3 * size);
+    t.release_quiescent_at(crate::queue::presented(), now);
+    assert_eq!((out(&t), t.released_bytes()), (3, 3 * size), "with room, the third goes");
+    for &k in &keys {
+        assert!(t.restore_pages(k), "put back, so the pool's pages are open again");
+    }
+    assert_eq!(t.released_bytes(), 0);
+}
+
+/// What the release pass costs at the cap, against offering each idle copy to `release_pages` (what
+/// the pass did): that sums every released copy per copy offered, so it grew with the copies out
+/// times the copies idle. The released entries here are counts only (keys no texture has), so the
+/// figure is the bookkeeping alone; the times are printed (`--nocapture`), and the test holds only
+/// that neither way releases anything at the cap and that the pass is not the slower of the two.
+#[test]
+fn the_release_pass_sums_what_is_out_once() {
+    assert!(victory_platform::faults::install(|_| false), "the page helper starts");
+    let Some((mut t, pool)) = budget_title() else { return };
+    let idle: Vec<usize> = (0..64usize).map(|i| budget_texture(&mut t, &pool, i * 0x1000, 0, i as u8)).collect();
+    t.sync_textures();
+    t.set_release_pages(true);
+    t.set_texture_budget(u64::MAX);
+    let now = std::time::Instant::now();
+    for &k in &idle {
+        t.set_texture_last_used_at(k, now - std::time::Duration::from_secs(3600));
+    }
+    // The least of several runs, so a descheduled run does not decide it.
+    let least = |f: &mut dyn FnMut()| {
+        (0..20)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                f();
+                start.elapsed()
+            })
+            .min()
+            .unwrap()
+    };
+    let mut last = None;
+    for out in [2_000usize, 8_000, 32_000] {
+        // `out` copies out, a byte each, and the cap at exactly that: nothing more may go.
+        t.released.clear();
+        t.released.extend((0..out).map(|i| (usize::MAX - i, 1u64)));
+        t.set_release_limit(out as u64);
+        let each = least(&mut || {
+            for &k in &idle {
+                assert!(!t.release_pages(k));
+            }
+        });
+        let pass = least(&mut || t.release_quiescent_at(crate::queue::presented(), now));
+        assert_eq!(t.released.len(), out, "at the cap nothing is released either way");
+        eprintln!(
+            "release pass at the cap, {} idle copies, {out} copies out: per-copy sum {:.1} us, one sum {:.1} us",
+            idle.len(),
+            each.as_secs_f64() * 1e6,
+            pass.as_secs_f64() * 1e6,
+        );
+        last = Some((each, pass));
+    }
+    t.released.clear();
+    let (each, pass) = last.unwrap();
+    assert!(pass <= each, "one sum per pass ({pass:?}) is no slower than one per copy ({each:?})");
+}
+
 /// A copy a submission named is taken only after everything colder: giving it up made the next
 /// draws decode and upload it again, which was most of a world frame under the host lock. When
 /// nothing colder is left the cap still wins.

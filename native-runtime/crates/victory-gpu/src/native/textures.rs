@@ -4044,6 +4044,14 @@ impl<B: PresentBackend> Title<B> {
     /// `false` for a texture that is not a decoded copy, is GPU-written (its texels are not the
     /// title's), is a render or depth target, or whose memory is not one pool run.
     pub(super) fn release_pages(&mut self, key: usize) -> bool {
+        let out = self.released_bytes();
+        self.release_pages_with(key, out)
+    }
+
+    /// [`Self::release_pages`] for a caller that knows `out`, the bytes that are out already
+    /// ([`Self::released_bytes`]): the sum is over every released copy, and a pass that offers
+    /// many copies keeps it as it goes instead of taking it again for each one.
+    fn release_pages_with(&mut self, key: usize, out: u64) -> bool {
         // No helper, no protection: a title access would fault with nobody to serve it.
         if !faults::active() {
             return false;
@@ -4062,7 +4070,7 @@ impl<B: PresentBackend> Title<B> {
         let info = t.info.clone();
         // Not past the page set's worth: a page protected but not registered would fault into the
         // loader's handler instead of ours.
-        if self.released_bytes().saturating_add(info.size as u64) > self.release_limit {
+        if out.saturating_add(info.size as u64) > self.release_limit {
             return false;
         }
         // Only the title's own mapping is released and protected. Its range must start on a page
@@ -4227,10 +4235,20 @@ impl<B: PresentBackend> Title<B> {
         let trace = env_set!("VICTORY_TRACE_RELEASE_RSS") && !keys.is_empty();
         let before = trace.then(resident_and_footprint);
         let (mut copies, mut bytes) = (0u64, 0u64);
+        // What is out, summed once and kept as the pass goes: `release_pages` sums every released
+        // copy for its cap, and this pass offers it every idle copy at every sync, so the pass
+        // grew with the copies offered times the copies out. At the cap nothing more can go (a
+        // copy of no bytes covers no page and is refused anyway), so the pass stops there.
+        let mut out = self.released_bytes();
         for key in keys {
-            if self.release_pages(key) {
+            if out >= self.release_limit {
+                break;
+            }
+            if self.release_pages_with(key, out) {
+                let size = self.released.get(&key).copied().unwrap_or(0);
                 copies += 1;
-                bytes += self.released.get(&key).copied().unwrap_or(0);
+                bytes += size;
+                out += size;
             }
         }
         if let Some((resident, footprint)) = before
