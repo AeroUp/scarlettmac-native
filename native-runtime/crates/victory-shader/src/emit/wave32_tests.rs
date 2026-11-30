@@ -264,6 +264,87 @@ fn a_lane_read_across_the_halves_goes_through_group_shared_memory() {
     assert_eq!(l.barriers, 2);
 }
 
+/// A wave64 mesh program whose upper half must read a word of LDS that lane 0 alone read after a
+/// barrier: write it, barrier, read it under `s_mov_b64 exec, 1`, and pass it on with
+/// `v_readfirstlane_b32` (as GTA VI's G-buffer mesh programs pass the second console wave its
+/// vertex and primitive counts). The result goes back to LDS so the read stays live.
+const MESH_LDS_WORD: &[u32] = &[
+    0xBEFE_04C1, // s_mov_b64 exec, -1
+    0x7E1C_0280, // v_mov_b32 v14, 0
+    0x7E1E_02FF, 0x0000_0040, // v_mov_b32 v15, 64
+    0xBEFE_0481, // s_mov_b64 exec, 1
+    0x7E18_02F2, // v_mov_b32 v12, 1.0 (lane 0 alone)
+    0xD834_0000, 0x0000_0C0E, // ds_write_b32 v14, v12
+    0xBEFE_04C1, // s_mov_b64 exec, -1
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0xBF8A_0000, // s_barrier
+    0xBEFE_0481, // s_mov_b64 exec, 1
+    0xD8D8_0000, 0x0D00_000E, // ds_read_b32 v13, v14
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0x7E28_050D, // v_readfirstlane_b32 s20, v13
+    0xBEFE_04C1, // s_mov_b64 exec, -1
+    0x7E1A_0214, // v_mov_b32 v13, s20
+    0xD834_0000, 0x0D00_0E0F, // ds_write_b32 v15, v13
+    S_ENDPGM,
+];
+
+/// Lowers `words` as a wave64 mesh program of 64 lanes on a 32-lane host.
+fn mesh_host32(words: &[u32]) -> Lowered {
+    let native = NativeProgram {
+        stage: HwStage::Ms,
+        wave64: true,
+        vgprs: 16,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Ms(crate::native::MeshIo {
+            outputs: vec![],
+            clip_cntl: 0,
+            threads: 64,
+            max_vertices: 64,
+            max_primitives: 64,
+            topology: 2,
+            lds_bytes: 512,
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.code, true, 16).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    lower::lower(&Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 128,
+        atomic_locks: false,
+        bias_as_gradients: false,
+        narrow_waves: false,
+        wave32_host: true,
+        zero_copy_memory: false,
+        rect_list: false,
+        copy_params: [0; 32],
+        refuse_unknown_kept_lanes: false,
+        pair_spin_probe: None,
+        view_marks: false,
+    })
+    .expect("lowers")
+}
+
+/// A mesh program's `v_readfirstlane_b32` of an LDS word lane 0 read after a barrier reads the
+/// word in every lane: no exchange between the halves (which would take group barriers in a block
+/// that only one console wave may run), and the barrier count is the title's own alone.
+#[test]
+fn a_mesh_first_lane_read_of_an_lds_word_reads_it_again() {
+    let l = mesh_host32(MESH_LDS_WORD);
+    assert_eq!(l.barriers, 1, "the title's own `s_barrier` and nothing else");
+    assert!(!l.exchanges, "the word is read again, not passed between the host waves");
+}
+
 #[test]
 fn bpermute_reads_within_each_host_wave() {
     // Each host wave must read its own lane 0 at byte address 124 + 4.

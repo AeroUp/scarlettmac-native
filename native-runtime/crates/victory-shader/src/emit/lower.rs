@@ -589,6 +589,13 @@ struct Lower<'a> {
     /// the same number of times: [`in_step`], and in a group of one wave
     /// [`wave_blocks`] too.
     once: Vec<bool>,
+    /// Mesh programs whose console waves are two host waves: the `ds_read_b32` words any lane may
+    /// read again ([`lds_words`]) — the LDS byte, its barrier phase and the read's guard — and each
+    /// block's barrier phases ([`barrier_phases`]).
+    mesh_lds: Map<Value, (u32, u64, Option<Bool>)>,
+    mesh_phases: Vec<Option<u64>>,
+    /// The IR block and instruction of the VALU being lowered ([`Self::mesh_lds_word`]).
+    valu_at: (usize, usize),
     /// With `halves`, a lockstep group of several console waves (`lockstep.rs`): each console
     /// wave follows its own branches, so the two host waves of one sync with each other alone
     /// ([`Lower::pair_barrier`]), not with the group.
@@ -1391,6 +1398,7 @@ impl<'a> Lower<'a> {
             }
         }
         let mut no_barrier = Set::default();
+        let (mut mesh_lds, mut mesh_phases) = (Map::default(), Vec::new());
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
@@ -1408,6 +1416,12 @@ impl<'a> Lower<'a> {
             if x.native.wave64 && insts().any(|i| i.name() == "v_readfirstlane_b32") {
                 once = once_blocks(p);
                 s.xchg_dwords = ms.threads.next_multiple_of(64);
+            }
+            // A console wave the host splits may take a value both halves need from a word of
+            // LDS the read's own lanes read (`Lower::mesh_lds_word`).
+            if x.native.wave64 && insts().any(|i| i.name() == "v_readfirstlane_b32") {
+                mesh_lds = lds_words(p, x.st, true);
+                mesh_phases = barrier_phases(p);
             }
             // Barriers order the lanes' LDS accesses; the console's
             // allocation request needs them too, but the host does not. One
@@ -1510,6 +1524,9 @@ impl<'a> Lower<'a> {
             host32,
             halves,
             once,
+            mesh_lds,
+            mesh_phases,
+            valu_at: (0, 0),
             exchange_optional,
             pair_sync,
             inputs_at: None,
@@ -6474,6 +6491,25 @@ impl<'a> Lower<'a> {
         quad && self.s.pixel
     }
 
+    /// Mesh, with each console wave two host waves: the LDS byte `v_readfirstlane_b32` `inst`
+    /// passes on, where its operand is a word of LDS ([`lds_words`]) read in this barrier phase by
+    /// the lanes this read's EXEC keeps, so every lane reads the word itself (the G-buffer mesh
+    /// programs pass the second console wave its vertex and primitive counts so, read by lane 0
+    /// alone). None: the first lane [`Self::first_lane`] reads, or the halves exchange.
+    fn mesh_lds_word(&self, inst: &Inst) -> Option<u32> {
+        let (b, i) = self.valu_at;
+        let guard = self.x.st.guards.get(b)?.get(i).copied().flatten();
+        let Fields::Valu(v) = &inst.fields else { return None };
+        let src = match v.src.first() {
+            Some(&Operand::Vector { reg, .. }) => inst.read(Reg::V(reg)),
+            _ => None,
+        };
+        let &(word, phase, read) = src.and_then(|x| self.mesh_lds.get(&x))?;
+        let before = self.x.p.blocks[b].insts[..i].iter().filter(|x| x.name() == "s_barrier").count() as u32;
+        let here = self.mesh_phases.get(b).copied().flatten().and_then(|m| shift_phases(m, before));
+        (here == Some(phase) && (read.is_none() || read == guard)).then_some(word)
+    }
+
     /// `v_readfirstlane_b32` of `x` outside lockstep: `x` in the first lane `on` holds of those
     /// that run (all of them where `on` is none), or in lane 0 where it holds in none (the
     /// console reads lane 0 with EXEC empty).
@@ -10423,6 +10459,7 @@ impl<'a> Lower<'a> {
             unreachable!()
         };
         let name = inst.name();
+        self.valu_at = (b, i);
         if self.waterfall_compares.contains(&(b, i)) {
             // The first lane's dwords of a waterfall loop are each lane's
             // own (see `resource::Waterfall`).
@@ -11582,16 +11619,6 @@ impl<'a> Lower<'a> {
                 let a = s(self, 0)?;
                 int(self, a)
             }
-            "v_readfirstlane_b32"
-                if self.s.mesh.is_some()
-                    && self.s.xchg_dwords > 0
-                    && self.once.get(self.cur_ir).copied().unwrap_or(false) =>
-            {
-                let a = s(self, 0)?;
-                let on = self.first_lane_on.unwrap_or_else(|| self.s.m.bool(true));
-                let r = self.mesh_first_lane(a, on);
-                int(self, r)
-            }
             "v_readfirstlane_b32" if self.x.st.lockstep => {
                 // Lockstep: every thread runs, so the first lane is the wide EXEC's.
                 let a = s(self, 0)?;
@@ -11599,10 +11626,33 @@ impl<'a> Lower<'a> {
                 let r = self.wide_read_lane(a, lane)?;
                 int(self, r)
             }
+            "v_readfirstlane_b32"
+                if self.s.mesh.is_some()
+                    && self.s.xchg_dwords > 0
+                    && self.once.get(self.cur_ir).copied().unwrap_or(false)
+                    && self.mesh_lds_word(inst).is_none() =>
+            {
+                let a = s(self, 0)?;
+                let on = self.first_lane_on.unwrap_or_else(|| self.s.m.bool(true));
+                let r = self.mesh_first_lane(a, on);
+                int(self, r)
+            }
             "v_readfirstlane_b32" => {
                 let a = s(self, 0)?;
-                let on = self.first_lane_on;
-                let r = self.first_lane(a, on)?;
+                let r = match self.mesh_lds_word(inst) {
+                    // A word of LDS any lane may read again: read it here, in this barrier phase,
+                    // rather than pass on what the host wave's first lane holds.
+                    Some(word) if self.s.mesh.is_some() && self.s.xchg_dwords > 0 => {
+                        let c = self.cur;
+                        let (lds, index) = (self.s.lds(), self.s.m.i32(word / 4));
+                        let p = self.s.m.element(c, lds, index);
+                        self.s.m.load(c, p)
+                    }
+                    _ => {
+                        let on = self.first_lane_on;
+                        self.first_lane(a, on)?
+                    }
+                };
                 let r = self.helper_reads_own(a, r);
                 int(self, r)
             }
@@ -17637,6 +17687,15 @@ pub(crate) fn barrier_blocks(p: &Program, st: &Structured) -> Vec<bool> {
 /// and a write of another phase is ordered by the barriers around it, so nothing changes the
 /// word while any thread may read it in phase n (the G-buffer cullers' group flag, #182).
 fn barrier_reads(p: &Program, st: &Structured) -> Set<Value> {
+    lds_words(p, st, false).into_keys().collect()
+}
+
+/// [`barrier_reads`]'s `ds_read_b32`s, and with `guarded` those under a lane guard too: per value,
+/// the LDS byte it reads, its barrier phase (one bit) and its guard. Every lane that reads such a
+/// word in that phase reads the same value, so a lane that did not run the read can read it again
+/// there (a mesh program's `v_readfirstlane_b32` of a word only lane 0 read,
+/// [`Lower::mesh_lds_word`]).
+fn lds_words(p: &Program, st: &Structured, guarded: bool) -> Map<Value, (u32, u64, Option<Bool>)> {
     let phases = barrier_phases(p);
     let barriers = |b: usize, i: usize| {
         p.blocks[b].insts[..i].iter().filter(|x| x.name() == "s_barrier").count() as u32
@@ -17649,8 +17708,8 @@ fn barrier_reads(p: &Program, st: &Structured) -> Set<Value> {
             defs.extend(inst.writes.iter().map(|w| (w.1, (b, i))));
         }
     }
-    // A VGPR value moved from a constant in every lane that holds it.
-    let constant = |mut v: Value| {
+    // A VGPR value moved from a constant in every lane that holds it, or under guard `g`.
+    let constant = |mut v: Value, g: Option<Bool>| {
         for _ in 0..8 {
             let &(b, i) = defs.get(&v)?;
             let inst = &p.blocks[b].insts[i];
@@ -17658,7 +17717,7 @@ fn barrier_reads(p: &Program, st: &Structured) -> Set<Value> {
             if inst.name() != "v_mov_b32" || f.dpp.is_some() || f.sdwa.is_some() {
                 return None;
             }
-            if st.guards[b][i].is_some() {
+            if st.guards[b][i].is_some() && st.guards[b][i] != g {
                 return None;
             }
             match *f.src.first()? {
@@ -17671,7 +17730,7 @@ fn barrier_reads(p: &Program, st: &Structured) -> Set<Value> {
         None
     };
     // The LDS bytes an access of one constant address covers.
-    let bytes = |inst: &Inst| -> Option<(u32, u32)> {
+    let bytes = |inst: &Inst, g: Option<Bool>| -> Option<(u32, u32)> {
         let Fields::Ds {
             addr: Some(Operand::Vector { reg, .. }),
             offset0,
@@ -17691,7 +17750,7 @@ fn barrier_reads(p: &Program, st: &Structured) -> Set<Value> {
             .zip([1, 2, 4, 8, 12, 16])
             .find(|(k, _)| ["b", "u", "i", "f"].iter().any(|t| name.ends_with(&format!("_{t}{k}"))))
             .map(|(_, n)| n)?;
-        let at = constant(inst.read(Reg::V(reg))?)?
+        let at = constant(inst.read(Reg::V(reg))?, g)?
             .checked_add(u32::from(offset0) | u32::from(offset1) << 8)?;
         Some((at, size))
     };
@@ -17701,13 +17760,13 @@ fn barrier_reads(p: &Program, st: &Structured) -> Set<Value> {
                 .iter()
                 .any(|k| inst.name().starts_with(k))
     };
-    let mut out = Set::default();
+    let mut out = Map::default();
     for (b, block) in p.blocks.iter().enumerate() {
         for (i, inst) in block.insts.iter().enumerate() {
-            if inst.name() != "ds_read_b32" || st.guards[b][i].is_some() {
+            if inst.name() != "ds_read_b32" || !guarded && st.guards[b][i].is_some() {
                 continue;
             }
-            let Some((word, _)) = bytes(inst) else { continue };
+            let Some((word, _)) = bytes(inst, st.guards[b][i]) else { continue };
             // One phase, after at least one barrier.
             let Some(n) = phase(b, i).filter(|m| m.count_ones() == 1 && m & 1 == 0) else {
                 continue;
@@ -17717,11 +17776,11 @@ fn barrier_reads(p: &Program, st: &Structured) -> Set<Value> {
                 other.insts.iter().enumerate().all(|(j, w)| {
                     !writes_lds(w)
                         || phase(q, j).is_some_and(|m| m & n == 0)
-                        || bytes(w).is_some_and(|(at, size)| at + size <= word || word + 4 <= at)
+                        || bytes(w, st.guards[q][j]).is_some_and(|(at, size)| at + size <= word || word + 4 <= at)
                 })
             });
             if ok {
-                out.extend(inst.writes.iter().map(|w| w.1));
+                out.extend(inst.writes.iter().map(|w| (w.1, (word, n, st.guards[b][i]))));
             }
         }
     }

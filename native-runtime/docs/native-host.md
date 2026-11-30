@@ -2912,6 +2912,45 @@ were refused, so their dispatches were dropped and every count stayed 0.
 `VICTORY_TRACE_TARGETS=1` cannot show this: an indirect draw counts as drawn when it is encoded,
 whatever the GPU later reads as its count.
 
+### The G-buffer's shards: a mesh program's first-lane read was each host wave's (#517)
+
+With the world drawing, the G-buffer held long fans and sheets on every kind of mesh geometry
+(characters, cars, buildings): some triangles right, others spread from a point. They were there
+before lighting. The common G-buffer mesh programs are wave64 NGG groups of 128 threads, and their
+threads are console lanes (`lane_index_at`), so each 32-lane host wave is half a console wave.
+They take wave-wide values with `v_readfirstlane_b32` (7 to 10 per program), several from values
+that differ per lane: meshlets packed several to a group give each lane its own meshlet's vertex
+and primitive counts. That lowered to `waveReadLaneFirst`, the host wave's own first lane, so lanes
+32 to 63 of each console wave read lane 32's value, not lane 0's, and built their vertices and
+primitives from the wrong meshlet.
+
+A wave64 mesh program's `v_readfirstlane_b32` now reads the console wave's first active lane where
+every thread runs the block once (`once_blocks`): each host wave finds its own first lane on and
+that lane's value, its lane 0 stores the value and its lane 1 whether any lane was on, and after a
+group barrier every thread takes the lower half's value if it had a lane on, else the upper half's
+(`mesh_first_lane`, `halves.rs`). Elsewhere the read stays per host wave. Cost: two group barriers
+and 4 bytes of group-shared memory per thread.
+Test: `export_tests::a_wave64_mesh_programs_first_lane_read_is_its_console_waves`.
+
+### The streaks over the yard: a lane-0 LDS read passed on (28 November)
+
+Thin streaks still ran over the yard. They were the G-buffer mesh programs' *second* console wave:
+its vertex and primitive counts are read from LDS by lane 0 alone (`EXEC = 1` again) after a
+barrier, and passed on with `v_readfirstlane_b32` in a block only that wave runs, where no group
+barrier can go. The exchange needs one, so that read fell back to the host wave's first lane: lanes
+32 to 63 of that console wave read lane 32's stale VGPR (0) and built their vertices at the origin.
+A word of LDS read at a constant address in one barrier phase that no write of that phase touches
+reads the same in every lane, so there each lane now reads the word itself (`lds_words`,
+`Lower::mesh_lds_word`). The same reasoning already let `barrier_blocks` accept a first-lane read of
+such a word; `lds_words(p, st, true)` is that analysis with reads under a lane guard kept, and the
+guard the read's own. A first-lane read with any other source, or in another phase, goes through the
+exchange or `first_lane` as before. Tests:
+`emit::wave32_tests::a_mesh_first_lane_read_of_an_lds_word_reads_it_again` (no exchange barriers
+where the word is read again) and `victory-gpu`
+`native::tests::mesh_tests::a_mesh_program_passes_on_an_lds_word_lane_zero_read` (the drawn
+triangle: its corners move into the second half of the console wave, so a host-wave read leaves the
+target black).
+
 ## Heap buffer views not linear in one pool (#258)
 
 A buffer view in a descriptor heap is written as a view of the pool buffer that holds its range
@@ -3523,26 +3562,6 @@ So it is neither a host feedback loop (copy-back, a GPU-written copy over the sa
 A second run (`VICTORY_TRACE_TARGETS=1`) settled why `gpu_written` is never set for them: in none of its frames' `frame targets` lists is a 3840x2160 DXGI 87 target, or the 2048x2048 DXGI 10 one, drawn, cleared or dropped. The world draws at 1280x720; nothing the host runs writes these targets, so their host copies are filled only from their title memory. (Their addresses move from run to run: that run's `VICTORY_WATCH_TITLE` range was not one of them, but it showed unordered-access buffer views of some 20 compute shaders and of the descriptor heaps over the same heap region, and float data there.) `VICTORY_TARGET_SYNC_NAMED=1` leaves such a change for a submission that names the target.
 
 The same run's `apply_ms` (median 156 ms in the world) was 96 ms of texture bookkeeping under the lock (`keep_named` 55 ms, of which nearly all is `NativeHost::resources_named` reading every table span of every draw with a `mach_vm_read_overwrite` and decoding each record, and `sync_jobs_bounded` 37 ms) and 57 ms of uploads (`sync_apply`, mostly those 4K targets). `keep_named` runs at every submission once any copy was given up and not made again (`names_wanted`, `any_evicted`).
-
-### The G-buffer's shards: a mesh program's first-lane read was each host wave's (#517)
-
-With the world drawing, the G-buffer held long fans and sheets on every kind of mesh geometry
-(characters, cars, buildings): some triangles right, others spread from a point. They were there
-before lighting. The common G-buffer mesh programs are wave64 NGG groups of 128 threads, and their
-threads are console lanes (`lane_index_at`), so each 32-lane host wave is half a console wave.
-They take wave-wide values with `v_readfirstlane_b32` (7 to 10 per program), several from values
-that differ per lane: meshlets packed several to a group give each lane its own meshlet's vertex
-and primitive counts. That lowered to `waveReadLaneFirst`, the host wave's own first lane, so lanes
-32 to 63 of each console wave read lane 32's value, not lane 0's, and built their vertices and
-primitives from the wrong meshlet.
-
-A wave64 mesh program's `v_readfirstlane_b32` now reads the console wave's first active lane where
-every thread runs the block once (`once_blocks`): each host wave finds its own first lane on and
-that lane's value, its lane 0 stores the value and its lane 1 whether any lane was on, and after a
-group barrier every thread takes the lower half's value if it had a lane on, else the upper half's
-(`mesh_first_lane`, `halves.rs`). Elsewhere the read stays per host wave. Cost: two group barriers
-and 4 bytes of group-shared memory per thread.
-Test: `export_tests::a_wave64_mesh_programs_first_lane_read_is_its_console_waves`.
 
 ## Zero-count dispatches, draws and buffer blits
 
