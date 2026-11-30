@@ -4804,6 +4804,19 @@ impl<'a> Lower<'a> {
         self.as_float(r)
     }
 
+    /// `f` times the constant 1.0 (`negative`: -1.0) as the hardware multiplies: a denormal `f`
+    /// read as a zero of its sign, on the bits. A host compiler folds a multiply by one away
+    /// and then keeps the denormal (measured on Metal, `victory-gpu` `float_rules_tests`).
+    fn unit_product(&mut self, f: V, negative: bool) -> V {
+        let r = self.ftz(f);
+        if !negative {
+            return r;
+        }
+        let (x, sign) = (self.as_int(r), self.s.m.i32(0x8000_0000));
+        let x = self.s.m.bin(self.cur, Bin::Xor, x, sign);
+        self.as_float(x)
+    }
+
     /// The hardware's maximum (`max`) or minimum of two floats: as DXIL's
     /// FMax/FMin, but of the operands with denormals read as zeros and with
     /// -0 ordered below +0 (RDNA2 ISA, `v_max_f32`), where the compare and
@@ -11121,11 +11134,35 @@ impl<'a> Lower<'a> {
             "v_add_f32" | "v_sub_f32" | "v_subrev_f32" | "v_mul_f32" | "v_mul_legacy_f32"
             | "v_max_f32" | "v_min_f32" => {
                 let (a, bb) = (f(self, 0)?, f(self, 1)?);
+                // A factor that is the constant 1.0 or -1.0 (true: -1.0).
+                let whole = v.sdwa.is_none() && v.dpp.is_none() && self.src0.is_none();
+                let unit = |k: usize| -> Option<bool> {
+                    if !whole || v.abs >> k & 1 != 0 {
+                        return None;
+                    }
+                    let bits = match *v.src.get(k)? {
+                        Operand::Const(242) => 0x3F80_0000,
+                        Operand::Const(243) => 0xBF80_0000,
+                        Operand::Literal(x) => x,
+                        _ => return None,
+                    };
+                    let neg = v.neg >> k & 1 != 0;
+                    match bits {
+                        0x3F80_0000 => Some(neg),
+                        0xBF80_0000 => Some(!neg),
+                        _ => None,
+                    }
+                };
+                let units = (unit(0), unit(1));
                 let r = match name {
                     "v_add_f32" => self.s.m.bin(c, Bin::Add, a, bb),
                     "v_sub_f32" => self.s.m.bin(c, Bin::Sub, a, bb),
                     "v_subrev_f32" => self.s.m.bin(c, Bin::Sub, bb, a),
-                    "v_mul_f32" => self.s.m.bin(c, Bin::Mul, a, bb),
+                    "v_mul_f32" => match units {
+                        (Some(negative), _) => self.unit_product(bb, negative),
+                        (_, Some(negative)) => self.unit_product(a, negative),
+                        _ => self.s.m.bin(c, Bin::Mul, a, bb),
+                    },
                     "v_mul_legacy_f32" => self.legacy_mul(a, bb),
                     "v_max_f32" => self.max_min(true, a, bb),
                     _ => self.max_min(false, a, bb),

@@ -143,3 +143,19 @@ fn a_read_under_another_guard_reads_the_select() {
     // The same two writes under one guard: one.
     assert_eq!(selects(&run(&[V1_PLUS_1, V1_PLUS_1])), 1);
 }
+
+/// `v_mul_f32 v1, 1.0, v1`, `v_mul_f32 v1, -1.0, v1` and `v_mul_f32 v1, v1, v1`.
+const V1_TIMES_ONE: u32 = 0x1002_02F2;
+const V1_TIMES_MINUS_ONE: u32 = 0x1002_02F3;
+const V1_SQUARED: u32 = 0x1002_0301;
+
+/// The hardware's multiply reads a denormal as zero, also when the other factor is 1.0 or -1.0
+/// (the compiler's way to canonicalise or negate a float). A host compiler folds a multiply by
+/// one away and the denormal would pass, so that product is written as the flush itself: one
+/// select on the bits, where a multiply of two registers writes none.
+#[test]
+fn a_multiply_by_one_flushes_a_denormal_itself() {
+    assert_eq!(selects(&[V1_SQUARED]), 0);
+    assert_eq!(selects(&[V1_TIMES_ONE]), 1);
+    assert_eq!(selects(&[V1_TIMES_MINUS_ONE]), 1);
+}

@@ -890,3 +890,272 @@ fn compares_and_class_tests_see_nan() {
     ));
     check(&p);
 }
+
+/// The program of `program` around a compare given as its words (its mask in `s[6:7]`).
+fn compare_program(compare: &[u32]) -> Vec<u32> {
+    let mut w = vec![0x3402_0082];
+    for k in 0..4u32 {
+        w.extend([0xDC30_8000 | k << 8, (2 + k) << 24 | 1]);
+    }
+    w.push(0xBF8C_3F70);
+    w.extend(compare);
+    w.extend([0xD501_0005, 0x0019_0280]);
+    w.extend([0xDC70_8000, 0x0002_0501, 0xBF81_0000]);
+    w
+}
+
+/// A compiler tests one bit of a packed dword with a class test of a constant: the constant's
+/// class picks the bit of the mask operand, which is the data (a byte or word of it with SDWA).
+/// The constant's sign modifier and NaN kind must reach the test bit for bit: -(+0) is class 5,
+/// all ones a quiet NaN (class 1), `0x7C01` a signalling f16 NaN (class 0).
+#[test]
+fn a_class_test_of_a_constant_picks_the_bit_of_its_mask() {
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let [dst_lo, dst_hi] = halves(VA_A + (DST - SRC) as u64);
+    let [src_lo, src_hi] = halves(VA_A);
+    let mut data: Vec<u32> = (0..32).map(|k| 1u32 << k).collect();
+    data.extend((0..30).map(|k| !(1u32 << k)));
+    data.extend([0, u32::MAX]);
+    let probes: [(&str, Vec<u32>, u32); 5] = [
+        // v_cmp_class_f32 s[6:7], -0, v2 src1_sel:BYTE_3
+        ("-(+0), byte 3", vec![0x7D10_04F9, 0x0396_8680], 24 + 5),
+        // v_cmp_class_f32 s[6:7], 0, v2 src1_sel:BYTE_3
+        ("+0, byte 3", vec![0x7D10_04F9, 0x0386_8680], 24 + 6),
+        // v_cmp_class_f32 s[6:7], -1, v2 src1_sel:BYTE_1
+        ("all ones, byte 1", vec![0x7D10_04F9, 0x0186_86C1], 8 + 1),
+        // v_cmp_class_f32 s[6:7], -(-1), v2 src1_sel:WORD_1
+        (
+            "-(all ones), word 1",
+            vec![0x7D10_04F9, 0x0596_86C1],
+            16 + 1,
+        ),
+        // v_cmp_class_f16 s[6:7], 0x7c01, v2
+        ("f16 0x7c01", vec![0xD48F_0006, 0x0002_04FF, 0x0000_7C01], 0),
+    ];
+    let mut failures = Vec::new();
+    for (name, compare, bit) in probes {
+        let cs = translate_io(&compare_program(&compare), 4, 0, 64, shaders::options());
+        f.put(SRC, &data);
+        f.put(DST, &[CANARY; 64]);
+        dispatch(&mut t, &cs, &[src_lo, src_hi, dst_lo, dst_hi], false);
+        assert_eq!(t.shaders.refusals(), 0, "{name}: {:?}", t.shaders.refused);
+        let got = f.get(DST, 64);
+        for (&x, &g) in data.iter().zip(&got) {
+            let want = x >> bit & 1;
+            if g != want {
+                failures.push(format!("{name}: {x:#010x} -> {g:#x}, want {want:#x}"));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} wrong:\n{}",
+        failures.len(),
+        failures[..failures.len().min(12)].join("\n")
+    );
+}
+
+/// The program of `program` around an instruction given as its words, which writes `v5`.
+fn value_program(inst: &[u32]) -> Vec<u32> {
+    let mut w = vec![0x3402_0082];
+    for k in 0..4u32 {
+        w.extend([0xDC30_8000 | k << 8, (2 + k) << 24 | 1]);
+    }
+    w.push(0xBF8C_3F70);
+    w.extend(inst);
+    w.extend([0xDC70_8000, 0x0002_0501, 0xBF81_0000]);
+    w
+}
+
+/// Instructions with a constant operand (inline or literal), which the host's compiler may fold
+/// by rules of its own: the forms a compiled program clamps and tests its values with.
+#[test]
+fn constant_operands_keep_the_float_rules() {
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let [dst_lo, dst_hi] = halves(VA_A + (DST - SRC) as u64);
+    let [src_lo, src_hi] = halves(VA_A);
+    const ONE: u32 = 0x3F80_0000;
+    const NEG_ONE: u32 = 0xBF80_0000;
+    const BIG: u32 = 0x461C_4000;
+    const SMALL: u32 = 0x3A83_126F;
+    const SCALE: u32 = 0x3A00_0801;
+    let neg = |x: u32| x ^ 0x8000_0000;
+    let abs = |x: u32| x & 0x7FFF_FFFF;
+    type Model = Box<dyn Fn(u32, u32) -> Vec<u32>>;
+    let mut probes: Vec<(String, Vec<u32>, Kind, Model)> = vec![
+        (
+            "v_max_f32 v5, 0, v2".into(),
+            value_program(&[0x200A_0480]),
+            EXACT,
+            Box::new(|x, _| vec![min_max(true, 0, x)]),
+        ),
+        (
+            "v_max_f32 v5, lit, v2".into(),
+            value_program(&[0x200A_04FF, SMALL]),
+            EXACT,
+            Box::new(|x, _| vec![min_max(true, SMALL, x)]),
+        ),
+        (
+            "v_min_f32 v5, lit, v2".into(),
+            value_program(&[0x1E0A_04FF, BIG]),
+            EXACT,
+            Box::new(|x, _| vec![min_max(false, BIG, x)]),
+        ),
+        (
+            "v_add_f32 v5, -v2, 0 clamp".into(),
+            value_program(&[0xD503_8005, 0x2001_0102]),
+            EXACT,
+            Box::new(move |x, _| vec![mods_out(add(neg(x), 0), CLAMP)]),
+        ),
+        (
+            "v_mul_f32 v5, 1.0, abs(v2)".into(),
+            value_program(&[0xD508_0205, 0x0002_04F2]),
+            EXACT,
+            Box::new(move |x, _| vec![mul(ONE, abs(x))]),
+        ),
+        (
+            "v_mul_f32 v5, -1.0, v2".into(),
+            value_program(&[0x100A_04F3]),
+            EXACT,
+            Box::new(|x, _| vec![mul(NEG_ONE, x)]),
+        ),
+        (
+            "v_sub_f32 v5, 1.0, abs(v2)".into(),
+            value_program(&[0xD504_0205, 0x0002_04F2]),
+            EXACT,
+            Box::new(move |x, _| vec![add(ONE, neg(abs(x)))]),
+        ),
+        (
+            "v_fma_f32 v5, lit, v2, -1.0".into(),
+            value_program(&[0xD54B_0005, 0x03CE_04FF, SCALE]),
+            FUSED,
+            Box::new(|x, _| vec![fma(SCALE, x, NEG_ONE), mad(SCALE, x, NEG_ONE)]),
+        ),
+        (
+            "v_fma_f32 v5, -v2, v3, 1.0".into(),
+            value_program(&[0xD54B_0005, 0x23CA_0702]),
+            FUSED,
+            Box::new(move |x, y| vec![fma(neg(x), y, ONE), mad(neg(x), y, ONE)]),
+        ),
+        (
+            "v_add_f32 v5, 0.5, v2 mul:2".into(),
+            value_program(&[0xD503_0005, 0x0802_04F0]),
+            EXACT,
+            Box::new(|x, _| vec![mods_out(add(0x3F00_0000, x), M { omod: 1, ..NONE })]),
+        ),
+        (
+            "v_add_f32 v5, -1.0, v2 div:2".into(),
+            value_program(&[0xD503_0005, 0x1802_04F3]),
+            EXACT,
+            Box::new(|x, _| vec![mods_out(add(NEG_ONE, x), M { omod: 3, ..NONE })]),
+        ),
+        // v_cmp_le_f32 vcc, 0, v3; v_cndmask_b32 v5, v2, -v2, vcc
+        (
+            "v_cndmask_b32 v5, v2, -v2, vcc".into(),
+            value_program(&[0x7C06_0680, 0xD501_0005, 0x41AA_0502]),
+            Kind::Int,
+            Box::new(move |x, y| vec![if compare(3, 0, ftz(y)) { neg(x) } else { x }]),
+        ),
+        (
+            "v_cmp_eq_f32 s6, +inf, abs(v2)".into(),
+            compare_program(&[0xD402_0206, 0x0002_04FF, 0x7F80_0000]),
+            Kind::Int,
+            Box::new(move |x, _| vec![u32::from(abs(x) == 0x7F80_0000)]),
+        ),
+        (
+            "v_cmp_eq_f32 s6, lit, v2".into(),
+            compare_program(&[0xD402_0006, 0x0002_04FF, BIG]),
+            Kind::Int,
+            Box::new(|x, _| vec![u32::from(x == BIG)]),
+        ),
+    ];
+    for op in 1..15u32 {
+        probes.push((
+            format!("v_cmp {op:#x} s6, 0, v2"),
+            compare_program(&[0xD400_0006 | op << 16, 0x0002_0480]),
+            Kind::Int,
+            Box::new(move |x, _| vec![u32::from(compare(op as u16, 0, ftz(x)))]),
+        ));
+    }
+    let mut inputs: Vec<[u32; 4]> = pairs(F32_EDGES, F32_THIRD, 0, 0);
+    inputs.extend(pairs(
+        &[BIG, BIG + 1, BIG - 1, SMALL, SMALL + 1, SMALL - 1],
+        &[0],
+        0,
+        0,
+    ));
+    let mut failures = Vec::new();
+    for (name, words, kind, model) in &probes {
+        let cs = translate_io(words, 4, 0, 64, shaders::options());
+        let mut bad = Vec::new();
+        for chunk in inputs.chunks(64) {
+            for k in 0..4 {
+                let mut col: Vec<u32> = chunk.iter().map(|i| i[k]).collect();
+                col.resize(64, 0);
+                f.put(SRC + 256 * k, &col);
+            }
+            f.put(DST, &[CANARY; 64]);
+            dispatch(&mut t, &cs, &[src_lo, src_hi, dst_lo, dst_hi], false);
+            assert_eq!(t.shaders.refusals(), 0, "{name}: {:?}", t.shaders.refused);
+            let got = f.get(DST, 64);
+            for (i, &g) in chunk.iter().zip(&got) {
+                let want = model(i[0], i[1]);
+                if !want.iter().any(|&w| same(*kind, w, g)) {
+                    bad.push(format!(
+                        "  {:08x?} -> {g:#010x}, want {:#010x}",
+                        &i[..2],
+                        want[0]
+                    ));
+                }
+            }
+        }
+        if !bad.is_empty() {
+            failures.push(format!(
+                "{name} ({} of {}):\n{}",
+                bad.len(),
+                inputs.len(),
+                bad[..bad.len().min(8)].join("\n")
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+/// A packed exponent's power of two, each lane its own: the top five bits of a dword less 24,
+/// as a program unpacks a shared-exponent value.
+#[test]
+fn ldexp_of_one_by_each_lanes_exponent() {
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let [dst_lo, dst_hi] = halves(VA_A + (DST - SRC) as u64);
+    let [src_lo, src_hi] = halves(VA_A);
+    // v_lshrrev_b32 v5, 27, v2; v_add_nc_u32 v5, -24, v5; v_ldexp_f32 v5, 1.0, v5
+    let cs = translate_io(
+        &value_program(&[
+            0x2C0A_049B,
+            0x4A0A_0AFF,
+            0xFFFF_FFE8,
+            0xD762_0005,
+            0x0002_0AF2,
+        ]),
+        4,
+        0,
+        64,
+        shaders::options(),
+    );
+    let data: Vec<u32> = (0..64u32)
+        .map(|k| (k & 31) << 27 | k * 0x01F3_5791 & 0x07FF_FFFF)
+        .collect();
+    f.put(SRC, &data);
+    f.put(DST, &[CANARY; 64]);
+    dispatch(&mut t, &cs, &[src_lo, src_hi, dst_lo, dst_hi], false);
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+    let got = f.get(DST, 64);
+    let want: Vec<u32> = data
+        .iter()
+        .map(|&x| 2f32.powi((x >> 27) as i32 - 24).to_bits())
+        .collect();
+    assert_eq!(got, want);
+}
