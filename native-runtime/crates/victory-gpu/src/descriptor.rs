@@ -572,6 +572,15 @@ struct Views {
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
     free: Vec<u32>,
+    /// `VICTORY_VIEW_GC`: the cleanup pass each entry was last recorded in.
+    touched: Vec<u32>,
+    /// The cleanup pass under way (0 before the first).
+    pass: u32,
+    /// For each entry, the generation it had when the cleanup last freed it (0: never): a
+    /// record still holding that generation is a stale read the cleanup caused
+    /// (`STALE_COLLECTED`). A dword an entry, as `touched`: entries are reused, so it is
+    /// no longer than `list`.
+    collected: Vec<u32>,
 }
 
 static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
@@ -579,6 +588,9 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
+    touched: Vec::new(),
+    pass: 0,
+    collected: Vec::new(),
 });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
@@ -618,7 +630,14 @@ pub(crate) fn record(handle: u64, view: View) {
             i
         }
     };
+    let pass = views.pass;
+    if views.touched.len() <= i as usize {
+        views.touched.resize(i as usize + 1, 0);
+    }
+    views.touched[i as usize] = pass;
     let generation = views.list[i as usize].1;
+    #[cfg(target_os = "macos")]
+    view_gc::start();
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
     drop(views);
@@ -662,6 +681,9 @@ pub(crate) fn forget(resource: usize) {
 fn view_at(i: u32, generation: u32) -> Option<View> {
     let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
     let (view, current) = views.list.get(i as usize)?;
+    if *current != generation {
+        stale_read(&views, i, generation);
+    }
     (*current == generation).then(|| view.clone())
 }
 
@@ -704,8 +726,21 @@ pub(crate) fn view_of(record: [u8; 12]) -> Option<View> {
     let [tag, i, generation] = [word(0), word(1), word(2)];
     let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
     let (view, current) = views.list.get(i as usize)?;
+    if tag == VIEW_TAG && *current != generation {
+        stale_read(&views, i, generation);
+    }
     (tag == VIEW_TAG && *current == generation).then(|| view.clone())
 }
+
+/// Counts a record naming an entry the cleanup freed (`VICTORY_VIEW_GC`).
+fn stale_read(views: &Views, i: u32, generation: u32) {
+    if generation != 0 && views.collected.get(i as usize) == Some(&generation) {
+        STALE_COLLECTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Records read after the cleanup freed the entry they name (`VICTORY_VIEW_GC`).
+static STALE_COLLECTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A description of `N` words, if the title passes one.
 fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
@@ -908,6 +943,12 @@ pub(crate) extern "system" fn create_heap(
         }
     };
     let visible = desc.flags & SHADER_VISIBLE != 0 && matches!(desc.kind, VIEWS_KIND | SAMPLERS);
+    #[cfg(target_os = "macos")]
+    if matches!(desc.kind, VIEWS_KIND | SAMPLERS)
+        && let Some(step) = increment(desc.kind)
+    {
+        view_gc::heap_made(start, start + size, u64::from(step));
+    }
     let heap = Box::new(Heap {
         object: Object::new(&FUNCTIONS),
         desc,
@@ -973,6 +1014,7 @@ extern "system" fn release(this: This) -> u32 {
         && object::refs(this) == 1
         && let Some((start, ..)) = span(this)
     {
+        view_gc::heap_gone(start);
         crate::native::glue::heap_released(start);
     }
     object::release_boxed::<Heap>(this)
@@ -1402,5 +1444,271 @@ pub(crate) mod tests {
         assert_eq!(create(desc, Placement { address, size: 7 }, &mut h), S_OK);
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
         assert_eq!(slot::<extern "system" fn(This) -> u32>(h, 0x10)(h), 0);
+    }
+}
+
+/// `VICTORY_VIEW_GC=1` (off by default): frees view entries without a resource object (constant
+/// buffers, memory views, samplers) once no descriptor heap holds a record naming them. Those
+/// were kept for the run (`Views`), and the world makes about 1,200 new ones a second, so the
+/// registry grew by about 2 MB a second. Every few seconds a pass reads the records in every view
+/// and sampler heap the title made, off the lock, and frees an entry that neither of the last two
+/// passes found and nothing recorded since. A freed entry takes a new generation, as `forget`
+/// gives one: a record still naming it reads as no view, not as another one, and is counted
+/// (`STALE_COLLECTED`), so a run says whether the title kept a record where the passes do not
+/// look (its own memory, a copy in flight).
+#[cfg(target_os = "macos")]
+mod view_gc {
+    use super::{VIEW_TAG, VIEWS};
+    use std::sync::Mutex;
+    use std::sync::atomic::Ordering;
+
+    /// Every view and sampler heap the title made: start, end, record step.
+    static HEAPS: Mutex<Vec<(u64, u64, u64)>> = Mutex::new(Vec::new());
+    const EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+    fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("VICTORY_VIEW_GC").is_ok_and(|v| v.trim() == "1"))
+    }
+
+    pub(super) fn heap_made(start: u64, end: u64, step: u64) {
+        HEAPS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((start, end, step));
+    }
+
+    pub(super) fn heap_gone(start: u64) {
+        HEAPS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|h| h.0 != start);
+    }
+
+    pub(super) fn start() {
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        if !on() {
+            return;
+        }
+        STARTED.call_once(|| {
+            let _ = std::thread::Builder::new()
+                .name("victory view gc".into())
+                .spawn(|| {
+                    let mut seen_before = std::collections::HashSet::new();
+                    loop {
+                        std::thread::sleep(EVERY);
+                        seen_before = pass(&seen_before);
+                    }
+                });
+        });
+    }
+
+    /// The entries named by a record in any heap now.
+    fn named() -> std::collections::HashSet<u32> {
+        let heaps = HEAPS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut found = std::collections::HashSet::new();
+        let mut buf = vec![0u8; 1 << 16];
+        for (start, end, step) in heaps {
+            let mut at = start;
+            while at < end {
+                let n = ((end - at) as usize).min(buf.len());
+                let n = n - n % step as usize;
+                if n == 0 || !crate::native::safe_read(at as *const u8, &mut buf[..n]) {
+                    at += n.max(step as usize) as u64;
+                    continue;
+                }
+                for rec in buf[..n].chunks_exact(step as usize) {
+                    let w =
+                        |k: usize| u32::from_le_bytes(rec[4 * k..4 * k + 4].try_into().unwrap());
+                    if w(0) == VIEW_TAG {
+                        found.insert(w(1));
+                    }
+                }
+                at += n as u64;
+            }
+        }
+        found
+    }
+
+    /// What a pass knows of an entry.
+    #[derive(Clone, Copy)]
+    pub(super) struct Entry {
+        /// It names no resource object (`View::resources`).
+        pub resource_less: bool,
+        /// A record in a heap names it, in this pass or the one before.
+        pub named: bool,
+        /// It is the entry its view is found under (not freed already).
+        pub live: bool,
+        /// The pass it was last recorded in.
+        pub touched: Option<u32>,
+    }
+
+    /// Whether pass `this_pass` frees the entry: one without a resource, that no heap names
+    /// in two passes, still live, and not recorded in this pass or the one before.
+    pub(super) fn collectable(e: Entry, this_pass: u32) -> bool {
+        e.resource_less
+            && !e.named
+            && e.live
+            && e.touched.is_none_or(|t| t.wrapping_add(1) < this_pass)
+    }
+
+    /// One pass; returns the entries it found, for the next.
+    fn pass(seen_before: &std::collections::HashSet<u32>) -> std::collections::HashSet<u32> {
+        let this_pass = {
+            let mut v = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            v.pass = v.pass.wrapping_add(1);
+            v.pass
+        };
+        let seen = named();
+        // The registry is looked through a stretch of entries at a time, the lock let go
+        // between stretches: one hold for the whole of it (some 300,000 entries in the
+        // world) would be the long hold of `VIEWS` this cleanup is there to spare the
+        // title's threads. An entry recorded meanwhile is stamped with this pass
+        // (`touched`), which keeps it, and one added past the end is looked at when the
+        // walk gets there.
+        const STRETCH: u32 = 2048;
+        let (mut freed, mut kept, mut longest) = (0u32, 0u32, std::time::Duration::ZERO);
+        let mut at = 0u32;
+        loop {
+            let mut v = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            let held = std::time::Instant::now();
+            let end = (v.list.len() as u32).min(at.saturating_add(STRETCH));
+            if at >= end {
+                break;
+            }
+            for i in at..end {
+                let (view, generation) = &v.list[i as usize];
+                let entry = Entry {
+                    resource_less: view.resources() == [0, 0],
+                    named: seen.contains(&i) || seen_before.contains(&i),
+                    live: v.index.get(view) == Some(&i),
+                    touched: v.touched.get(i as usize).copied(),
+                };
+                if !collectable(entry, this_pass) {
+                    kept += 1;
+                    continue;
+                }
+                let (view, generation) = (view.clone(), *generation);
+                v.index.remove(&view);
+                let next = generation.wrapping_add(1).max(1);
+                v.list[i as usize] = (super::View::Constant(0, 0), next);
+                if v.collected.len() <= i as usize {
+                    v.collected.resize(i as usize + 1, 0);
+                }
+                v.collected[i as usize] = generation;
+                v.free.push(i);
+                freed += 1;
+            }
+            at = end;
+            drop(v);
+            longest = longest.max(held.elapsed());
+        }
+        let (live, total) = {
+            let v = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            (v.index.len(), v.list.len())
+        };
+        tracing::info!(
+            freed,
+            kept,
+            live,
+            total,
+            named = seen.len(),
+            stale_reads = super::STALE_COLLECTED.load(Ordering::Relaxed),
+            longest_hold_us = longest.as_micros() as u64,
+            "view registry cleanup"
+        );
+        seen
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod view_gc_tests {
+    use super::view_gc::{Entry, collectable};
+
+    /// The cleanup frees only an entry without a resource that no heap named in two passes and
+    /// nothing recorded in this pass or the one before.
+    #[test]
+    fn the_cleanup_frees_only_unnamed_untouched_resource_less_entries() {
+        let free = Entry {
+            resource_less: true,
+            named: false,
+            live: true,
+            touched: Some(3),
+        };
+        assert!(collectable(free, 5));
+        // Recorded in this pass or the one before: kept.
+        assert!(!collectable(
+            Entry {
+                touched: Some(5),
+                ..free
+            },
+            5
+        ));
+        assert!(!collectable(
+            Entry {
+                touched: Some(4),
+                ..free
+            },
+            5
+        ));
+        // Named by a heap record: kept.
+        assert!(!collectable(
+            Entry {
+                named: true,
+                ..free
+            },
+            5
+        ));
+        // A view of a resource lives as long as the resource (`forget`): kept.
+        assert!(!collectable(
+            Entry {
+                resource_less: false,
+                ..free
+            },
+            5
+        ));
+        // Freed already (its view is found under another entry, or not at all): kept.
+        assert!(!collectable(
+            Entry {
+                live: false,
+                ..free
+            },
+            5
+        ));
+        // Never stamped: free once unnamed.
+        assert!(collectable(
+            Entry {
+                touched: None,
+                ..free
+            },
+            1
+        ));
+    }
+
+    /// A record naming an entry the cleanup freed reads as no view, and is counted.
+    #[test]
+    fn a_record_of_a_freed_entry_reads_as_none_and_is_counted() {
+        let mut views = super::Views {
+            list: vec![(super::View::Constant(0, 0), 8)],
+            index: Default::default(),
+            by_resource: Default::default(),
+            free: vec![0],
+            touched: vec![0],
+            pass: 2,
+            collected: vec![7],
+        };
+        let before = super::STALE_COLLECTED.load(std::sync::atomic::Ordering::Relaxed);
+        super::stale_read(&views, 0, 7);
+        assert_eq!(
+            super::STALE_COLLECTED.load(std::sync::atomic::Ordering::Relaxed),
+            before + 1
+        );
+        // Another generation (a `forget`, not the cleanup) is not counted.
+        views.collected.clear();
+        super::stale_read(&views, 0, 7);
+        assert_eq!(
+            super::STALE_COLLECTED.load(std::sync::atomic::Ordering::Relaxed),
+            before + 1
+        );
     }
 }
