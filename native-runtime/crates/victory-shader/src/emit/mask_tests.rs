@@ -1310,7 +1310,7 @@ fn a_spilled_mask_read_back_into_a_join_is_numbered_as_the_spilled_mask() {
         0xF490_0180,
         0x0000_0000, // L2: s_memtime s[6:7] (the same in every lane)
         0xBF06_8006, // s_cmp_eq_u32 s6, 0
-        0xBF87_0003, // s_cbranch_scc1 L3 (a uniform branch)
+        0xBF87_0003, // s_cbranch_vccnz L3 (the whole wave takes it or does not)
         0xBE82_03FF,
         0x0000_1234, // s_mov_b32 s2, 0x1234 (data)
         0xBF82_0001, // s_branch L4
@@ -1347,7 +1347,7 @@ fn a_spilled_wave64_mask_read_back_into_a_join_stays_refused() {
         0xF490_0180,
         0x0000_0000, // L2: s_memtime s[6:7]
         0xBF06_8006, // s_cmp_eq_u32 s6, 0
-        0xBF87_0003, // s_cbranch_scc1 L3
+        0xBF87_0003, // s_cbranch_vccnz L3
         0xBE82_03FF,
         0x0000_1234, // s_mov_b32 s2, 0x1234
         0xBF82_0001, // s_branch L4
