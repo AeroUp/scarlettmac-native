@@ -1862,3 +1862,72 @@ fn a_heap_buffer_view_over_a_range_with_a_hole_in_the_middle_reads_both_sides_an
     assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
     drop(records);
 }
+
+/// `image_load` at coordinates outside the image reads zeros in every channel, as it does on
+/// the console: `CS_HEAP` with the coordinates as inline constants (-1 is 0xC1) on the 1x1 green
+/// texture, all four channels stored. A neighbour search at the top row or left column of a
+/// target relies on it.
+#[test]
+fn an_image_load_outside_the_image_reads_zeros() {
+    for (x, y) in [
+        (0u32, 0u32),
+        (0xC1, 0xC1),
+        (0xC1, 0x80),
+        (0x80, 0xC1),
+        (0x81, 0x80),
+        (0x80, 0x81),
+        (0x82, 0x83),
+    ] {
+        let mut words = CS_HEAP.to_vec();
+        let at = words.iter().position(|&w| w == 0x7E00_0280).unwrap();
+        words[at] = 0x7E00_0200 | if x == 0 { 0x80 } else { x };
+        words[at + 1] = 0x7E02_0200 | if y == 0 { 0x80 } else { y };
+        let store = words.iter().position(|&w| w == 0xE070_0000).unwrap();
+        words.splice(
+            store..store + 2,
+            [
+                0xE070_0000,
+                0x8003_0200,
+                0xE070_0004,
+                0x8003_0300,
+                0xE070_0008,
+                0x8003_0400,
+                0xE070_000C,
+                0x8003_0500,
+            ],
+        );
+        let mut uav = [0u8; 32];
+        uav[0] = 0x41;
+        uav[4..6].copy_from_slice(&[3, 3]);
+        uav[16] = 1;
+        uav[20..23].copy_from_slice(&[4, 4, 0]);
+        let c = crate::pipeline::test_compute_container(&words, &[uav], 7);
+        let cs = shaders::translate(&c).unwrap();
+        let Some(mut t) = title() else { return };
+        let f = super::addr_tests::Fixture::new(&t);
+        let heap = Heap::new(&t);
+        let mut resource = [0u32; 14];
+        resource[0] = 1;
+        let mut view = [0u32; 16];
+        (view[1], view[4], view[8]) = (1, 64, 1);
+        [view[10], view[11]] = super::addr_tests::halves(super::addr_tests::VA_A);
+        let slot = heap._records.as_ptr() as u64 + 64;
+        crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &view, slot);
+        assert!(t.host.mirror(slot).unwrap());
+        let Pipe::Compute(pso) = t.compute_pipe(&cs, "heap") else {
+            panic!("{:?}", t.shaders)
+        };
+        let mut l = NativeList::default();
+        l.set_heaps(Some(&heap.heap), None);
+        l.set_compute_pipeline(&pso);
+        l.set_compute_root_table(0, &heap.heap, 2);
+        l.dispatch(1, 1, 1).unwrap();
+        super::run(&t.host, &[&l]);
+        let want = if (x, y) == (0, 0) {
+            [0, 0x3F80_0000, 0, 0x3F80_0000]
+        } else {
+            [0; 4]
+        };
+        assert_eq!(f.get(0x2_0000, 4), want, "operands {x:#x}, {y:#x}");
+    }
+}
