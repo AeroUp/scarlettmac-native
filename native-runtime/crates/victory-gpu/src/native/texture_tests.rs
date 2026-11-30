@@ -3297,6 +3297,36 @@ fn a_texture_named_by_a_submission_in_flight_is_not_given_up_by_another() {
     drop((a, records));
 }
 
+/// `names_wanted` answers for the submission `keep_to_budget` counts next, not the one just made:
+/// at `serial + 1 == next_check` the check runs, so this submission's names must be taken, or the
+/// check would give up a copy its draws read. One submission earlier nothing is due, so the lists
+/// need no snapshot.
+#[test]
+fn names_wanted_matches_keep_to_budget_serial_boundary() {
+    let Some((mut t, pool)) = budget_title() else { return };
+    let key = budget_texture(&mut t, &pool, 0, 0, 0x41);
+    t.sync_textures();
+    let limit = t.textures[&key].info.size as u64;
+    t.set_texture_budget(limit);
+    // A byte over the limit (well under the tenth that puts the low-water mark out of reach), on
+    // the submission before the one a check falling due at `next_check` counts.
+    t.budget.live = limit + 1;
+    t.budget.serial = 9;
+    t.budget.next_check = 11;
+    assert!(!t.names_wanted(), "no check at serial 10: nothing to keep");
+    t.budget.next_check = 10;
+    assert!(t.names_wanted(), "the check at serial 10 runs: this submission's copy must be named");
+    t.name_texture_for_test(key, true);
+    t.keep_to_budget();
+    assert_eq!(t.budget.serial, 10, "the check ran on the submission `names_wanted` answered for");
+    assert!(t.host.knows(key), "the copy the submission named stays");
+    assert_eq!(
+        t.budget.next_check,
+        10 + crate::native::textures::RECHECK,
+        "still over: the next check waits"
+    );
+}
+
 /// The budget counts a copy by its size in title memory, once per title texture: views of one
 /// object, in other formats or of other mips, name the object, and share its one host texture.
 #[test]

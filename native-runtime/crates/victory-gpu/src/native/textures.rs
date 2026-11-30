@@ -930,7 +930,7 @@ pub(super) fn marked_changed(key: usize) -> bool {
 /// A texture the host keeps for a title texture.
 pub struct Tracked<B: ResourceBackend> {
     pub texture: Rc<B::Texture>,
-    info: TextureInfo,
+    pub(super) info: TextureInfo,
     /// Which texture this is: its key (an object's address, a placement) names another one later.
     serial: u64,
     /// The hash of the memory last uploaded; `None` for targets and before the first upload.
@@ -3516,14 +3516,14 @@ pub struct Budget {
     /// 0: never).
     pub idle_frames: u64,
     /// Submissions so far: the clock [`Tracked::used`] is read on.
-    serial: u64,
+    pub(super) serial: u64,
     /// The present ([`crate::queue::presented`]) the scanner's budget was last counted for, and
     /// the bytes of changed texture memory its submissions have admitted since.
     scan_frame: u64,
     scan_bytes: u64,
     /// The next submission a check over budget looks for textures to give up (a check that found
     /// too few waits [`RECHECK`] submissions: what entries show changes as the title rewrites them).
-    next_check: u64,
+    pub(super) next_check: u64,
     /// The next submission the idle check looks for textures to give up (it walks every texture,
     /// so it runs every [`IDLE_CHECK`] submissions rather than at each one).
     next_idle: u64,
@@ -4617,14 +4617,18 @@ impl<B: PresentBackend> Title<B> {
     /// (`glue::submit` runs one submission at a time, so none goes over budget in between), unless
     /// the trace logs at this submission, so its figures match a run with the budget on.
     #[must_use = "the names stay kept until handed to `let_named_go`"]
-    /// Whether [`Self::keep_named`] has anything to do: over budget, a texture given up, or the
-    /// trace due. Checked before the lists' snapshots are taken for it.
+    /// Whether [`Self::keep_named`] has anything to do: a budget check due, a texture given up, a
+    /// copy left pending, the idle sweep due, or the trace due. Checked before the lists'
+    /// snapshots are taken for it.
     pub(super) fn names_wanted(&self) -> bool {
-        let over = self.budget.limit > 0 && self.budget.live > self.budget.limit;
+        // `keep_to_budget` counts this submission before it checks (`self.budget.serial += 1`), so
+        // the check it will run is the one for `serial + 1`: the names must be taken now, or that
+        // check would give up a copy this submission's draws read.
+        let serial = self.budget.serial.wrapping_add(1);
+        let over = self.budget_check_due(serial);
         // The next submission runs the idle sweep (`keep_to_budget` counts it): its tables are
         // read first, so a copy they name is made again and none they name is given up by it.
-        let idle_due =
-            self.budget.idle_frames > 0 && self.budget.serial.wrapping_add(1) >= self.budget.next_idle;
+        let idle_due = self.budget.idle_frames > 0 && serial >= self.budget.next_idle;
         // A copy a descriptor named under the budget was left pending: the next submission's
         // tables decide which of those are sampled, and make them.
         over || !self.deferred.is_empty()
@@ -4632,6 +4636,12 @@ impl<B: PresentBackend> Title<B> {
             || self.host.any_evicted()
             || self.budget.trace_due()
             || self.target_sync_named
+    }
+
+    /// Whether a budget check at `serial` runs: over the limit, and at or past the submission the
+    /// last check that found too little to give up set ([`RECHECK`]).
+    fn budget_check_due(&self, serial: u64) -> bool {
+        self.budget.limit > 0 && self.budget.live > self.budget.limit && serial >= self.budget.next_check
     }
 
     pub(super) fn keep_named<'a>(&mut self, lists: impl Iterator<Item = &'a NativeList<B>>) -> HashSet<usize>
@@ -4787,9 +4797,7 @@ impl<B: PresentBackend> Title<B> {
         self.budget.serial += 1;
         let serial = self.budget.serial;
         let trace = self.budget.trace_due();
-        let check = self.budget.limit > 0
-            && self.budget.live > self.budget.limit
-            && serial >= self.budget.next_check;
+        let check = self.budget_check_due(serial);
         let idle_frames = self.budget.idle_frames;
         let idle_due = idle_frames > 0 && serial >= self.budget.next_idle;
         if !check && !trace && !idle_due {
