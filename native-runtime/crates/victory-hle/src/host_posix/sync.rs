@@ -9,13 +9,14 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use victory_platform::sync::{wait_on_address, wake_all, wake_one};
+use victory_platform::sync::{EventHold, SemaphoreHold, wait_on_address, wake_all, wake_one};
 use victory_platform::thread;
 
+use super::system::MutexObject;
 use super::{WAIT_OBJECT_0, WAIT_TIMEOUT, Waitable, set_error};
 
 const ERROR_TIMEOUT: u32 = 1460;
@@ -25,9 +26,6 @@ const ERROR_TIMEOUT: u32 = 1460;
 // then looks at its own objects.
 
 static EPOCH: AtomicU32 = AtomicU32::new(0);
-/// Wait-all takers go one at a time: one that took some objects and could
-/// not take the rest gives them back, and two doing it would starve.
-static WAIT_ALL: Mutex<()> = Mutex::new(());
 
 /// Threads in [`wait_multiple`]: with none, a signal makes no wake system call.
 static MULTI_WAITERS: AtomicU32 = AtomicU32::new(0);
@@ -50,18 +48,73 @@ pub(super) fn wait_multiple(objects: &[Waitable], all: bool, timeout: Option<Dur
     result
 }
 
+enum Held<'a> {
+    Event(EventHold<'a>),
+    Semaphore(SemaphoreHold<'a>),
+    /// A mutex the caller owns: always takeable, taken again.
+    Owned(&'a MutexObject),
+    Mutex(&'a MutexObject, SemaphoreHold<'a>),
+}
+
+impl Held<'_> {
+    fn signalled(&self) -> bool {
+        match self {
+            Held::Event(h) => h.signalled(),
+            Held::Semaphore(h) | Held::Mutex(_, h) => h.signalled(),
+            Held::Owned(_) => true,
+        }
+    }
+
+    fn take(&mut self) {
+        match self {
+            Held::Event(h) => h.take(),
+            Held::Semaphore(h) => h.take(),
+            Held::Mutex(m, h) => {
+                h.take();
+                m.took_free();
+            }
+            Held::Owned(m) => m.reenter(),
+        }
+    }
+}
+
+/// Wait-all: holds every object still (in address order, so two of these
+/// cannot deadlock), and takes all of them only if all are signalled. Nothing
+/// is taken and given back, so no other wait ever sees a transient take, and
+/// no give-back sets a manual-reset event the title has reset since.
+fn take_all(objects: &[Waitable]) -> bool {
+    let key = |o: &Waitable| match o {
+        Waitable::Event(e) => Arc::as_ptr(e) as usize,
+        Waitable::Semaphore(s) => Arc::as_ptr(s) as usize,
+        Waitable::Mutex(m) => m.lock_addr(),
+    };
+    let mut order: Vec<&Waitable> = objects.iter().collect();
+    order.sort_by_key(|o| key(o));
+    // The same object under two handles is held (and taken) once.
+    order.dedup_by_key(|o| key(o));
+    let mut held: Vec<Held> = order
+        .into_iter()
+        .map(|o| match o {
+            Waitable::Event(e) => Held::Event(e.hold()),
+            Waitable::Semaphore(s) => Held::Semaphore(s.hold()),
+            Waitable::Mutex(m) if m.owned_by_caller() => Held::Owned(m),
+            Waitable::Mutex(m) => Held::Mutex(m, m.hold_free()),
+        })
+        .collect();
+    if !held.iter().all(Held::signalled) {
+        return false;
+    }
+    held.iter_mut().for_each(Held::take);
+    true
+}
+
 fn wait_registered(objects: &[Waitable], all: bool, timeout: Option<Duration>) -> u32 {
     let deadline = timeout.map(|t| Instant::now() + t);
     loop {
         let seen = EPOCH.load(Ordering::SeqCst);
         if all {
-            let _one_at_a_time = WAIT_ALL.lock().unwrap_or_else(|e| e.into_inner());
-            let taken = objects.iter().take_while(|o| o.try_take()).count();
-            if taken == objects.len() {
+            if take_all(objects) {
                 return WAIT_OBJECT_0;
-            }
-            for o in &objects[..taken] {
-                o.give_back();
             }
         } else if let Some(i) = objects.iter().position(Waitable::try_take) {
             return WAIT_OBJECT_0 + i as u32;
@@ -451,7 +504,129 @@ pub(super) fn lookup(name: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, mpsc};
+    use victory_platform::sync::Event;
+
+    /// A test event, allocated once and shared by handle.
+    fn event(manual: bool, set: bool) -> Arc<Event> {
+        Arc::new(Event::new(manual, set).unwrap())
+    }
+
+    #[test]
+    fn wait_all_does_not_resurrect_a_reset_manual_event() {
+        // A wait-all that takes M (manual, set) and cannot take S gives M
+        // back by SETTING it. If the title reset M in between, M comes back
+        // set although nobody set it: a ResetEvent is lost, and the title
+        // then sees a signal that never happened.
+        let m = event(true, true);
+        let s = event(false, false);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (m2, s2, stop2) = (m.clone(), s.clone(), stop.clone());
+        let all_wait = std::thread::spawn(move || {
+            let objects = [Waitable::Event(m2), Waitable::Event(s2)];
+            while !stop2.load(Ordering::Relaxed) {
+                // Never completes: S is auto-reset and never set.
+                assert_eq!(
+                    wait_multiple(&objects, true, Some(Duration::ZERO)),
+                    WAIT_TIMEOUT
+                );
+            }
+        });
+        let mut resurrected = 0;
+        for _ in 0..3_000 {
+            m.set();
+            m.reset();
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_micros(300) {
+                std::hint::spin_loop();
+            }
+            if m.wait(Some(Duration::ZERO)) {
+                resurrected += 1;
+                m.reset();
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        all_wait.join().unwrap();
+        assert_eq!(
+            resurrected, 0,
+            "{resurrected} of 3,000 iterations: a manual-reset event was set again after ResetEvent \
+             by a wait-all giving back what it took"
+        );
+    }
+
+    #[test]
+    fn wait_any_is_not_left_asleep_by_a_wait_all_giving_back() {
+        // Auto-reset E is set. A wait-all on {E, never} keeps taking and giving
+        // E back, so a wait-any on {E, G} can look in the window, fail to take
+        // E, and miss it: the give-back sets E but does not signal waiters of
+        // multi-object waits, so the wait-any sleeps out the full timeout.
+        let mut lost = 0;
+        for _ in 0..200 {
+            let e = event(false, false);
+            let (f, g) = (event(false, false), event(false, false));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (e2, f2, stop2) = (e.clone(), f.clone(), stop.clone());
+            let all_wait = std::thread::spawn(move || {
+                let objects = [Waitable::Event(e2), Waitable::Event(f2)];
+                while !stop2.load(Ordering::Relaxed) {
+                    wait_multiple(&objects, true, Some(Duration::ZERO));
+                }
+            });
+            e.set();
+            signalled();
+            let (e3, g3) = (e.clone(), g.clone());
+            let any_wait = std::thread::spawn(move || {
+                let objects = [Waitable::Event(e3), Waitable::Event(g3)];
+                wait_multiple(&objects, false, Some(Duration::from_millis(150)))
+            });
+            std::thread::sleep(Duration::from_millis(20));
+            stop.store(true, Ordering::Relaxed);
+            all_wait.join().unwrap();
+            if any_wait.join().unwrap() == WAIT_TIMEOUT {
+                lost += 1;
+            }
+        }
+        assert_eq!(
+            lost, 0,
+            "{lost} of 200 iterations: a wait-any timed out with its event set"
+        );
+    }
+
+    #[test]
+    fn a_wait_all_leaves_a_signalled_object_untaken() {
+        // Nobody but this thread takes E, so every zero-timeout wait on it
+        // must succeed while a wait-all on {E, never} runs. A wait-all that
+        // takes E and gives it back makes E look unset for a moment, and a
+        // single wait that looks then times out although E was set.
+        const ROUNDS: u32 = 100_000;
+        let e = event(false, false);
+        let never = event(false, false);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (e2, n2, stop2) = (e.clone(), never.clone(), stop.clone());
+        let all_wait = std::thread::spawn(move || {
+            let objects = [Waitable::Event(e2), Waitable::Event(n2)];
+            while !stop2.load(Ordering::Relaxed) {
+                assert_eq!(
+                    wait_multiple(&objects, true, Some(Duration::ZERO)),
+                    WAIT_TIMEOUT
+                );
+            }
+        });
+        let mut missed = 0;
+        for _ in 0..ROUNDS {
+            e.set();
+            if !e.wait(Some(Duration::ZERO)) {
+                missed += 1;
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        all_wait.join().unwrap();
+        assert_eq!(
+            missed, 0,
+            "{missed} of {ROUNDS} waits missed a set event: a wait-all took it away"
+        );
+    }
 
     #[test]
     fn srw_does_not_sleep_on_an_available_lock_after_a_failed_try() {

@@ -95,6 +95,10 @@ impl TextureInfo {
     pub fn desc(&self) -> Option<TextureDesc> {
         let depth = self.flags & DEPTH_STENCIL != 0;
         let mut format = format(self.format)?;
+        // A stencil view's format names no texture the host can make.
+        if format == Format::X32Stencil8 {
+            return None;
+        }
         // A typeless 32-bit float is a depth target when the texture is one.
         if depth && format == Format::R32Float {
             format = Format::D32Float;
@@ -910,6 +914,19 @@ fn start_scanner() {
     });
 }
 
+/// Tests: one scanner round now, on this thread.
+#[cfg(all(test, target_os = "macos"))]
+pub(super) fn scan_now() {
+    let mut buf = vec![0u8; 1 << 20];
+    scan_round(&WATCH, &mut buf);
+}
+
+/// Tests: whether the scanner or a probe has `key` marked changed.
+#[cfg(all(test, target_os = "macos"))]
+pub(super) fn marked_changed(key: usize) -> bool {
+    watch(|w| w.dirty.contains(&key))
+}
+
 /// A texture the host keeps for a title texture.
 pub struct Tracked<B: ResourceBackend> {
     pub texture: Rc<B::Texture>,
@@ -1497,6 +1514,7 @@ impl<B: PresentBackend> Title<B> {
         unsafe { std::ptr::copy_nonoverlapping(tiled.as_ptr(), at.cast_mut(), tiled.len()) };
         // What the host texture holds, so the scanner's sighting of this write uploads nothing.
         t.last = Some(hash);
+        super::tex_sync_trace::copied_back(key);
         if self.back.logged.insert(key) {
             tracing::info!(texture = key, ?described, layout = ?info.layout.desc, "a GPU-written texture is copied back into title memory");
         }
@@ -2117,7 +2135,14 @@ impl<B: PresentBackend> Title<B> {
             self.released.remove(&key);
             self.unloaded.insert(key);
         }
+        if self.target_sync_named {
+            self.read_held_change(key);
+        }
         if let Some(t) = self.textures.get_mut(&key) {
+            // Sampled and written straight in title memory: the GPU writes the title's pages.
+            if t.zero_copy {
+                super::tex_sync_trace::gpu_wrote(t.info.memory as u64, t.info.size as u64);
+            }
             t.gpu_written = true;
             t.last_frame = crate::queue::presented();
             t.last_used_at = std::time::Instant::now();
@@ -2702,10 +2727,19 @@ impl<B: PresentBackend> Title<B> {
         self.keep_to_budget();
         let pools = self.host.memory();
         self.upgrade_trimmed_textures(&pools);
-        let mut dirty = watch(|w| std::mem::take(&mut w.dirty));
+        // Only this title's marks: the scanner is the process's, and another title (a test's)
+        // taking a mark would drop a change it does not know (`jobs` skips a key it has not got).
+        let textures = &self.textures;
+        let mut dirty: HashSet<usize> = watch(|w| {
+            let mine: HashSet<usize> = w.dirty.iter().copied().filter(|k| textures.contains_key(k)).collect();
+            w.dirty.retain(|k| !mine.contains(k));
+            mine
+        });
         // What the scanner alone reported, before the probes add to `dirty` (`VICTORY_TRACE_FRAME`).
         #[cfg(target_os = "macos")]
         let scanner_dirty: HashSet<usize> = dirty.clone();
+        // The same for `VICTORY_TRACE_TEX_SYNC`, on every platform.
+        let from_scanner: Option<HashSet<usize>> = super::tex_sync_trace::enabled().then(|| dirty.clone());
         // Hot textures (a movie's planes, a glyph cache) are probed synchronously, round-robin within
         // a time budget so world streaming (thousands of blank textures) never stalls submissions;
         // the ones that changed lately first, then the blank ones.
@@ -2727,6 +2761,28 @@ impl<B: PresentBackend> Title<B> {
             .into_iter()
             .filter(|k| !released.contains_key(k))
             .collect();
+        // `VICTORY_TARGET_SYNC_NAMED`: a change under a target the GPU has not written waits for
+        // a submission that names it ([`waits_for_name`]); it stays changed until then.
+        let mut unnamed = Vec::new();
+        if self.target_sync_named && self.budget.named_serial == self.budget.serial {
+            let serial = self.budget.serial;
+            keys.retain(|&k| {
+                let wait = !unloaded.contains(&k)
+                    && self.textures.get(&k).is_some_and(|t| waits_for_name(&t.info, t.gpu_written, t.last_named, serial));
+                if wait {
+                    unnamed.push(k);
+                }
+                !wait
+            });
+        }
+        if !unnamed.is_empty() {
+            TARGET_WAITS[0].fetch_add(unnamed.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            TARGET_WAITS[1].fetch_add(
+                unnamed.iter().filter_map(|k| self.textures.get(k)).map(|t| t.info.size as u64).sum(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            watch(|w| w.dirty.extend(unnamed));
+        }
         // A texture never uploaded goes now (its content is what a draw samples first); a change
         // the scanner or a probe found waits for the next submission once this frame's budget is
         // spent.
@@ -2789,6 +2845,19 @@ impl<B: PresentBackend> Title<B> {
             }
             for (reason, count, bytes) in by {
                 super::hosttime::texture_why(reason, count, bytes);
+            }
+        }
+        if let Some(from_scanner) = &from_scanner {
+            for &k in &keys {
+                let Some(t) = self.textures.get(&k) else { continue };
+                let why = super::tex_sync_trace::classify(
+                    t.last.is_none(),
+                    unloaded.contains(&k),
+                    super::tex_sync_trace::was_copied_back(k),
+                    t.partial,
+                    from_scanner.contains(&k),
+                );
+                super::tex_sync_trace::listed(k, why);
             }
         }
         self.jobs(keys)
@@ -2956,6 +3025,27 @@ impl<B: PresentBackend> Title<B> {
                 continue;
             };
             let key = r.key;
+            if super::tex_sync_trace::enabled() {
+                let i = &t.info;
+                super::tex_sync_trace::read(
+                    super::tex_sync_trace::Read {
+                        key,
+                        memory: i.memory as usize,
+                        bytes: r.bytes as u64,
+                        format: i.format,
+                        dims: (i.width, i.height, i.depth_or_layers),
+                        mips: i.layout.mips.len(),
+                        tiled: i.layout.desc.swizzle != Swizzle::LINEAR,
+                        target: i.render_target(),
+                        uav: i.flags & UNORDERED_ACCESS != 0,
+                        changed: r.levels.is_some() && t.last != Some(r.hash),
+                        streamed: r.streamed,
+                        partial: r.unreadable,
+                        hash: u64::from_le_bytes(r.hash.as_bytes()[..8].try_into().unwrap_or([0; 8])),
+                    },
+                    crate::queue::presented(),
+                );
+            }
             t.partial = r.unreadable;
             t.skipped = 0;
             let entry = (t.info.memory as usize, t.info.size, t.info.render_target(), t.serial);
@@ -3069,11 +3159,48 @@ impl<B: PresentBackend> Title<B> {
                 self.note_release_due(key, serial, now);
             }
         }
+        if super::tex_sync_trace::enabled() {
+            self.log_tex_sync();
+        }
         cost.upload = started.elapsed();
         cost.publish();
         if env_set!("VICTORY_TRACE_TEXTURE_SYNC") {
             cost.log();
         }
+    }
+
+    /// `VICTORY_TRACE_TEX_SYNC`: once [`tex_sync_trace::EVERY`] presents have passed, the line with
+    /// the scanner's backlog and the copies over each top texture's memory.
+    ///
+    /// [`tex_sync_trace::EVERY`]: super::tex_sync_trace::EVERY
+    fn log_tex_sync(&self) {
+        let frame = crate::queue::presented();
+        if !super::tex_sync_trace::due(frame) {
+            return;
+        }
+        let dirty: Vec<usize> = watch(|w| w.dirty.iter().copied().collect());
+        let backlog = dirty
+            .iter()
+            .filter_map(|k| self.textures.get(k))
+            .fold((0u64, 0u64), |(n, b), t| (n + 1, b + t.info.size as u64));
+        let aliases: Vec<(usize, super::tex_sync_trace::Aliases)> = super::tex_sync_trace::top()
+            .into_iter()
+            .map(|(key, at, size)| {
+                let end = at.saturating_add(size as usize);
+                let mut a = super::tex_sync_trace::Aliases::default();
+                for (&k, t) in &self.textures {
+                    let (m, e) = (t.info.memory as usize, (t.info.memory as usize).saturating_add(t.info.size));
+                    if k == key || m >= end || e <= at {
+                        continue;
+                    }
+                    a.others += 1;
+                    a.gpu_written += usize::from(t.gpu_written);
+                    a.zero_copy += usize::from(t.zero_copy);
+                }
+                (key, a)
+            })
+            .collect();
+        super::tex_sync_trace::log(frame, backlog, &aliases);
     }
 }
 
@@ -3365,11 +3492,12 @@ impl SyncCost {
         if since.elapsed().as_secs() >= 1 {
             let take = |a: &std::sync::atomic::AtomicU64| a.swap(0, std::sync::atomic::Ordering::Relaxed);
             tracing::info!(
-                "texture sync in the last {:.1} s: {} batches, {} textures ({} for the first time, {} unchanged, {} blank, {} partly unreadable), {} MiB; under the lock: probes of {} hot textures {} ms ({} read whole, {} MiB), of blank ones {} ms, uploads {} ms; off it: {} ms (on its threads: read {} ms, hash {} ms, detile {} ms); placements replaced {} ({} by one that was there before)",
+                "texture sync in the last {:.1} s: {} batches, {} textures ({} for the first time, {} unchanged, {} blank, {} partly unreadable), {} MiB; under the lock: probes of {} hot textures {} ms ({} read whole, {} MiB), of blank ones {} ms, uploads {} ms; off it: {} ms (on its threads: read {} ms, hash {} ms, detile {} ms); placements replaced {} ({} by one that was there before); changes under targets nothing wrote left for a submission that names them {} ({} MiB), read at the GPU's first write {}",
                 since.elapsed().as_secs_f32(), s[0], s[1], s[2], s[3], s[4], s[5], s[6] >> 20,
                 take(&HOT), s[7] / 1000, take(&WHOLE_PROBES[0]), take(&WHOLE_PROBES[1]) >> 20, s[8] / 1000, s[9] / 1000,
                 s[10] / 1000, s[11] / 1000, s[12] / 1000, s[13] / 1000,
-                take(&REPLACED[0]), take(&REPLACED[1])
+                take(&REPLACED[0]), take(&REPLACED[1]),
+                take(&TARGET_WAITS[0]), take(&TARGET_WAITS[1]) >> 20, take(&HELD_READ_AT_WRITE)
             );
             *sum = None;
         }
@@ -3409,6 +3537,9 @@ pub struct Budget {
     /// much of one frame's [`FRAME_TEXTURE_WORK`] its submissions have spent.
     work_frame: u64,
     work_spent: std::time::Duration,
+    /// The submission ([`Self::serial`] once it is counted) whose tables [`Title::keep_named`]
+    /// last read: [`waits_for_name`] decides only when they were read for the submission at hand.
+    named_serial: u64,
 }
 
 impl Budget {
@@ -4496,7 +4627,11 @@ impl<B: PresentBackend> Title<B> {
             self.budget.idle_frames > 0 && self.budget.serial.wrapping_add(1) >= self.budget.next_idle;
         // A copy a descriptor named under the budget was left pending: the next submission's
         // tables decide which of those are sampled, and make them.
-        over || !self.deferred.is_empty() || idle_due || self.host.any_evicted() || self.budget.trace_due()
+        over || !self.deferred.is_empty()
+            || idle_due
+            || self.host.any_evicted()
+            || self.budget.trace_due()
+            || self.target_sync_named
     }
 
     pub(super) fn keep_named<'a>(&mut self, lists: impl Iterator<Item = &'a NativeList<B>>) -> HashSet<usize>
@@ -4552,6 +4687,7 @@ impl<B: PresentBackend> Title<B> {
         let epoch = self.gpu_epoch;
         self.record_epoch(epoch);
         let naming = self.budget.serial + 1;
+        self.budget.named_serial = naming;
         for &key in &named {
             // A copy left pending by a descriptor under the budget is made here, as one given up
             // by the budget is made again: its heap entries were written showing nothing.
@@ -4571,7 +4707,50 @@ impl<B: PresentBackend> Title<B> {
         for &key in &named {
             *self.budget.named.entry(key).or_default() += 1;
         }
+        // `VICTORY_TARGET_SYNC_NAMED`: a target the submission's commands use outside its tables
+        // (drawn on, cleared, copied or resolved from or into) is named too, so a change held for
+        // a name is read before that use. Its budget standing is left as it was.
+        if self.target_sync_named {
+            for key in self.used_by_commands(&all) {
+                if let Some(t) = self.textures.get_mut(&key) {
+                    t.last_named = naming;
+                }
+            }
+        }
         named
+    }
+
+    /// The textures whose change [`waits_for_name`] may hold that `lists`' commands use outside
+    /// their tables ([`command_textures`]): the host texture itself, or one of its target views.
+    fn used_by_commands(&self, lists: &[&NativeList<B>]) -> Vec<usize> {
+        let used = command_textures(lists);
+        if used.is_empty() {
+            return Vec::new();
+        }
+        let at = |t: &Rc<B::Texture>| Rc::as_ptr(t) as *const () as usize;
+        self.textures
+            .iter()
+            .filter(|(_, t)| for_the_gpu(&t.info) && !t.gpu_written)
+            .filter(|(_, t)| used.contains(&at(&t.texture)) || t.target_views.iter().any(|(_, v)| used.contains(&at(v))))
+            .map(|(&key, _)| key)
+            .collect()
+    }
+
+    /// `VICTORY_TARGET_SYNC_NAMED`: a change held for a name under `key` ([`waits_for_name`]) is
+    /// read now, before the GPU first writes the texture: from then on its host copy is no longer
+    /// filled from title memory ([`Tracked::kept_from_memory`]), and the draw that loads or blends
+    /// onto it, or the partial clear or copy into it, must start from the title's bytes. A draw is
+    /// made the GPU's at the first submission after it is recorded, which need not be the one
+    /// that submits it, so naming alone does not cover it.
+    fn read_held_change(&mut self, key: usize) {
+        let held = !self.released.contains_key(&key)
+            && self.textures.get(&key).is_some_and(|t| for_the_gpu(&t.info) && !t.gpu_written)
+            && watch(|w| w.dirty.remove(&key));
+        if held {
+            HELD_READ_AT_WRITE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let jobs = self.jobs(vec![key]);
+            self.sync(jobs);
+        }
     }
 
     /// The submission that [`Self::keep_named`] returned `named` for is with its queue: what only
@@ -4835,6 +5014,72 @@ impl<B: PresentBackend> Title<B> {
     }
 }
 
+/// For the trace (`VICTORY_TRACE_TEXTURE_SYNC`): changes under unwritten targets left for a
+/// submission that names them ([`waits_for_name`]), and their bytes.
+static TARGET_WAITS: [std::sync::atomic::AtomicU64; 2] =
+    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
+/// For the same trace: changes held for a name that were read when the GPU first wrote the
+/// texture instead ([`Title::read_held_change`]).
+static HELD_READ_AT_WRITE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// With `VICTORY_TARGET_SYNC_NAMED=1`: whether a change the scanner or a probe found in the title
+/// memory of `info` waits for a submission that names it rather than being read at
+/// submission `serial`, which did not ([`Tracked::last_named`]).
+///
+/// A texture the title made for the GPU to write (render target, depth, unordered access) whose
+/// host copy the GPU has not written: in a world on Series S, 3840x2160 B8G8R8A8 targets nothing
+/// drew or cleared were read and uploaded whole about 1.5 times a frame, every read finding new
+/// bytes (the title places transient buffers over that heap memory), some 370 MiB a frame
+/// (docs/native-host.md, "What a world frame's texture reads are"). Their memory is only worth
+/// reading when a submission uses them. A texture sampled or written through a table, or that a
+/// command uses outside the tables (drawn on, cleared, copied or resolved from or into:
+/// [`command_textures`]), is named by that submission and still reads its change before its work;
+/// the GPU's first write reads it too ([`Title::read_held_change`]). Textures filled only from
+/// title memory (streamed, CPU written) are unaffected.
+///
+/// shortcut: a shader that indexes the heap itself is not a name ([`Title::keep_named`]), so a
+/// target it samples keeps the content of its last read until a table or a command names it or
+/// the GPU writes it.
+pub(super) fn waits_for_name(info: &TextureInfo, gpu_written: bool, last_named: u64, serial: u64) -> bool {
+    for_the_gpu(info) && !gpu_written && last_named != serial
+}
+
+/// A texture the title made for the GPU to write (render target, depth, unordered access): what
+/// [`waits_for_name`] holds a change of.
+fn for_the_gpu(info: &TextureInfo) -> bool {
+    info.render_target() || info.flags & UNORDERED_ACCESS != 0
+}
+
+/// The host textures (by address) `lists`' commands themselves use, apart from what their tables
+/// name: draws' colour and depth targets, clears, copy and resolve sources and destinations, and
+/// the ambient stand-in's light. Each reads or keeps the texture's content.
+fn command_textures<B: GraphicsBackend>(lists: &[&NativeList<B>]) -> HashSet<usize> {
+    use super::list::Cmd;
+    let at = |t: &Rc<B::Texture>| Rc::as_ptr(t) as *const () as usize;
+    let mut out = HashSet::new();
+    for cmd in lists.iter().flat_map(|l| &l.cmds) {
+        match cmd {
+            Cmd::Draw { targets, .. } => out.extend(targets.color.iter().chain(&targets.depth).map(at)),
+            Cmd::Clear { color, depth, .. } => {
+                out.extend(color.iter().map(|(t, _)| at(t)).chain(depth.iter().map(|(t, ..)| at(t))))
+            }
+            Cmd::CopyTexture { src, dst, .. } => out.extend([at(src), at(dst)]),
+            Cmd::CopyBufferToTexture { dst, .. } => {
+                out.insert(at(dst));
+            }
+            Cmd::CopyTextureToBuffer { src, .. } => {
+                out.insert(at(src));
+            }
+            Cmd::Ambient { light, .. } => {
+                out.insert(at(light));
+            }
+            Cmd::Dispatch { .. } | Cmd::Copy { .. } | Cmd::Fill { .. } => {}
+        }
+    }
+    out
+}
+
 fn keys_to_sync(unloaded: &HashSet<usize>, dirty: &HashSet<usize>) -> Vec<usize> {
     unloaded.iter().chain(dirty.difference(unloaded)).copied().collect()
 }
@@ -4877,7 +5122,7 @@ mod tests {
         // Seconds: 21 s idle with 20 s the threshold, while the frame count never moved.
         assert!(idle_enough(now, used(21), 0, 0, 20, 600));
         // Just used: neither threshold is met, though many frames passed.
-        assert!(!idle_enough(now, used(1), 0, 10_000, 20, 600));
+        assert!(!idle_enough(now, used(1), 10_000, 10_000, 20, 600));
         // Frames: 600 presented frames with a fresh clock (a fast title) release too.
         assert!(idle_enough(now, used(1), 0, 601, 20, 600));
         // A just-used copy at frame 601 with a fresh clock: frames decide.
@@ -5001,6 +5246,22 @@ mod tests {
         // A depth texture's memory is not read through a colour view.
         let depth = described(40, (32, 32, 1), 4, 1, DEPTH_STENCIL, 0x104, 0x1000);
         assert!(!written_twin(&described(41, (32, 32, 1), 4, 1, 0, 0, 0x1000), &depth));
+    }
+
+    /// `VICTORY_TARGET_SYNC_NAMED` ([`waits_for_name`]): a change under a texture made for the GPU
+    /// to write waits for a submission that names it while the GPU has not written it; a sampled
+    /// texture's never waits, nor does one this submission names.
+    #[test]
+    fn a_change_under_an_unwritten_target_waits_for_a_name() {
+        let target = described(87, (64, 64, 1), 1, 1, RENDER_TARGET, 0, 0x1000);
+        let unordered = described(10, (64, 64, 1), 1, 1, UNORDERED_ACCESS, 0, 0x1000);
+        let sampled = described(87, (64, 64, 1), 1, 1, 0, 0, 0x1000);
+        // Named at submission 6, read at 7.
+        assert!(waits_for_name(&target, false, 6, 7));
+        assert!(waits_for_name(&unordered, false, 0, 7));
+        assert!(!waits_for_name(&target, false, 7, 7), "this submission names it");
+        assert!(!waits_for_name(&sampled, false, 6, 7), "filled only from title memory");
+        assert!(!waits_for_name(&target, true, 6, 7), "the GPU's: never read anyway");
     }
 
     #[test]

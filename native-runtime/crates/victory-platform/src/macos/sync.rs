@@ -69,6 +69,16 @@ impl Event {
         *lock(&self.state) = false;
     }
 
+    /// Holds the event still, for a wait-all that checks several objects
+    /// and takes them only if every one is signalled.
+    pub fn hold(&self) -> EventHold<'_> {
+        EventHold {
+            id: self as *const Event as usize,
+            manual: self.manual,
+            state: lock(&self.state),
+        }
+    }
+
     /// Waits until signalled; `false` if `timeout` passes first.
     pub fn wait(&self, timeout: Option<Duration>) -> bool {
         let manual = self.manual;
@@ -79,6 +89,28 @@ impl Event {
             }
             was
         })
+    }
+}
+
+/// An [`Event`] held still: nobody can take, set or reset it meanwhile.
+pub struct EventHold<'a> {
+    id: usize,
+    manual: bool,
+    state: MutexGuard<'a, bool>,
+}
+
+impl EventHold<'_> {
+    pub fn id(&self) -> usize {
+        self.id
+    }
+    pub fn signalled(&self) -> bool {
+        *self.state
+    }
+    /// What a successful wait does to it (auto-reset: resets).
+    pub fn take(&mut self) {
+        if !self.manual {
+            *self.state = false;
+        }
     }
 }
 
@@ -120,6 +152,15 @@ impl Semaphore {
         Some(before)
     }
 
+    /// Holds the count still, for a wait-all that checks several objects
+    /// and takes them only if every one is signalled.
+    pub fn hold(&self) -> SemaphoreHold<'_> {
+        SemaphoreHold {
+            id: self as *const Semaphore as usize,
+            count: lock(&self.count),
+        }
+    }
+
     /// Takes one from the count, waiting for it; `false` on timeout.
     pub fn wait(&self, timeout: Option<Duration>) -> bool {
         wait_until(&self.count, &self.cv, timeout, |count| {
@@ -129,6 +170,24 @@ impl Semaphore {
             }
             some
         })
+    }
+}
+
+/// A [`Semaphore`] held still, as [`EventHold`].
+pub struct SemaphoreHold<'a> {
+    id: usize,
+    count: MutexGuard<'a, u32>,
+}
+
+impl SemaphoreHold<'_> {
+    pub fn id(&self) -> usize {
+        self.id
+    }
+    pub fn signalled(&self) -> bool {
+        *self.count > 0
+    }
+    pub fn take(&mut self) {
+        *self.count -= 1;
     }
 }
 

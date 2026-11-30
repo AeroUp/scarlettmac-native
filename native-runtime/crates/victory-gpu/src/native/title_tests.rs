@@ -425,6 +425,9 @@ fn a_copy_runs_in_order_with_the_dispatch_it_feeds() {
 
 /// A title pipeline the host refuses (here a container that does not translate) drops the work
 /// that uses it and counts the refusal; the submission, the list's other work and the fence go on.
+/// The refusal is counted where the pipeline is bound, once its translation is settled (the
+/// prewarm pool's, in a run): a dispatch whose shader is not translated yet is waited for and then
+/// put off instead, so its work is dropped without a refusal.
 #[test]
 fn a_refused_pipeline_drops_its_work_and_nothing_else() {
     if !available() {
@@ -436,6 +439,15 @@ fn a_refused_pipeline_drops_its_work_and_nothing_else() {
     pool.write(dropped, &[0xAAAA_AAAAu32; N]);
     pool.write(dst, &[0u32; N]);
     let (bad, good) = (crate::pipeline::test_compute(b"not a container"), pipeline());
+    // A run's prewarm pool translates a dispatch's shader off the title's thread: the frame's
+    // first dispatch of it waits for the translation within its dispatch wait, then puts the
+    // pipeline off (the work is dropped, nothing cached). Only a shader whose translation is
+    // settled is refused where it is bound. The pool is not started here, so make the translation
+    // a worker would: the refusal is then the host's to count, and the dispatch drops at once.
+    assert!(
+        crate::pipeline::compute_shader(bad).expect("a compute pipeline").native().is_err(),
+        "the container does not translate"
+    );
     let (q, f) = (Queue::new(), Fence::new(0));
     let list = List::new(bad);
     affine(&list, 1, 1, pool.va(src), pool.va(dropped));

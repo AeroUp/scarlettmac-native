@@ -129,6 +129,8 @@ pub(crate) struct Shader {
     /// `a` and `b` and when `a` is taken. An operation on `a` runs on both,
     /// and the result is chosen.
     pub sampler_choices: Vec<(V, V, V)>,
+    /// [`Shader::op`]'s function name, built here rather than in a new string per call.
+    op_name: String,
     /// Root CBVs read, by root parameter index, with their handles.
     pub root_cbvs: Vec<(u8, V)>,
     /// Root SRVs (raw buffers) read, likewise.
@@ -213,6 +215,7 @@ impl Shader {
             samplers: 0,
             cmp_samplers: 0,
             sampler_choices: Vec::new(),
+            op_name: String::new(),
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
@@ -281,9 +284,10 @@ impl Shader {
         params.extend(args.iter().map(|&a| self.m.type_of(a)));
         let fty = self.m.func_ty(ret, params);
         self.m.ptr(fty);
-        let f = self
-            .m
-            .function(&format!("dx.op.{name}"), fty, Some(attr), false);
+        self.op_name.clear();
+        self.op_name.push_str("dx.op.");
+        self.op_name.push_str(name);
+        let f = self.m.function(&self.op_name, fty, Some(attr), false);
         let mut all = vec![self.m.i32(opcode)];
         all.extend(args);
         let choice = self
@@ -291,10 +295,10 @@ impl Shader {
             .iter()
             .copied()
             .find(|&(a, _, _)| args.contains(&a));
-        let r = self.m.call(block, f, all.clone());
         let Some((a, b, cond)) = choice else {
-            return r;
+            return self.m.call(block, f, all);
         };
+        let r = self.m.call(block, f, all.clone());
         for x in &mut all {
             if *x == a {
                 *x = b;

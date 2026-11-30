@@ -95,9 +95,9 @@ pub struct NativeHost<B: GraphicsBackend> {
     /// The same keys always, for the title side to stop filling them from title memory
     /// ([`Self::take_gpu_written`]).
     gpu_written: RefCell<std::collections::HashSet<usize>>,
-    /// Colour twins of depth textures compute writes, by the depth texture's address
-    /// ([`Self::depth_twin`]).
-    twins: RefCell<HashMap<usize, Rc<DepthTwin<B>>>>,
+    /// Colour twins of depth textures compute writes, by the depth texture's address and the
+    /// plane each stands in for ([`Self::depth_twin`]).
+    twins: RefCell<Twins<B>>,
     /// Target views made for one array slice or mip of a texture, by the view's address:
     /// `(the view, its texture)`, both weak. A draw or clear into such a view is a use of the
     /// texture, which the depth twins must hear about ([`Self::base_of`]).
@@ -126,6 +126,45 @@ type TargetView<B> = (
     std::rc::Weak<<B as victory_backend::resources::ResourceBackend>::Texture>,
     std::rc::Weak<<B as victory_backend::resources::ResourceBackend>::Texture>,
 );
+
+/// The plane of a depth texture a [`DepthTwin`] stands in for.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum Plane {
+    Depth,
+    /// The stencil of a `D32FloatS8` texture: an `R8Uint` twin.
+    Stencil,
+}
+
+impl Plane {
+    /// The plane a view of a depth texture in `format` shows: the depth plane for depth and
+    /// 1-channel 16- and 32-bit views (and a view without a format of its own), the stencil for
+    /// `R8_UINT` and the stencil-plane formats (`X32Stencil8`); none for the rest.
+    /// shortcut: the view's plane slice is not read, so any `R8_UINT` view of a depth and stencil
+    /// texture is taken as its stencil plane (the only such views seen); see docs/native-host.md.
+    fn of(format: Option<Format>) -> Option<Plane> {
+        match format {
+            None
+            | Some(
+                Format::R32Float
+                | Format::R32Uint
+                | Format::R16Unorm
+                | Format::R16Uint
+                | Format::D32Float
+                | Format::D32FloatS8
+                | Format::D16Unorm,
+            ) => Some(Plane::Depth),
+            Some(Format::R8Uint | Format::X32Stencil8) => Some(Plane::Stencil),
+            Some(_) => None,
+        }
+    }
+}
+
+/// The depth and stencil twins, by the depth texture's address and the plane each stands in for.
+type Twins<B> = HashMap<(usize, Plane), Rc<DepthTwin<B>>>;
+
+/// A use of a depth texture by a command, for [`NativeHost::twin_copies`]: the texture, the plane,
+/// whether the command writes all of that plane (a clear) and whether it writes it at all.
+type TwinUse<B> = (Rc<<B as victory_backend::resources::ResourceBackend>::Texture>, Plane, bool, bool);
 
 /// Which side of a [`DepthTwin`] holds the newer contents.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -156,10 +195,13 @@ struct TwinRoute {
 pub(crate) struct DepthTwin<B: GraphicsBackend> {
     depth: std::rc::Weak<B::Texture>,
     texture: Rc<B::Texture>,
+    /// For a stencil twin: the stencil view of the depth texture its copies go through (copies of
+    /// such a view to and from buffer rows move the stencil plane). `None` for a depth twin.
+    stencil: Option<Rc<B::Texture>>,
     /// The `(slice, mip)` subresources the copies go through, and where each sits in the host's
     /// shared staging buffer ([`NativeHost::twin_stage`]).
     routes: Vec<TwinRoute>,
-    /// Bytes of a texel of the depth plane, and of the twin: 2 for 16-bit depth, else 4.
+    /// Bytes of a texel of the plane, and of the twin: 2 for 16-bit depth, 1 for stencil, else 4.
     texel: usize,
     newer: Cell<TwinNewer>,
     /// The twin's texel bytes (what it costs on the GPU), and the submission that last used it:
@@ -834,21 +876,23 @@ impl<B: GraphicsBackend> NativeHost<B> {
     /// The colour twin of depth texture `depth` (title texture `resource`) that `view` (decoded
     /// `format`) shows instead of it, the format of that view, and any previously mirrored heap
     /// handles that must be re-mirrored onto the new twin; made at the first unordered view of the
-    /// depth plane (object or placed). `None` for views that stay on the depth texture: stencil
-    /// formats (`R8Uint`), multi-channel formats, any view before the first unordered one, and
-    /// every view with `VICTORY_DEPTH_TWINS=0`.
+    /// plane the view shows ([`Plane::of`]; object or placed). `None` for views that stay on the
+    /// depth texture: multi-channel formats, any view of a plane before its first unordered one,
+    /// stencil views of a texture without stencil, and every view with `VICTORY_DEPTH_TWINS=0`.
     ///
     /// The lighting's material depth (1280x720, DXGI 118, the console's `D16_UNORM_S8_UINT`) is
     /// written by compute through `R16_UNORM` views of its depth plane and `R8_UINT` views of its
     /// stencil plane, then tested equal by the tiled light draws and read through DXGI 119 / 21
-    /// depth-plane SRVs. A view of the depth texture itself let compute write it, but Metal does
-    /// not support shader writes to a depth texture: a blit reads them, a later render pass's
-    /// depth test does not (M4 Pro; the test
+    /// depth-plane SRVs and DXGI 120 stencil SRVs. A view of the depth texture itself let compute
+    /// write it, but Metal does not support shader writes to a depth texture: a blit reads them, a
+    /// later render pass's depth test does not (M4 Pro; the test
     /// `a_draw_tests_against_the_depth_compute_wrote_through_an_unordered_view`).
     /// The host keeps that format as 32-bit float depth with stencil, so an `R16_UNORM` view of
     /// it writes the twin as 32-bit floats. Guess: the title writes `k / 65535` there, the very
     /// float its draws rasterise (VIctory's D3D12 path converts `k` to `k * 0x37800080`). A
     /// 16-bit depth texture (`D16Unorm`: the shadow maps) has a 16-bit twin, copied bit for bit.
+    /// The stencil plane of a `D32FloatS8` texture has an `R8Uint` twin of its own, with its own
+    /// newer side, copied through a stencil view of the depth texture.
     #[allow(clippy::type_complexity)]
     fn depth_twin(
         &self,
@@ -862,20 +906,9 @@ impl<B: GraphicsBackend> NativeHost<B> {
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_DEPTH_TWINS").is_none_or(|v| v != "0")) {
             return (None, Vec::new());
         }
-        if let Some(f) = format
-            && !matches!(
-                f,
-                Format::R32Float
-                    | Format::R32Uint
-                    | Format::R16Unorm
-                    | Format::R16Uint
-                    | Format::D32Float
-                    | Format::D32FloatS8
-                    | Format::D16Unorm
-            )
-        {
+        let Some(plane) = Plane::of(format) else {
             return (None, Vec::new());
-        }
+        };
         let view_on = |texel: usize, fmt: Option<Format>| match (texel, fmt) {
             (2, None | Some(Format::R16Unorm | Format::D16Unorm)) => Some(Format::R16Unorm),
             (2, Some(Format::R16Uint)) => Some(Format::R16Uint),
@@ -884,13 +917,16 @@ impl<B: GraphicsBackend> NativeHost<B> {
                 None | Some(Format::R32Float | Format::R16Unorm | Format::D32Float | Format::D32FloatS8),
             ) => Some(Format::R32Float),
             (4, Some(Format::R32Uint)) => Some(Format::R32Uint),
+            // A stencil twin: an `R8_UINT` view reads it as it is, a stencil-plane view with the
+            // stencil in green (the backend's stencil view of an `R8Uint` texture).
+            (1, Some(f @ (Format::R8Uint | Format::X32Stencil8))) => Some(f),
             _ => None,
         };
         let at = Rc::as_ptr(depth) as usize;
         let known = self
             .twins
             .borrow()
-            .get(&at)
+            .get(&(at, plane))
             .filter(|t| t.depth.upgrade().is_some_and(|d| Rc::ptr_eq(&d, depth)))
             .map(|t| (t.texture.clone(), t.texel));
         if let Some((texture, texel)) = known {
@@ -919,13 +955,28 @@ impl<B: GraphicsBackend> NativeHost<B> {
         if !desc.format.is_depth() || !matches!(desc.dim, TexDim::D2 | TexDim::D2Array) {
             return (None, Vec::new());
         }
-        let (texel, twin_format) = if desc.format == Format::D16Unorm {
-            (2, Format::R16Unorm)
-        } else {
-            (4, Format::R32Float)
+        let (texel, twin_format) = match plane {
+            Plane::Stencil if desc.format != Format::D32FloatS8 => return (None, Vec::new()),
+            Plane::Stencil => (1, Format::R8Uint),
+            Plane::Depth if desc.format == Format::D16Unorm => (2, Format::R16Unorm),
+            Plane::Depth => (4, Format::R32Float),
         };
         let Some(view_fmt) = view_on(texel, format) else {
             return (None, Vec::new());
+        };
+        // The stencil twin's copies go through a stencil view of the whole depth texture.
+        let stencil = match plane {
+            Plane::Stencil => {
+                let whole = ViewDesc { format: Format::X32Stencil8, mips: (0, usize::MAX), slices: (0, usize::MAX) };
+                match self.backend.create_texture_view(depth, &whole) {
+                    Ok(v) => Some(Rc::new(v)),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "no stencil view of a depth texture compute writes the stencil of");
+                        return (None, Vec::new());
+                    }
+                }
+            }
+            Plane::Depth => None,
         };
         let (width, height, mips) = match self.dropped.borrow().get(&resource).copied() {
             Some((dropped, host_mips)) if host_mips > 0 => (
@@ -975,6 +1026,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
         };
         tracing::info!(
             format = info.format,
+            ?plane,
             w = width,
             h = height,
             slices,
@@ -986,13 +1038,14 @@ impl<B: GraphicsBackend> NativeHost<B> {
         let twin = DepthTwin {
             depth: Rc::downgrade(depth),
             texture: texture.clone(),
+            stencil,
             routes,
             texel,
             newer: Cell::new(TwinNewer::Depth),
             bytes,
             used: Cell::new(self.submissions.get()),
         };
-        self.twins.borrow_mut().insert(at, Rc::new(twin));
+        self.twins.borrow_mut().insert((at, plane), Rc::new(twin));
         // Entries mirrored before (under this key or any placed-view alias sharing `depth`) still
         // show the depth texture, including bindless heap entries outside `Root::Table` spans:
         // collect their handles so `mirror` rewrites them immediately onto the twin.
@@ -1019,8 +1072,14 @@ impl<B: GraphicsBackend> NativeHost<B> {
     /// The colour twin of depth texture `depth`, if it has one.
     #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn twin_of(&self, depth: &Rc<B::Texture>) -> Option<Rc<B::Texture>> {
+        self.plane_twin_of(depth, Plane::Depth)
+    }
+
+    /// The twin of `plane` of depth texture `depth`, if it has one.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn plane_twin_of(&self, depth: &Rc<B::Texture>, plane: Plane) -> Option<Rc<B::Texture>> {
         let twins = self.twins.borrow();
-        let twin = twins.get(&(Rc::as_ptr(depth) as usize))?;
+        let twin = twins.get(&(Rc::as_ptr(depth) as usize, plane))?;
         twin.depth.upgrade().is_some_and(|d| Rc::ptr_eq(&d, depth)).then(|| twin.texture.clone())
     }
 
@@ -1052,7 +1111,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
     #[cfg(target_os = "macos")]
     pub(crate) fn twin_report(&self, depth: &Rc<B::Texture>) -> Option<(Rc<B::Texture>, usize, &'static str)> {
         let twins = self.twins.borrow();
-        let twin = twins.get(&(Rc::as_ptr(depth) as usize))?;
+        let twin = twins.get(&(Rc::as_ptr(depth) as usize, Plane::Depth))?;
         twin.depth.upgrade().is_some_and(|d| Rc::ptr_eq(&d, depth)).then(|| {
             let newer = match twin.newer.get() {
                 TwinNewer::Depth => "depth",
@@ -1079,15 +1138,16 @@ impl<B: GraphicsBackend> NativeHost<B> {
     /// every twin whose depth texture is newer takes its contents and becomes `Twin`. Before a
     /// render pass (`sample_twins`), every twin not named in `depths` whose depth texture is newer
     /// takes its contents and becomes `Both` so draws sampling a shadow map or scene depth read
-    /// fresh texels without forcing a reverse copy later. For each `(depth, whole, writes)` in
-    /// `depths`, a newer twin goes into `depth` first (unless `whole`: a depth clear), leaving
-    /// `Depth` when `writes` is true and `Both` when only read.
+    /// fresh texels without forcing a reverse copy later. For each `(depth, plane, whole, writes)`
+    /// in `depths`, a newer twin of that plane goes into `depth` first (unless `whole`: a clear of
+    /// the plane), leaving `Depth` when `writes` is true and `Both` when only read. The depth and
+    /// stencil twins of one texture each go their own way.
     #[allow(clippy::type_complexity)]
     fn twin_copies(
         &self,
         compute: bool,
         sample_twins: bool,
-        depths: &[(Rc<B::Texture>, bool, bool)],
+        depths: &[TwinUse<B>],
     ) -> Vec<(Rc<DepthTwin<B>>, Rc<B::Texture>, bool)> {
         let mut out = Vec::new();
         let mut twins = self.twins.borrow_mut();
@@ -1097,8 +1157,8 @@ impl<B: GraphicsBackend> NativeHost<B> {
         let now = self.submissions.get();
         twins.retain(|_, t| t.depth.strong_count() > 0 && now.saturating_sub(t.used.get()) <= TWIN_IDLE);
         if compute || sample_twins {
-            for (&at, t) in twins.iter() {
-                let in_depths = depths.iter().any(|(d, ..)| Rc::as_ptr(d) as usize == at);
+            for (&(at, plane), t) in twins.iter() {
+                let in_depths = depths.iter().any(|(d, p, ..)| Rc::as_ptr(d) as usize == at && *p == plane);
                 if compute {
                     if t.newer.get() == TwinNewer::Depth
                         && let Some(d) = t.depth.upgrade()
@@ -1117,8 +1177,8 @@ impl<B: GraphicsBackend> NativeHost<B> {
                 }
             }
         }
-        for (d, whole, writes) in depths {
-            if let Some(t) = twins.get(&(Rc::as_ptr(d) as usize))
+        for (d, plane, whole, writes) in depths {
+            if let Some(t) = twins.get(&(Rc::as_ptr(d) as usize, *plane))
                 && t.depth.upgrade().is_some_and(|x| Rc::ptr_eq(&x, d))
             {
                 // A render pass that names this depth (or a copy of it) keeps its twin: the sweep
@@ -1136,25 +1196,41 @@ impl<B: GraphicsBackend> NativeHost<B> {
         out
     }
 
-    /// The depth textures the commands `cmds` draw into, clear (depth plane), or copy to or from,
-    /// for [`Self::twin_copies`]: `(texture, whole, writes)`. Stencil-only clears (`z.is_none()`)
-    /// leave the depth plane untouched. A target that is a one-slice view of a depth texture names
-    /// the texture it shows, so its twin hears about the draw or clear.
-    fn twin_uses(&self, cmds: &[&Cmd<B>]) -> Vec<(Rc<B::Texture>, bool, bool)> {
+    /// The depth textures the commands `cmds` draw into, clear, or copy to or from, for
+    /// [`Self::twin_copies`]: `(texture, plane, whole, writes)`. A draw or copy uses both planes;
+    /// a clear the planes it clears (a depth-only clear leaves the stencil untouched and a
+    /// stencil-only clear the depth). A target that is a one-slice view of a depth texture names
+    /// the texture it shows, so its twins hear about the draw or clear.
+    fn twin_uses(&self, cmds: &[&Cmd<B>]) -> Vec<TwinUse<B>> {
         if self.twins.borrow().is_empty() {
             return vec![];
         }
         let mut uses = vec![];
+        let mut both = |t: Rc<B::Texture>, writes: bool| {
+            uses.push((t.clone(), Plane::Depth, false, writes));
+            uses.push((t, Plane::Stencil, false, writes));
+        };
         for &c in cmds {
             match c {
-                Cmd::Draw { targets: Targets { depth: Some(d), .. }, .. } => uses.push((self.base_of(d), false, true)),
-                Cmd::Clear { depth: Some((d, Some(_), _)), .. } => uses.push((self.base_of(d), true, true)),
+                Cmd::Draw { targets: Targets { depth: Some(d), .. }, .. } => both(self.base_of(d), true),
                 Cmd::CopyTexture { src, dst, .. } => {
-                    uses.extend([(self.base_of(src), false, false), (self.base_of(dst), false, true)]);
+                    both(self.base_of(src), false);
+                    both(self.base_of(dst), true);
                 }
-                Cmd::CopyTextureToBuffer { src, .. } => uses.push((self.base_of(src), false, false)),
-                Cmd::CopyBufferToTexture { dst, .. } => uses.push((self.base_of(dst), false, true)),
+                Cmd::CopyTextureToBuffer { src, .. } => both(self.base_of(src), false),
+                Cmd::CopyBufferToTexture { dst, .. } => both(self.base_of(dst), true),
                 _ => {}
+            }
+        }
+        for &c in cmds {
+            if let Cmd::Clear { depth: Some((d, z, s)), .. } = c {
+                let d = self.base_of(d);
+                if z.is_some() {
+                    uses.push((d.clone(), Plane::Depth, true, true));
+                }
+                if s.is_some() {
+                    uses.push((d, Plane::Stencil, true, true));
+                }
             }
         }
         uses
@@ -1165,7 +1241,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
     /// into the twin.
     #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn twin_copies_for_test(&self, compute: bool, depth: &Rc<B::Texture>) -> Vec<bool> {
-        let depths: Vec<(Rc<B::Texture>, bool, bool)> = if compute { vec![] } else { vec![(depth.clone(), false, true)] };
+        let depths: Vec<TwinUse<B>> = if compute { vec![] } else { vec![(depth.clone(), Plane::Depth, false, true), (depth.clone(), Plane::Stencil, false, true)] };
         self.twin_copies(compute, !compute, &depths).into_iter().filter(|c| Rc::ptr_eq(&c.1, depth)).map(|c| c.2).collect()
     }
 
@@ -1195,6 +1271,8 @@ impl<B: GraphicsBackend> NativeHost<B> {
     ) -> Vec<BlitOp<'a, B>> {
         let mut ops = Vec::new();
         for (twin, depth, to_depth) in copies {
+            // A stencil twin's copies go through the stencil view: its rows are the stencil plane.
+            let depth: &B::Texture = twin.stencil.as_deref().unwrap_or(depth);
             let (src, dst): (&B::Texture, &B::Texture) = if *to_depth { (&twin.texture, depth) } else { (depth, &twin.texture) };
             for r in &twin.routes {
                 // SAFETY: `r.offset + r.slice_pitch <= stage_bytes` by construction in `depth_twin`.
@@ -1246,7 +1324,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
     #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn twin_mark_depth_for_test(&self, depth: &Rc<B::Texture>) {
         let twins = self.twins.borrow();
-        if let Some(t) = twins.get(&(Rc::as_ptr(depth) as usize)) {
+        if let Some(t) = twins.get(&(Rc::as_ptr(depth) as usize, Plane::Depth)) {
             t.newer.set(TwinNewer::Depth);
         }
     }
@@ -1271,7 +1349,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
     /// The copies [`Self::twin_copies`] gives, run on the GPU now and waited for.
     #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn run_twin_copies_for_test(&self, compute: bool, depth: &Rc<B::Texture>) -> usize {
-        let depths: Vec<(Rc<B::Texture>, bool, bool)> = if compute { vec![] } else { vec![(depth.clone(), false, true)] };
+        let depths: Vec<TwinUse<B>> = if compute { vec![] } else { vec![(depth.clone(), Plane::Depth, false, true), (depth.clone(), Plane::Stencil, false, true)] };
         let copies: Vec<_> = self.twin_copies(compute, !compute, &depths).into_iter().filter(|c| Rc::ptr_eq(&c.1, depth)).collect();
         let q = self.backend.create_queue().unwrap();
         let f = self.backend.create_fence(0).unwrap();
@@ -1668,7 +1746,10 @@ impl<B: GraphicsBackend> NativeHost<B> {
         let Some((heap, index)) = found else {
             return Ok(false);
         };
-        let view = crate::descriptor::view(handle);
+        // One read of the record: the view decoded from it is what the entry is marked as
+        // mirrored from (a second read was a system call per mirror, and could see a record the
+        // title stored in between, which was then never mirrored).
+        let (record, view) = crate::descriptor::record_and_view(handle);
         if heap.kind == HeapKind::Resource
             && let Some(strides) = &*heap.strides.borrow()
         {
@@ -1873,7 +1954,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
                         heap.pending_mirror.borrow_mut().insert(
                             index,
                             (
-                                record_at(handle),
+                                record,
                                 pool_gen,
                                 res_gen,
                             ),
@@ -1950,7 +2031,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
         }
         drop(resources);
         heap.pending_mirror.borrow_mut().remove(&index);
-        heap.mirrored.borrow_mut().insert(index, record_at(handle));
+        heap.mirrored.borrow_mut().insert(index, record);
         for h in remirror {
             if h != handle {
                 let _ = self.mirror(h);
@@ -3416,12 +3497,14 @@ impl<B: GraphicsBackend> NativeHost<B> {
             Cmd::Copy { dst, src, len } => {
                 #[cfg(target_os = "macos")]
                 super::title_watch::view("buffer copy", *dst, *len as u64);
+                super::tex_sync_trace::gpu_wrote(*dst, *len as u64);
                 p.blit.push(self.resolve(*src, *len as u64)?);
                 p.blit.push(self.resolve(*dst, *len as u64)?);
             }
             Cmd::Fill { dst, len, .. } => {
                 #[cfg(target_os = "macos")]
                 super::title_watch::view("fill", *dst, *len as u64);
+                super::tex_sync_trace::gpu_wrote(*dst, *len as u64);
                 p.blit.push(self.resolve(*dst, *len as u64)?)
             }
             Cmd::CopyBufferToTexture { src, len, .. } => {
@@ -3430,6 +3513,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
             Cmd::CopyTextureToBuffer { dst, len, .. } => {
                 #[cfg(target_os = "macos")]
                 super::title_watch::view("texture download", *dst, *len as u64);
+                super::tex_sync_trace::gpu_wrote(*dst, *len as u64);
                 p.blit.push(self.resolve(*dst, *len as u64)?);
             }
             Cmd::CopyTexture { .. } | Cmd::Clear { .. } | Cmd::Ambient { .. } => {}
@@ -4161,6 +4245,45 @@ mod tests {
         let table_only = dispatch(false);
         assert!(h.shown_by_indexed_heaps(std::iter::once(&table_only)).is_empty());
         assert!(!h.resources_named(std::iter::once(&table_only)).contains(&key));
+    }
+
+    /// A mirror reads its entry's record once: the record it decodes is the one it marks as
+    /// mirrored, with no second read (a system call each, under the host's lock, for every
+    /// changed record of a world frame's tables). A table remirror reads its span in one call,
+    /// mirrors the record the title copied into its second entry, and then nothing until a
+    /// record changes again.
+    #[test]
+    fn a_mirror_reads_its_record_once() {
+        use super::super::SAFE_READS;
+        use super::super::vertex_tests::Capture;
+        let h = NativeHost::new(Capture::default());
+        let mut records = [0u32; 8 * 2];
+        let start = records.as_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, 2).unwrap();
+        let key = 0x1234usize;
+        h.register_texture(key, &Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 4, 4)));
+        // DXGI_FORMAT_R8G8B8A8_UNORM, TEXTURE2D, one mip: a view made at each mirror.
+        let mut srv = [0u32; 10];
+        (srv[0], srv[1], srv[5]) = (28, 4, 1);
+        crate::descriptor::create_srv(std::ptr::null(), key as _, &srv, start);
+        let reads = || SAFE_READS.with(|n| n.replace(0));
+        let views = || h.backend.views.borrow().len();
+        reads();
+        let made = views();
+        assert!(h.mirror(start).unwrap());
+        assert_eq!(reads(), 0, "the record is read once, not again to mark it");
+        assert_eq!(views(), made + 1);
+        assert!(h.is_mirrored(start) && !h.is_mirrored(start + 32));
+
+        // The title copies the record into entry 1 with plain stores.
+        records.copy_within(0..8, 8);
+        let root = [Some(Root::Table(heap.clone(), 0))];
+        h.remirror_tables(&root, None);
+        assert_eq!(reads(), 1, "one read for the table's span, none per mirrored record");
+        assert_eq!(views(), made + 2, "only the copied record is mirrored");
+        assert!(h.is_mirrored(start + 32));
+        h.remirror_tables(&root, None);
+        assert_eq!((reads(), views()), (1, made + 2), "unchanged records are not mirrored again");
     }
 
     #[test]

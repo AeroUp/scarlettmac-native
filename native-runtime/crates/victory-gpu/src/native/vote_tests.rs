@@ -89,6 +89,10 @@ enum Node {
     Loop { k: u32, add: u32, body: Vec<Node> },
     /// A wave vote on a compare as a branch over `body`, which runs with EXEC as it was.
     Vote { cmp: Cmp, how: Vote, body: Vec<Node> },
+    /// Loop `k` (as [`Node::Loop`]) whose back edge is a wave vote: `do body while
+    /// (WaveActiveAnyTrue(count < limit))`, by `s_cbranch_vccnz` or, with `scc`, `s_and s24, vcc,
+    /// exec; s_cbranch_scc1`. EXEC stays as it was: every lane on goes round while one does.
+    VoteLoop { k: u32, add: u32, scc: bool, body: Vec<Node> },
     /// The compiler's uniform condition: `s_bcnt1 s22, exec; v_cmp_gt_u32_e64 vcc, k, s22;
     /// s_and vcc, exec, vcc; s_cbranch_vccz` over `body` (the count of lanes on is below `k`).
     Uniform { k: u32, body: Vec<Node> },
@@ -233,6 +237,25 @@ impl Asm {
                 let back = self.branch(9); // s_cbranch_execnz
                 self.w[back] |= (head as i32 - back as i32 - 1) as u32 & 0xFFFF;
                 self.sop2(or, EXEC, EXEC, saved);
+            }
+            Node::VoteLoop { k, add, scc, body } => {
+                let (count, limit) = (10 + k, 12 + k);
+                self.vop2(0x25, limit, Src::K(*add), 0); // v_add_nc_u32 limit, add, v0
+                self.vop2(0x1B, limit, Src::K(3), limit); // v_and_b32 limit, 3, limit
+                self.vop2(0x25, limit, Src::K(1), limit); // v_add_nc_u32 limit, 1, limit
+                self.vop1(0x01, count, 128); // v_mov_b32 count, 0
+                let head = self.w.len();
+                self.nodes(body, depth + 1);
+                self.vop2(0x25, count, Src::K(1), count);
+                // vcc: limit > count, going round.
+                self.vopc((CmpOp::Gt, Src::V(limit), count));
+                let back = if *scc {
+                    self.sop2(and, S_AND, VCC, EXEC);
+                    self.branch(5) // s_cbranch_scc1
+                } else {
+                    self.branch(7) // s_cbranch_vccnz
+                };
+                self.w[back] |= (head as i32 - back as i32 - 1) as u32 & 0xFFFF;
             }
             Node::Vote { cmp, how, body } => {
                 self.vopc(*cmp);
@@ -434,6 +457,22 @@ impl Wave<'_> {
                         }
                     }
                     self.exec |= saved;
+                }
+                Node::VoteLoop { add, body, .. } => {
+                    let mut count = [0u32; 64];
+                    loop {
+                        self.run(body);
+                        let mut vcc = 0;
+                        for l in self.active() {
+                            count[l as usize] += 1;
+                            let limit = ((self.base + l + add) & 3) + 1;
+                            vcc |= u64::from(count[l as usize] < limit) << l;
+                        }
+                        self.vcc = vcc;
+                        if vcc == 0 {
+                            break;
+                        }
+                    }
                 }
                 Node::Vote { cmp, how, body } => {
                     self.cmp(*cmp);
@@ -804,4 +843,35 @@ fn a_vote_lockstep_refuses_keeps_its_votes_per_lane_by_default() {
     let got = g.run(&p, 96, true).expect("translated with per-lane votes");
     let v6 = first(6, 0);
     assert_eq!(got[&(FINAL + 3 * 4 * 96)], v6.wrapping_add(v6));
+}
+
+#[test]
+fn a_converged_loops_vote_exit_goes_round_while_some_lane_does() {
+    // A loop whose back edge is a wave vote, with a ballot after it: the loop's lanes leave
+    // together (`structure::converged_loops`), and its exit is the converged loop's test of the
+    // whole wave, not also a vote (`structure::Lanes::votes`). Every lane on goes round as long
+    // as one of its console wave does, EXEC on, so v1 counts the wave's longest trip, not the
+    // lane's own. Also behind an EXEC skip (threads below 50 on).
+    let Some(mut g) = Gpu::new() else { return };
+    let mut ran = 0;
+    for scc in [false, true] {
+        let body = || {
+            vec![
+                Node::VoteLoop { k: 0, add: 1, scc, body: vec![Node::Valu(BinOp::Add, 1, Src::K(3), 1)] },
+                Node::Ballot { cmp: below(20), lo: 2, hi: 3 },
+                Node::Count { dst: 4 },
+            ]
+        };
+        let programs = [body(), vec![skip_if(below(50), body())]];
+        for p in programs {
+            for (wave64, threads) in [(false, 32), (false, 64), (false, 80), (true, 64), (true, 96), (true, 128)] {
+                match g.check(&p, threads, wave64) {
+                    Ok(()) => ran += 1,
+                    // A wave64 ballot behind the skip, in a group of several console waves.
+                    Err(why) => assert!(wave64 && threads > 64, "wave64 {wave64} {threads}: {why}"),
+                }
+            }
+        }
+    }
+    assert!(ran >= 16, "ran {ran}");
 }

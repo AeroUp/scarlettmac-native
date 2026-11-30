@@ -1264,6 +1264,32 @@ impl MutexObject {
         true
     }
 
+    /// The address of the lock `hold_free` takes (for lock ordering).
+    pub(crate) fn lock_addr(&self) -> usize {
+        &self.free as *const Semaphore as usize
+    }
+
+    /// Whether the caller owns it (a wait on it then succeeds at once).
+    pub(crate) fn owned_by_caller(&self) -> bool {
+        self.owner.load(Ordering::Acquire) == thread::current_id()
+    }
+
+    /// Holds its free flag still (for a wait-all); see `Waitable::hold`.
+    pub(crate) fn hold_free(&self) -> victory_platform::sync::SemaphoreHold<'_> {
+        self.free.hold()
+    }
+
+    /// Records the caller as the owner after its `hold_free` take.
+    pub(crate) fn took_free(&self) {
+        self.owner.store(thread::current_id(), Ordering::Release);
+        self.count.store(1, Ordering::Relaxed);
+    }
+
+    /// The owner takes it once more.
+    pub(crate) fn reenter(&self) {
+        self.count.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// One release by the owner; false if the caller is not.
     pub(crate) fn release(&self) -> bool {
         if self.owner.load(Ordering::Acquire) != thread::current_id() {

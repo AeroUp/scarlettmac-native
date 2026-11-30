@@ -57,6 +57,8 @@ pub struct Metal {
     pub(crate) committed: std::cell::Cell<u64>,
     /// Pipeline state pointer to name, kept only when tracing.
     pub(crate) trace_enc: std::cell::RefCell<Vec<String>>,
+    /// `VICTORY_TRACE_GPU_TIME`: the pipelines of each encoder encoded since the last commit.
+    pub(crate) gpu_work: std::cell::RefCell<Vec<crate::gputime::Encoder>>,
     /// Tracing: the gate buffers of the indirect dispatches encoded since the last commit.
     pub(crate) trace_args: std::cell::RefCell<Vec<(String, usize, usize)>>,
     /// A pipeline state's name (its shaders' hashes), by pointer: a command buffer the GPU hangs
@@ -363,6 +365,7 @@ impl Metal {
             committed: Default::default(),
             pipe_names: Default::default(),
             trace_enc: Default::default(),
+            gpu_work: Default::default(),
             trace_args: Default::default(),
             gate: Default::default(),
             ambient: Default::default(),
