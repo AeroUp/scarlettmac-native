@@ -654,8 +654,9 @@ mod tests {
             std::fs::File::options().write(true).open(path).unwrap().set_modified(at).unwrap();
         }
         let total: u64 = sizes.iter().map(|(_, s)| *s).sum();
-        // A cap of two entries: the oldest goes, the two others stay.
-        let cache = Cache::open(dir.path(), total / 3 * 2 + total / 100).unwrap();
+        // A cap of two and a half entries: a prune goes down to `PRUNE_TO` (90%) of it, so the
+        // oldest entry alone takes the folder under the cap's headroom and the two others stay.
+        let cache = Cache::open(dir.path(), total / 3 * 5 / 2).unwrap();
         cache.prune();
         assert_eq!(walk(dir.path()).len(), 2, "one entry deleted");
         assert!(!sizes[0].0.exists(), "the oldest is the one given up");
