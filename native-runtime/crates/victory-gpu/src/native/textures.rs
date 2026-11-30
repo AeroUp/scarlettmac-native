@@ -237,7 +237,7 @@ fn read_texture_bytes_known(at: *const u8, out: &mut [u8], known_partial: bool) 
         at,
         out,
         known_partial,
-        super::safe_read,
+        super::safe_read_copied,
         victory_platform::mem::next_region,
     );
     #[cfg(not(target_os = "macos"))]
@@ -394,12 +394,12 @@ pub(super) fn read_scanned(memory: Option<&PoolTable>, at: usize, out: &mut [u8]
 }
 
 /// Reads `[at, at + out.len())` of title memory: coalescing mapped spans through [`PoolTable`]
-/// first when a pool backs the range (one fault-checked `safe_read` per contiguous mapped span and
+/// first when a pool backs the range (one fault-checked `safe_read_copied` per contiguous mapped span and
 /// zero syscalls over unmapped fine-mip holes), else through [`read_texture_bytes_known`].
 fn read_bytes(memory: Option<&PoolTable>, at: usize, out: &mut [u8], known_partial: bool) -> bool {
     if let Some(whole) = memory.and_then(|m| {
         m.read_mapped_with(at, out, |span_at, dst| {
-            if super::safe_read(span_at as *const u8, dst) {
+            if super::safe_read_copied(span_at as *const u8, dst) {
                 true
             } else {
                 let _ = read_texture_bytes_known(span_at as *const u8, dst, true);
@@ -3395,7 +3395,11 @@ impl Drop for Scratch {
         }
         let mut pool = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
         if pool.len() < SCRATCH_MAX {
-            self.0.clear();
+            // Its length is kept, with whatever the last reader left in it: a reader writes
+            // every byte of what it then looks at (`read_bytes` fills a range it cannot read with
+            // zeros; test `a_texture_read_writes_every_byte_of_a_used_buffer`), so clearing it
+            // only made the next reader's `resize` zero the whole buffer again, a texture's size
+            // per thread per batch.
             pool.push(std::mem::take(&mut self.0));
         }
     }
@@ -5169,7 +5173,7 @@ mod tests {
         };
         let second = Scratch::take();
         assert_eq!(second.as_ptr() as usize, first, "the same buffer, not another allocation");
-        assert_eq!(second.len(), 0, "cleared for its next reader");
+        assert_eq!(second.len(), 1 << 20, "at its length: the next reader does not zero it again");
         // One buffer larger than the keep limit is not kept.
         let huge = SCRATCH_KEEP + (1 << 20);
         drop({
@@ -5179,6 +5183,72 @@ mod tests {
         let pool = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
         assert!(pool.iter().all(|b| b.capacity() <= SCRATCH_KEEP), "a huge buffer is not kept");
         assert!(pool.len() <= SCRATCH_MAX, "and no more than the threads' worth");
+    }
+
+    /// A read buffer comes back from the pool with the last reader's bytes in it
+    /// ([`Scratch`]), so a read must write every byte of the range it was asked for: where the
+    /// memory cannot be read (a hole, a span whose kernel read fails) the buffer holds zeros, not
+    /// what was there. With and without a pool behind the range, and whether or not the texture
+    /// is known to be partly unreadable.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_texture_read_writes_every_byte_of_a_used_buffer() {
+        use victory_platform::mem::{Protect, protect};
+        unsafe extern "C" {
+            fn mach_task_self() -> u32;
+            fn mach_vm_allocate(task: u32, addr: *mut u64, size: u64, flags: i32) -> i32;
+            fn mach_vm_deallocate(task: u32, addr: u64, size: u64) -> i32;
+        }
+        const P: usize = 64 << 10;
+        const STALE: u8 = 0xee;
+        let task = unsafe { mach_task_self() };
+        let mut va = 0u64;
+        assert_eq!(unsafe { mach_vm_allocate(task, &mut va, 6 * P as u64, 1) }, 0);
+        let at = va as usize;
+        // Pages 0, 1, 3 and 5 hold content (never the stale byte); 2 and 4 cannot be read.
+        let mem = unsafe { std::slice::from_raw_parts_mut(at as *mut u8, 6 * P) };
+        for (i, b) in mem.iter_mut().enumerate() {
+            *b = 1 + (i / 97 % 100) as u8;
+        }
+        let want: Vec<u8> = mem.iter().enumerate().map(|(i, &b)| if matches!(i / P, 2 | 4) { 0 } else { b }).collect();
+        for hole in [2, 4] {
+            unsafe { protect((at + hole * P) as *mut u8, P, Protect::NO_ACCESS) }.unwrap();
+        }
+        // A pool that covers pages 0 to 3 only as far as its table knows: page 2 is "mapped" but
+        // its read fails, pages 4 and 5 are a gap in the table.
+        let pools = PoolTable::default();
+        let pool = super::super::memory::PoolInfo { id: 77_001, base: at, len: 6 * P, memory_entry: None };
+        super::super::memory::PoolObserver::pool_created(&pools, &pool);
+        super::super::memory::PoolObserver::mapped(&pools, at, 4 * P, &pool, 0);
+        for memory in [None, Some(&pools)] {
+            for known_partial in [false, true] {
+                // Unaligned ends too: a short first and last page.
+                for (start, end) in [(0, 6 * P), (5, 6 * P - 9), (P + 1, 5 * P - 1), (2 * P, 3 * P), (2 * P + 7, 2 * P + 300)] {
+                    let mut out = vec![STALE; end - start];
+                    let unreadable = read_into(memory, at + start, &mut out, known_partial);
+                    let what = format!("pool {} known_partial {known_partial} {start:#x}..{end:#x}", memory.is_some());
+                    let expect: Vec<u8> = match memory {
+                        // The table's gap (pages 4 and 5) reads as zeros whatever is there.
+                        Some(_) => want[start..end].iter().enumerate().map(|(i, &b)| if (start + i) / P >= 4 { 0 } else { b }).collect(),
+                        None => want[start..end].to_vec(),
+                    };
+                    assert!(out == expect, "{what}: every byte is the memory's or zero");
+                    assert!(!out.contains(&STALE), "{what}: nothing of the buffer's earlier content");
+                    assert!(unreadable, "{what}: reported as partly unreadable");
+                }
+            }
+        }
+        // The probes' reads into a used buffer, sampled and whole: the hash is that of a fresh one.
+        for whole in [false, true] {
+            let (mut used, mut fresh) = (vec![STALE; 8 * P], Vec::new());
+            assert_eq!(
+                probe_hash(Some(&pools), at, 6 * P, None, whole, true, &mut used),
+                probe_hash(Some(&pools), at, 6 * P, None, whole, true, &mut fresh),
+                "whole {whole}"
+            );
+        }
+        super::super::memory::PoolObserver::pool_released(&pools, &pool);
+        assert_eq!(unsafe { mach_vm_deallocate(task, va, 6 * P as u64) }, 0);
     }
 
     /// A title texture at `memory`, for the [`written_twin`] test.
