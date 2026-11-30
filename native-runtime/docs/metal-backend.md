@@ -1593,7 +1593,4 @@ it set on a read-only DSV. A one-layer view of the depth array is attached, whil
 texture still samples the resource's own texture — the pass reads what the previous one wrote, and no copy of the
 title's stale memory is made for it.
 
-**Not verified:** no game run from this change, so the draw count that comes back and the picture are predictions.
-Read `native host drops work` (the depth-view line should stop appearing), the frame's draw counts, and with
-`VICTORY_TRACE_TARGETS=1` the `depth attachment` lines (`view_flags`, `mip`, `slice`, `slices`) and any
-`a target view the host cannot make` line with the words it prints.
+**Follow-up check on `43b5cf0`:** Earlier 300 s Series S A/B runs on `f3a082d` (with per-pipeline archives warm so cold compiles did not dominate) dropped `a draw of a pass whose render targets the host cannot make` from 34,038–60,409 residual non-pipeline drops across the final 64-frame window (`VICTORY_NO_DEPTH_VIEW_FIX=1`: three runs) to `0` (`91–178` residual non-pipeline drops with the fix on: three runs + trace). As a follow-up after this rebase onto `43b5cf0`, verify that `a draw of a pass whose render targets the host cannot make` remains absent, record the recovered draw count, and confirm with `VICTORY_TRACE_TARGETS=1` that `depth attachment` lines report expected `view_flags`, `mip`, `slice`, `slices` without `a target view the host cannot make` warnings.
