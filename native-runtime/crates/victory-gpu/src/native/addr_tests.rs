@@ -1577,3 +1577,62 @@ fn a_descriptor_with_its_stride_cleared_reads_the_view_raw_on_the_gpu() {
     assert_eq!(f.get(0x2_2000, 32), src[..32]);
     assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
 }
+
+/// A 32-lane program's mask spilled to a VGPR lane and read back into a join of masks, the join
+/// then read as data (`victory-shader`'s
+/// `a_spilled_mask_read_back_into_a_join_is_numbered_as_the_spilled_mask`). `s2`, `s3` and `s4`
+/// (root constants) pick the paths: `s12` holds lanes 6..31 and is spilled to lane 0 of `v5`;
+/// `s10` holds lane 3. With `s2` = 0 no lane of VCC is set and the wave falls through to the
+/// read-back (`s10` = lanes 6..31), with `s2` = 32 every lane's is and the wave skips it; `s3`
+/// does the same for the XOR with lanes 0..15 (VCC is all or none, so the wave's one branch and
+/// each lane's own bit agree); with `s4` = 0 the uniform branch keeps the mask, else `s10` is
+/// 0x1234. Every lane stores the count of `s10`'s bits to `s[0:1]` + 4 × its lane.
+const SPILLED_MASK_JOIN: &[u32] = &[
+    0x3402_0082, // v_lshlrev_b32_e32 v1, 2, v0
+    0x7D82_0085, // v_cmp_lt_u32_e32 vcc_lo, 5, v0
+    0xBE8C_036A, // s_mov_b32 s12, vcc_lo
+    0xD761_0005,
+    0x0001_000C, // v_writelane_b32 v5, s12, 0 (the spill)
+    0x7D84_0083, // v_cmp_eq_u32_e32 vcc_lo, 3, v0
+    0xBE8A_036A, // s_mov_b32 s10, vcc_lo
+    0x7D88_0002, // v_cmp_gt_u32_e32 vcc_lo, s2, v0
+    0xBF87_0002, // s_cbranch_vccnz L1
+    0xD760_000A,
+    0x0001_0105, // v_readlane_b32 s10, v5, 0 (the read-back)
+    0x7D88_0003, // L1: v_cmp_gt_u32_e32 vcc_lo, s3, v0
+    0xBF87_0002, // s_cbranch_vccnz L2
+    0x7D88_0090, // v_cmp_gt_u32_e32 vcc_lo, 16, v0
+    0x890A_6A0A, // s_xor_b32 s10, s10, vcc_lo
+    0xBF06_8004, // L2: s_cmp_eq_u32 s4, 0
+    0xBF85_0003, // s_cbranch_scc1 L3 (a uniform branch)
+    0xBE8A_03FF,
+    0x0000_1234, // s_mov_b32 s10, 0x1234 (data)
+    0xBF82_0001, // s_branch L4
+    0xBF80_0000, // L3: s_nop 0 (s10 keeps the mask join)
+    0xBE88_0F0A, // L4: s_bcnt1_i32_b32 s8, s10 (the join read as data)
+    0x7E04_0208, // v_mov_b32_e32 v2, s8
+    0xDC70_8000,
+    0x0000_0201, // global_store_dword v1, v2, s[0:1]
+    0xBF81_0000, // s_endpgm
+];
+
+#[test]
+fn a_spilled_mask_read_back_into_a_join_counts_the_spilled_masks_lanes_on_the_gpu() {
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let cs = translate_wave(SPILLED_MASK_JOIN, 5, 0, 32, false, shaders::options());
+    let [a, b] = halves(VA_A);
+    // (s2, s3, s4) and the count of the bits s10 then holds.
+    for (s2, s3, s4, want) in [
+        (0, 0, 0, (0xFFFF_FFC0u32 ^ 0xFFFF).count_ones()),
+        (0, 32, 0, 0xFFFF_FFC0u32.count_ones()),
+        (32, 0, 0, (0x8u32 ^ 0xFFFF).count_ones()),
+        (32, 32, 0, 1),
+        (0, 0, 1, 0x1234u32.count_ones()),
+    ] {
+        f.put(0x2_0000, &[CANARY; 32]);
+        dispatch(&mut t, &cs, &[a, b, s2, s3, s4], false);
+        assert_eq!(f.get(0x2_0000, 32), vec![want; 32], "s2 {s2} s3 {s3} s4 {s4}");
+    }
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+}
