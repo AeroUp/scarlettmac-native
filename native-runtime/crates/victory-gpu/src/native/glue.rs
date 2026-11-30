@@ -16,7 +16,7 @@ use crate::object::This;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use victory_backend::resources::{DrawCall, HeapKind};
+use victory_backend::resources::{DrawCall, Format, HeapKind};
 use victory_metal::metal::Metal;
 
 pub type MetalTitle = Title<Metal>;
@@ -1394,6 +1394,189 @@ pub(crate) fn clear_rtv(this: This, handle: u64, color: [f32; 4], rects: &[crate
             }
         }
     });
+}
+
+/// `VICTORY_TRACE_CLEAR_UAV=1`: the views the host clears, and the ones it skips and why.
+pub(crate) fn trace_clear_uav() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_TRACE_CLEAR_UAV"))
+}
+
+/// Clears recorded and skipped since the last present, and the frame they belong to.
+static CLEARED: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The distinct views cleared, and the skips already said (`VICTORY_TRACE_CLEAR_UAV`).
+static TRACED_CLEARS: Mutex<Option<(std::collections::HashSet<String>, u32)>> = Mutex::new(None);
+
+/// Logs a clear (`cleared`: the distinct view it wrote) or a skip (`why`) with
+/// `VICTORY_TRACE_CLEAR_UAV`, counting both for the frame's summary.
+fn trace_uav_clear(cleared: Option<&str>, why: Option<&'static str>) {
+    let counted = usize::from(why.is_none());
+    CLEARED[counted].fetch_add(1, Ordering::Relaxed);
+    if !trace_clear_uav() {
+        return;
+    }
+    let mut traced = TRACED_CLEARS.lock().unwrap_or_else(|e| e.into_inner());
+    let (seen, skips) = traced.get_or_insert_with(Default::default);
+    match (cleared, why) {
+        (Some(view), _) => {
+            if seen.len() < 64 && seen.insert(view.to_owned()) {
+                tracing::info!(view, "unordered access clear");
+            }
+        }
+        (None, Some(why)) => {
+            if *skips < 12 {
+                *skips += 1;
+                tracing::warn!(why, "an unordered access clear was not recorded");
+            }
+        }
+        (None, None) => {}
+    }
+}
+
+/// `ClearUnorderedAccessViewUint` (`float` false) or `...Float`: every element (or texel) of the
+/// view the title made at `cpu` (its CPU handle) takes `values`, or only its `rects`.
+pub(crate) fn clear_uav(
+    this: This,
+    cpu: u64,
+    values: [u32; 4],
+    float: bool,
+    rects: &[crate::list::Rect],
+) {
+    with_list(this, |t, l| clear_uav_on(t, l, cpu, values, float, rects));
+}
+
+/// [`clear_uav`] on a title and list the caller holds (the tests take the lock themselves).
+pub(crate) fn clear_uav_on(
+    t: &mut MetalTitle,
+    l: &mut MetalList,
+    cpu: u64,
+    values: [u32; 4],
+    float: bool,
+    rects: &[crate::list::Rect],
+) {
+    let Some(view) = crate::descriptor::view(cpu) else {
+        trace_uav_clear(None, Some("no view at the handle"));
+        return;
+    };
+    {
+        let decoded = match t.host.uav_clear(&view, values, float) {
+            Ok(decoded) => decoded,
+            Err(why) => {
+                trace_uav_clear(None, Some(why));
+                return;
+            }
+        };
+        match decoded {
+            super::descriptors::UavClear::Buffer {
+                addr,
+                len,
+                texel,
+                size,
+            } => {
+                trace_uav_clear(
+                    trace_clear_uav().then(|| {
+                        format!("buffer at={addr:#x} len={len} size={size} values={values:?} float={float}")
+                    }).as_deref(),
+                    None,
+                );
+                if pass_on() {
+                    pass_note_op(
+                        l,
+                        &format!("clear-uav buffer {len} bytes values={values:?}"),
+                        None,
+                        Some(addr as usize),
+                    );
+                }
+                l.list.clear_uav(
+                    super::list::UavTarget::Buffer {
+                        dst: addr,
+                        len: len as usize,
+                    },
+                    texel,
+                    size,
+                );
+            }
+            super::descriptors::UavClear::Texture {
+                resource,
+                format,
+                mip,
+                slices,
+            } => {
+                let Some(info) = crate::resource::texture_info(resource as This) else {
+                    trace_uav_clear(None, Some("no title texture"));
+                    return;
+                };
+                let levels = info.layout.mips.len().max(1);
+                let mip = (mip as usize).min(levels - 1);
+                let volume = info.dimension == victory_formats::texture::Dimension::Tex3d;
+                let layers = if volume {
+                    (info.depth_or_layers as usize >> mip).max(1)
+                } else if info.dimension == victory_formats::texture::Dimension::Tex2d
+                    && info.depth_or_layers > 1
+                {
+                    info.depth_or_layers as usize
+                } else {
+                    1
+                };
+                let slices = slices.map(|(first, count)| {
+                    let first = (first as usize).min(layers - 1);
+                    let count = match count as usize {
+                        0 | usize::MAX => layers - first,
+                        count => count.min(layers - first),
+                    };
+                    (first, count.max(1))
+                });
+                let images = slices.map_or(layers, |(_, count)| count);
+                let dimensions = [
+                    (info.width as usize >> mip).max(1),
+                    (info.height.max(1) as usize >> mip).max(1),
+                ];
+                let Some((shape, size)) = format.and_then(|f| super::uav::texel(f, values, float)) else {
+                    trace_uav_clear(None, Some("a format the host cannot write"));
+                    return;
+                };
+                let Some(texture) = t.clear_view(resource, format, slices) else {
+                    trace_uav_clear(None, Some("no host texture"));
+                    return;
+                };
+                trace_uav_clear(
+                    trace_clear_uav().then(|| {
+                        format!(
+                            "texture at={resource:#x} format={:?} mip={mip} images={images} {}x{} rects={} values={values:?} float={float}",
+                            format.unwrap_or(info.desc().map_or(Format::Rgba8Unorm, |d| d.format)),
+                            dimensions[0],
+                            dimensions[1],
+                            rects.len()
+                        )
+                    }).as_deref(),
+                    None,
+                );
+                if pass_on() {
+                    pass_note_op(
+                        l,
+                        &format!("clear-uav texture mip={mip} images={images} rects={}", rects.len()),
+                        None,
+                        Some(resource),
+                    );
+                }
+                trace_bump(resource, 1);
+                l.list.clear_uav(
+                    super::list::UavTarget::Texture {
+                        texture,
+                        mip,
+                        images,
+                        dimensions,
+                        volume,
+                        rects: std::rc::Rc::from(rects),
+                    },
+                    shape,
+                    size,
+                );
+            }
+        }
+    }
 }
 
 #[inline(never)]

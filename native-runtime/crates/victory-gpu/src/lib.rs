@@ -52,6 +52,7 @@ mod host;
 #[cfg(windows)]
 mod indirect;
 pub mod list;
+mod half;
 #[cfg(windows)]
 mod memory;
 pub mod object;

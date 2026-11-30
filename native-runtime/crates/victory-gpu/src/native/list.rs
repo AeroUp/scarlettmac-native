@@ -17,6 +17,13 @@ use victory_backend::resources::{
 /// `(record, pool_generation, resources_epoch)` of a heap entry whose mirror attempt has not completed yet.
 type PendingMirror = ([u8; 12], u64, u64);
 
+/// `VICTORY_NO_CLEAR_UAV=1`: unordered access clears are not recorded at all, as they were not
+/// before the host ran them (one build's A/B).
+fn no_clear_uav() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| crate::switch::on("VICTORY_NO_CLEAR_UAV"))
+}
+
 /// Per-entry bitsets of buffer views written by `NativeHost::mirror` that have not yet materialized
 /// a backend `texture_buffer` view (`typed`: all typed and 4-, 8-, or 16-byte structured views;
 /// `explicit`: `stride == 0` typed views). Two bits per entry (~10 KiB for a 40,000-entry heap).
@@ -781,6 +788,24 @@ impl<B: GraphicsBackend> Targets<B> {
 /// Target and independent depth/stencil clear values (`None` preserves a plane).
 type DepthClear<T> = (Rc<T>, Option<f32>, Option<u8>);
 
+/// What a `ClearUnorderedAccessViewUint` / `...Float` clears: a way into a buffer's memory, or the
+/// texture view it was made with.
+pub enum UavTarget<B: GraphicsBackend> {
+    /// `len` bytes of title memory from `dst`.
+    Buffer { dst: u64, len: usize },
+    /// `texture` (a view in the descriptor's format, when one was needed), its level, how many of
+    /// its array layers (a 3D texture's depth planes) the clear writes, that level's texels, and the
+    /// rectangles asked for (all of it when empty).
+    Texture {
+        texture: Rc<B::Texture>,
+        mip: usize,
+        images: usize,
+        dimensions: [usize; 2],
+        volume: bool,
+        rects: Rc<[ClearRect]>,
+    },
+}
+
 pub enum Cmd<B: GraphicsBackend> {
     Dispatch {
         pso: Rc<ComputePso<B>>,
@@ -842,6 +867,13 @@ pub enum Cmd<B: GraphicsBackend> {
         color: Option<(Rc<B::Texture>, [f32; 4])>,
         depth: Option<DepthClear<B::Texture>>,
         rects: Option<Rc<[ClearRect]>>,
+    },
+    /// `ClearUnorderedAccessViewUint` / `...Float`: every element (or texel) of the view takes
+    /// `texel`'s `size` bytes.
+    ClearUav {
+        texel: [u8; 16],
+        size: usize,
+        target: UavTarget<B>,
     },
     Draw {
         pso: Rc<B::RenderPipeline>,
@@ -970,6 +1002,35 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
                 color: color.clone(),
                 depth: depth.clone(),
                 rects: rects.clone(),
+            },
+            Cmd::ClearUav {
+                texel,
+                size,
+                target,
+            } => Cmd::ClearUav {
+                texel: *texel,
+                size: *size,
+                target: match target {
+                    UavTarget::Buffer { dst, len } => UavTarget::Buffer {
+                        dst: *dst,
+                        len: *len,
+                    },
+                    UavTarget::Texture {
+                        texture,
+                        mip,
+                        images,
+                        dimensions,
+                        volume,
+                        rects,
+                    } => UavTarget::Texture {
+                        texture: texture.clone(),
+                        mip: *mip,
+                        images: *images,
+                        dimensions: *dimensions,
+                        volume: *volume,
+                        rects: rects.clone(),
+                    },
+                },
             },
             Cmd::Draw {
                 pso,
@@ -1458,6 +1519,19 @@ impl<B: GraphicsBackend> NativeList<B> {
                 rects: None,
             });
         }
+    }
+
+    /// `ClearUnorderedAccessViewUint` or `...Float`: `texel`'s `size` bytes over the view's
+    /// elements or texels, on the GPU, in order with the rest of the list.
+    pub fn clear_uav(&mut self, target: UavTarget<B>, texel: [u8; 16], size: usize) {
+        if size == 0 || no_clear_uav() {
+            return;
+        }
+        self.cmds.push(Cmd::ClearUav {
+            texel,
+            size,
+            target,
+        });
     }
 
     /// `RSSetViewports` (the first viewport; the host draws into one).

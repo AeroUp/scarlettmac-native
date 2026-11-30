@@ -58,6 +58,7 @@ pub mod state;
 pub(crate) mod tex_sync_trace;
 pub mod textures;
 pub mod title;
+pub mod uav;
 #[cfg(target_os = "macos")]
 pub(crate) mod title_watch;
 

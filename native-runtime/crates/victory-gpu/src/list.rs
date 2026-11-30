@@ -1810,8 +1810,51 @@ mod state {
         super::count_draw();
         glue::dispatch_mesh(this, x, y, z);
     }
-    pub(super) use super::ignored_state as clear_unordered_float;
-    pub(super) use super::ignored_state as clear_unordered_uint;
+    /// `ClearUnorderedAccessViewUint(GPU handle, CPU handle, resource, values, rectangle count,
+    /// rectangles)`: the view the title made at `cpu` cleared to `values`.
+    pub(super) extern "system" fn clear_unordered_uint(
+        this: This,
+        _gpu: u64,
+        cpu: u64,
+        _resource: This,
+        values: *const [u32; 4],
+        count: u32,
+        rects: *const super::Rect,
+    ) {
+        clear_unordered(this, cpu, values, false, count, rects);
+    }
+    /// `ClearUnorderedAccessViewFloat`, the same with four floats.
+    pub(super) extern "system" fn clear_unordered_float(
+        this: This,
+        _gpu: u64,
+        cpu: u64,
+        _resource: This,
+        values: *const [u32; 4],
+        count: u32,
+        rects: *const super::Rect,
+    ) {
+        clear_unordered(this, cpu, values, true, count, rects);
+    }
+    fn clear_unordered(
+        this: This,
+        cpu: u64,
+        values: *const [u32; 4],
+        float: bool,
+        count: u32,
+        rects: *const super::Rect,
+    ) {
+        // SAFETY: the title passes four values (null is tolerated).
+        let Some(&values) = (unsafe { values.as_ref() }) else {
+            return;
+        };
+        let rects = if count == 0 || rects.is_null() {
+            &[]
+        } else {
+            // SAFETY: the title passes an array of `count` D3D12_RECTs.
+            unsafe { std::slice::from_raw_parts(rects, count as usize) }
+        };
+        glue::clear_uav(this, cpu, values, float, rects);
+    }
 
     /// `(count, handles, one range, depth)`: with one range, the handles follow the first at the
     /// render target view size (128 bytes).

@@ -156,7 +156,7 @@ impl Drop for Heap {
 }
 
 pub struct Texture {
-    tex: Retained<ProtocolObject<dyn MTLTexture>>,
+    pub(crate) tex: Retained<ProtocolObject<dyn MTLTexture>>,
     /// What the pixels are as Metal reads them: sizes the CPU transfers' bounds check.
     format: Format,
     /// The bytes this texture takes of `metal_mb`, taken back when the last reference goes. A view
@@ -1692,6 +1692,9 @@ impl Metal {
                     self.encode_color_clear_rects(&cb, target, *color, rects, set_on_queue, order, &mut attached_heaps)
                 }
                 Pass::Ambient(pass) => self.encode_ambient(&cb, pass, order),
+                Pass::ClearUav(clear) => {
+                    self.encode_clear_uav(&cb, clear, set_on_queue, order)
+                }
             };
             if let Err(e) = encoded {
                 // A pass that cannot be encoded (a render target with no attachments, a piece
@@ -2860,7 +2863,7 @@ impl Metal {
         }
     }
 
-    fn encode_blit(
+    pub(crate) fn encode_blit(
         &self,
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
         ops: &[BlitOp<'_, Metal>],
@@ -3465,7 +3468,7 @@ impl Metal {
     /// own that holds it (`VICTORY_METAL_RESIDENCY_SETS=cb`: `encode_submission` attached every
     /// buffer the submission names, and naming them again per encoder is what 951,963 `useResource`
     /// calls in run `20261128-171658-avqvCX` were made of).
-    fn names(&self, b: &Buffer, set_on_queue: bool) -> bool {
+    pub(crate) fn names(&self, b: &Buffer, set_on_queue: bool) -> bool {
         let needed = !(self.sets_on() && (self.pool_cb_sets || (set_on_queue && b.is_resident())));
         if needed {
             self.count(|c| c.use_resource += 1);

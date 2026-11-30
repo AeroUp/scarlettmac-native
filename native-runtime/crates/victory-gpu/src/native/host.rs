@@ -7,7 +7,7 @@
 
 use super::addr::{self, Mapping, Pages, Pairs};
 use super::descriptors::{Decoded, Res, decode, typed_buffer};
-use super::list::{Binding, Cmd, ComputePso, NativeHeap, NativeList, Root, Targets};
+use super::list::{Binding, Cmd, ComputePso, NativeHeap, NativeList, Root, Targets, UavTarget};
 use super::memory::PoolTable;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -280,6 +280,7 @@ enum Group {
     Render(usize, usize),
     Clear(usize),
     Ambient(usize),
+    ClearUav(usize),
 }
 
 type HeapPair<B> = (Option<Rc<NativeHeap<B>>>, Option<Rc<NativeHeap<B>>>);
@@ -1091,6 +1092,19 @@ impl<B: GraphicsBackend> NativeHost<B> {
         self.target_views
             .borrow_mut()
             .insert(at, (Rc::downgrade(view), Rc::downgrade(base)));
+    }
+
+    /// What a `ClearUnorderedAccessViewUint` / `...Float` of `view` writes, for a clear value of
+    /// `values` (see [`super::descriptors::uav_clear`]).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn uav_clear(
+        &self,
+        view: &crate::descriptor::View,
+        values: [u32; 4],
+        float: bool,
+    ) -> Result<super::descriptors::UavClear, &'static str> {
+        let resources = self.resources.borrow();
+        super::descriptors::uav_clear(view, values, float, &resources)
     }
 
     /// `tex` itself, or the texture it is a one-slice or one-mip target view of (a depth writer
@@ -3516,7 +3530,18 @@ impl<B: GraphicsBackend> NativeHost<B> {
                 super::tex_sync_trace::gpu_wrote(*dst, *len as u64);
                 p.blit.push(self.resolve(*dst, *len as u64)?);
             }
-            Cmd::CopyTexture { .. } | Cmd::Clear { .. } | Cmd::Ambient { .. } => {}
+            Cmd::ClearUav {
+                target: UavTarget::Buffer { dst, len },
+                ..
+            } => {
+                #[cfg(target_os = "macos")]
+                super::title_watch::view("unordered clear", *dst, *len as u64);
+                p.blit.push(self.resolve(*dst, *len as u64)?)
+            }
+            Cmd::CopyTexture { .. }
+            | Cmd::Clear { .. }
+            | Cmd::Ambient { .. }
+            | Cmd::ClearUav { .. } => {}
         }
         Ok(p)
     }
@@ -3563,6 +3588,8 @@ impl<B: GraphicsBackend> NativeHost<B> {
             (Cmd::Draw { targets: x, .. }, Cmd::Draw { targets: y, .. }) => x.same(y),
             // The ambient pass has an encoder of its own, between the resolve and the rest.
             (Cmd::Ambient { .. }, _) | (_, Cmd::Ambient { .. }) => false,
+            // A UAV clear writes one view and nothing else: it gets a pass of its own.
+            (Cmd::ClearUav { .. }, _) | (_, Cmd::ClearUav { .. }) => false,
             _ => false,
         };
         let trace = env_set!("VICTORY_TRACE_TARGETS");
@@ -3704,6 +3731,10 @@ impl<B: GraphicsBackend> NativeHost<B> {
                     j = i + 1;
                     Group::Ambient(i)
                 }
+                Cmd::ClearUav { .. } => {
+                    j = i + 1;
+                    Group::ClearUav(i)
+                }
             });
             i = j;
         }
@@ -3773,7 +3804,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
                 Group::Render(a, _) => self.twin_copies(false, true, &self.twin_uses(&cmds[a..a + 1])),
                 Group::Clear(a) => self.twin_copies(false, false, &self.twin_uses(&cmds[a..a + 1])),
                 Group::Blit(a, b) => self.twin_copies(false, false, &self.twin_uses(&cmds[a..b])),
-                Group::Ambient(_) => Vec::new(),
+                Group::Ambient(_) | Group::ClearUav(_) => Vec::new(),
             })
             .collect();
         let mut passes: Vec<Pass<'_, B>> = vec![];
@@ -3919,6 +3950,41 @@ impl<B: GraphicsBackend> NativeHost<B> {
                             clear_stencil: *s,
                         }),
                         draws: vec![],
+                    }),
+                    _ => unreachable!(),
+                },
+                Group::ClearUav(k) => match &cmds[*k] {
+                    Cmd::ClearUav {
+                        texel,
+                        size,
+                        target,
+                    } => Pass::ClearUav(ClearUav {
+                        texel: *texel,
+                        size: *size,
+                        target: match target {
+                            UavTarget::Buffer { dst: _, len } => {
+                                let p = &preps[*k].blit[0];
+                                ClearUavTarget::Buffer {
+                                    dst: (&*p.0, p.1),
+                                    len: *len,
+                                }
+                            }
+                            UavTarget::Texture {
+                                texture,
+                                mip,
+                                images,
+                                dimensions,
+                                volume,
+                                rects,
+                            } => ClearUavTarget::Texture {
+                                target: &**texture,
+                                mip: *mip,
+                                images: *images,
+                                dimensions: *dimensions,
+                                volume: *volume,
+                                rects,
+                            },
+                        },
                     }),
                     _ => unreachable!(),
                 },

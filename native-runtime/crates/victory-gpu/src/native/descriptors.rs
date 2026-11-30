@@ -280,6 +280,92 @@ pub(super) fn decode<T>(view: &View, resources: &HashMap<usize, Res<T>>) -> Opti
     }
 }
 
+/// What a `ClearUnorderedAccessViewUint` / `...Float` writes: a buffer range and the element bytes
+/// its elements take, or a texture's level and layers (its texels come from the texture).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum UavClear {
+    Buffer {
+        addr: u64,
+        len: u32,
+        /// One element's bytes, `size` of them: the value repeated over the range.
+        texel: [u8; 16],
+        size: usize,
+    },
+    Texture {
+        resource: usize,
+        format: Option<Format>,
+        /// The level the view names.
+        mip: u32,
+        /// The array layers it names (`None`: all of them, and for a 3D texture its whole volume).
+        slices: Option<(u32, u32)>,
+    },
+}
+
+/// [`UavClear`] of the view the title made at `cpu`, for a clear value of `values` (`float`: the
+/// four words are floats, else unsigned integers), or why the host cannot write it.
+pub(crate) fn uav_clear<T>(
+    view: &View,
+    values: [u32; 4],
+    float: bool,
+    resources: &HashMap<usize, Res<T>>,
+) -> Result<UavClear, &'static str> {
+    // The buffer view's element: its format, structure stride and flags (a whole resource is a raw
+    // buffer of 4-byte elements). A placed view describes itself; its memory is the view's own.
+    let (format, stride, flags) = match view {
+        View::Unordered(_, _, Some(d)) => (d[0], d[5], d[8]),
+        View::Unordered(_, _, None) => (0, 0, FLAG_RAW),
+        View::Placed(true, res, d) => {
+            if res[0] != BUFFER {
+                return Err("an unordered view of placed texture memory");
+            }
+            (d[0], d[5], d[8])
+        }
+        _ => return Err("a view that is not unordered access"),
+    };
+    match decode(view, resources) {
+        Some(Decoded::Buffer { addr, size: len }) => {
+            let (texel, size) =
+                uav_element(format, stride, flags, values, float).ok_or("an element format the host cannot write")?;
+            Ok(UavClear::Buffer {
+                addr,
+                len,
+                texel,
+                size,
+            })
+        }
+        Some(Decoded::Image {
+            resource,
+            mips,
+            slices,
+            format,
+        }) => Ok(UavClear::Texture {
+            resource,
+            format,
+            mip: mips.map_or(0, |(first, _)| first),
+            slices,
+        }),
+        Some(Decoded::Sampler { .. }) | None => Err("a view the host cannot decode"),
+    }
+}
+
+/// One element of a buffer view of `format`, structure `stride` bytes and `flags`, for a clear
+/// value: its bytes and how many of them.
+fn uav_element(
+    format: u32,
+    stride: u32,
+    flags: u32,
+    values: [u32; 4],
+    float: bool,
+) -> Option<([u8; 16], usize)> {
+    if stride > 0 {
+        super::uav::words(stride as usize, values)
+    } else if flags & FLAG_RAW != 0 {
+        super::uav::words(4, values)
+    } else {
+        super::uav::texel(self::format(format)?, values, float)
+    }
+}
+
 fn sampler(f: &crate::sampler::Fields) -> Decoded {
     let linear = |v: u32| {
         if v == 1 || v == 3 {

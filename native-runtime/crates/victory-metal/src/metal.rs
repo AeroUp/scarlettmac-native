@@ -70,6 +70,9 @@ pub struct Metal {
     /// The ambient stand-in's kernel (`ambient.rs`, `VICTORY_AMBIENT=1`), made at first use.
     pub(crate) ambient:
         std::cell::OnceCell<Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String>>,
+    /// The unordered access clear's kernel (`clearuav.rs`), made at first use.
+    pub(crate) uav:
+        std::cell::OnceCell<Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String>>,
     /// Every sampler made, by descriptor: a heap entry holds only the sampler's ID, which Metal
     /// hands to a new sampler once the old one is freed. Few distinct descriptors exist.
     #[allow(clippy::type_complexity)]
@@ -369,6 +372,7 @@ impl Metal {
             trace_args: Default::default(),
             gate: Default::default(),
             ambient: Default::default(),
+            uav: Default::default(),
             samplers: Default::default(),
         })
     }

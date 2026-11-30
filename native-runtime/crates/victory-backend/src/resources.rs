@@ -719,6 +719,36 @@ pub enum BlitOp<'a, B: ResourceBackend + ?Sized> {
     },
 }
 
+/// A clear of one unordered access view (`ClearUnorderedAccessViewUint` or `...Float`): every
+/// element or texel of the view takes one value, on the GPU, in order with the passes around it.
+/// A view of a texture the host cannot write is refused by the backend, which leaves its bytes be.
+pub struct ClearUav<'a, B: GraphicsBackend + ?Sized> {
+    pub target: ClearUavTarget<'a, B>,
+    /// The element's (or texel's) bytes, `size` of them: the value repeated over the range.
+    pub texel: [u8; 16],
+    pub size: usize,
+}
+
+pub enum ClearUavTarget<'a, B: GraphicsBackend + ?Sized> {
+    /// `len` bytes at `title` in `buffer`, an element at a time.
+    Buffer {
+        dst: (&'a B::Buffer, *const u8),
+        len: usize,
+    },
+    /// Level `mip` of `target`, `images` of its array layers (or a 3D texture's depth planes) from
+    /// its first, `dimensions` texels of that level, and each rectangle of `rects` (all of it when
+    /// empty). A view names its layers from 0 and keeps its texture's levels.
+    Texture {
+        target: &'a B::Texture,
+        mip: usize,
+        images: usize,
+        dimensions: [usize; 2],
+        /// A 3D texture: the blit names each depth plane by the origin's depth, and its slice is 0.
+        volume: bool,
+        rects: &'a [ClearRect],
+    },
+}
+
 pub enum Pass<'a, B: GraphicsBackend + ?Sized> {
     Compute(&'a [Dispatch<'a, B>]),
     Render(RenderPass<'a, B>),
@@ -731,6 +761,7 @@ pub enum Pass<'a, B: GraphicsBackend + ?Sized> {
     /// The ambient stand-in (`VICTORY_AMBIENT`): one kernel replaces `light`'s texels with one
     /// constant shade (R9G9B9E5 words, written through its 32-bit integer view).
     Ambient(AmbientPass<'a, B>),
+    ClearUav(ClearUav<'a, B>),
 }
 
 /// The ambient stand-in's pass after the title's resolve program.
@@ -810,6 +841,11 @@ impl<'a, B: GraphicsBackend + ?Sized> PassSubmission<'a, B> {
                         for b in src.into_iter().chain(dst) {
                             add(b.0);
                         }
+                    }
+                }
+                Pass::ClearUav(clear) => {
+                    if let ClearUavTarget::Buffer { dst, .. } = &clear.target {
+                        add(dst.0);
                     }
                 }
                 Pass::ClearColorRects { .. } | Pass::Ambient(_) => {}
