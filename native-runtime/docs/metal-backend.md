@@ -1544,3 +1544,53 @@ The fault itself is not attributed to reuse. A reused view is the object the old
 from the same parent texture or `Buffer`. The host hands out a `Buffer` (pool, wrap of title pages, page range
 over holes) only while it holds it as current, so every heap entry names the same memory as on the old path.
 The kept views only lengthen the life of view objects, inside their parent. World runs fault on `main` too.
+
+### A depth view's words are not a render-target view's words (29 November, fifth pass)
+
+Every pass that binds a depth view of the world's depth buffer, and every shadow-cascade pass binding one slice of
+its array, was refused as a whole: 718 draws in four traced world frames, 213 a frame, `a draw of a pass whose render
+targets the host cannot make`. The views were read in the wrong places:
+
+```
+D3D12_RENDER_TARGET_VIEW_DESC : format, view dimension, union(mip, first slice, count)        24 bytes
+D3D12_DEPTH_STENCIL_VIEW_DESC : format, view dimension, FLAGS, union(mip, first slice, count) 24 bytes
+```
+
+A depth view description carries the view's flags word between the dimension and the union, so its mip is the fourth
+word and not the third. Read as mips, the flags of the read-only depth views the lighting passes bind
+(`D3D12_DSV_FLAG_READ_ONLY_DEPTH` 1, both bits 3) named mip 1 and mip 3 of a one-mip texture, and the array forms
+demanded a *slice count* of 1 in the word that is the *first slice*, so slice 0 of every three-layer cascade array —
+the sun's first cascade included — named nothing.
+
+`descriptor.rs`'s `native_dsv_range` (a clear's mip and layer range) and `native_dsv_subresource` (the attachment's
+mip and layer) now read `[format, view dimension, flags, mip, first slice, slice count]`, skip the flags, and no longer
+require a slice count of exactly 1 to select a slice. Everything else is unchanged: a multisampled depth texture still
+has no single-sampled view to attach, and a mip or slice past the texture is still refused rather than widened.
+
+`VICTORY_NO_DEPTH_VIEW_FIX=1` restores the old reading (the mip third, the flags taken for it, array views demanding a
+count of 1) so one build can be run both ways; it is read once, and `0` or empty leaves the fix on. Diagnostics:
+`VICTORY_TRACE_TARGETS=1` now labels a depth attachment's words `view_flags`, `mip`, `slice`, `slices`, prints the
+texture's `samples`, tells apart two views of one texture that differ only in their slice (they used to collapse into
+one line), and, once per distinct view a pass binds that the host cannot make, warns `a target view the host cannot
+make` with the words, size, layers, mips, samples and why.
+
+Tests: `descriptor::tests::a_read_only_depth_view_keeps_its_mip` (the flags 1 and 3 over mip 0 of a one-mip texture,
+and flags with a real mip over two) and `descriptor::tests::a_depth_view_selects_its_own_slice_and_clear_range` (first
+slice 0 and slice 2 of a three-layer array, a whole-array clear, mip 1, and the refusals that must stay: a slice past
+the layers, a mip past the chain, a multisampled texture). Both fail with `VICTORY_NO_DEPTH_VIEW_FIX=1` and on the tree
+before this change; `native::tests::texture_tests::a_depth_array_slice_is_one_layer_and_clears_alone` and
+`list::tests::native_dsv_clear_rejects_rectangles_and_unrepresented_views` encoded the old word positions and are
+brought to the new ones.
+
+**Read-only depth, and the same texture sampled.** Nothing on the Metal side needs to change for
+`D3D12_DSV_FLAG_READ_ONLY_DEPTH`: D3D12's read-only flags only relax its own hazard rule (a resource may be a
+read-only DSV and an SRV in one pass) and have no Metal equivalent. What makes the pair legal on Metal is already
+there: a title texture is created with `MTLTextureUsage::ShaderRead` always and `RenderTarget` when it is a render
+target or a depth texture (`gfx.rs`, the texture description), the depth attachment is always
+`MTLLoadAction::Load`/`Clear` with `MTLStoreAction::Store` (`gfx.rs`, `encode_render`), and whether the pass writes
+depth comes from the title's own pipeline state (`finish_render`'s `setDepthWriteEnabled`), which D3D12 does not let
+it set on a read-only DSV. A one-layer view of the depth array is attached, while the shader's SRV of the same
+texture still samples the resource's own texture — the pass reads what the previous one wrote, and no copy of the
+title's stale memory is made for it.
+
+**Follow-up check on `43b5cf0`:** Earlier 300 s Series S A/B runs on `f3a082d` (with per-pipeline archives warm so cold compiles did not dominate) dropped `a draw of a pass whose render targets the host cannot make` from 34,038–60,409 residual non-pipeline drops across the final 64-frame window (`VICTORY_NO_DEPTH_VIEW_FIX=1`: three runs) to `0` (`91–178` residual non-pipeline drops with the fix on: three runs + trace). As a follow-up after this rebase onto `43b5cf0`, verify that `a draw of a pass whose render targets the host cannot make` remains absent, record the recovered draw count, and confirm with `VICTORY_TRACE_TARGETS=1` that `depth attachment` lines report expected `view_flags`, `mip`, `slice`, `slices` without `a target view the host cannot make` warnings.

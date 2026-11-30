@@ -2055,7 +2055,19 @@ impl<B: PresentBackend> Title<B> {
                 t.info.layout.desc.samples,
             )
         };
-        let (mip, slice) = subresource?;
+        let Some((mip, slice)) = subresource else {
+            // The pass that binds this view is refused as a whole; `VICTORY_TRACE_TARGETS=1`
+            // says which view and why, once per distinct one.
+            let why = if t.info.layout.desc.samples != 1 {
+                "a view of a multisampled texture"
+            } else if depth_view {
+                "a depth view of a dimension, mip or slice the texture does not have"
+            } else {
+                "a color view of a dimension, mip or slice the texture does not have"
+            };
+            crate::native::glue::trace_no_target(record, &t.info, why);
+            return None;
+        };
         self.target_view_at(record, mip, slice)
     }
 
