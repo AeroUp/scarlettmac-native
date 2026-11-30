@@ -17,6 +17,9 @@ pub mod disk;
 pub mod frametime;
 #[cfg(target_os = "macos")]
 pub mod gfx;
+/// `VICTORY_TRACE_GPU_TIME`: GPU time by shader, every 64 presents (macOS only).
+#[cfg(target_os = "macos")]
+pub mod gputime;
 #[cfg(target_os = "macos")]
 pub mod mem;
 #[cfg(target_os = "macos")]

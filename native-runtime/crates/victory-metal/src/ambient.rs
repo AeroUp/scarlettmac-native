@@ -105,6 +105,14 @@ impl Metal {
         if crate::frametime::passes() {
             crate::frametime::pass(format!("ambient {width}x{height}"));
         }
+        self.gpu_encoder(|| {
+            vec![crate::gputime::Item {
+                name: "ambient".into(),
+                kind: crate::gputime::Kind::Compute,
+                count: 1,
+                weight: Some(1.0),
+            }]
+        });
         e.setComputePipelineState(&pipeline);
         // SAFETY: slot 0 takes the light image and buffer 0 the six constant words (24 bytes);
         // Metal copies the bytes before the call returns.
