@@ -1284,3 +1284,82 @@ fn a_mask_joined_with_data_at_an_exec_skip_with_an_early_exit_is_what_the_wave_l
         assert!(!l.wave_read_lane_calls.is_empty(), "wave64 {wave64}");
     }
 }
+
+/// A mask the console spills to a VGPR lane (`v_writelane_b32`) and reads back
+/// (`v_readlane_b32`) is the mask it spilled, so where a join of masks is numbered edge by edge
+/// its number is the spilled mask's. Here the register joins the read-back with another mask,
+/// then a mask changed on some lanes, and after a uniform branch that may overwrite it with data
+/// it is read as data. The read-back is a vector instruction: refused as "a lane mask holding
+/// lanes elsewhere read as data: not written by a scalar ALU instruction" before.
+#[test]
+fn a_spilled_mask_read_back_into_a_join_is_numbered_as_the_spilled_mask() {
+    const BODY: &[u32] = &[
+        0x7D82_0085, // v_cmp_lt_u32_e32 vcc_lo, 5, v0
+        0xBE8C_036A, // s_mov_b32 s12, vcc_lo
+        0xD761_0005,
+        0x0001_000C, // v_writelane_b32 v5, s12, 0 (the spill)
+        0x7D84_0083, // v_cmp_eq_u32_e32 vcc_lo, 3, v0
+        0xBE82_036A, // s_mov_b32 s2, vcc_lo
+        0x7D88_0087, // v_cmp_gt_u32_e32 vcc_lo, 7, v0
+        0xBF87_0002, // s_cbranch_vccnz L1 (some lane: both edges carry lanes)
+        0xD760_0002,
+        0x0001_0105, // v_readlane_b32 s2, v5, 0 (the read-back)
+        0x7D88_0089, // L1: v_cmp_gt_u32_e32 vcc_lo, 9, v0
+        0xBF87_0001, // s_cbranch_vccnz L2
+        0x8902_6A02, // s_xor_b32 s2, s2, vcc_lo
+        0xF490_0180,
+        0x0000_0000, // L2: s_memtime s[6:7] (the same in every lane)
+        0xBF06_8006, // s_cmp_eq_u32 s6, 0
+        0xBF87_0003, // s_cbranch_scc1 L3 (a uniform branch)
+        0xBE82_03FF,
+        0x0000_1234, // s_mov_b32 s2, 0x1234 (data)
+        0xBF82_0001, // s_branch L4
+        0xBF80_0000, // L3: s_nop 0 (s2 keeps the mask join)
+        0xBE88_0F02, // L4: s_bcnt1_i32_b32 s8, s2 (the join read as data)
+        0x7E02_0208, // v_mov_b32 v1, s8
+    ];
+    let r = lowered32(BODY, 32);
+    assert!(r.is_ok(), "{:?}", r.err());
+}
+
+/// The same read-back in a wave64 program, a pair of dwords from two lanes, is not numbered:
+/// it stays refused, saying so.
+#[test]
+fn a_spilled_wave64_mask_read_back_into_a_join_stays_refused() {
+    const BODY: &[u32] = &[
+        0x7D82_0085, // v_cmp_lt_u32_e32 vcc, 5, v0
+        0xBE8C_046A, // s_mov_b64 s[12:13], vcc
+        0xD761_0005,
+        0x0001_000C, // v_writelane_b32 v5, s12, 0
+        0xD761_0005,
+        0x0001_020D, // v_writelane_b32 v5, s13, 1
+        0x7D84_0083, // v_cmp_eq_u32_e32 vcc, 3, v0
+        0xBE82_046A, // s_mov_b64 s[2:3], vcc
+        0x7D88_0087, // v_cmp_gt_u32_e32 vcc, 7, v0
+        0xBF87_0004, // s_cbranch_vccnz L1
+        0xD760_0002,
+        0x0001_0105, // v_readlane_b32 s2, v5, 0
+        0xD760_0003,
+        0x0001_0305, // v_readlane_b32 s3, v5, 1
+        0x7D88_0089, // L1: v_cmp_gt_u32_e32 vcc, 9, v0
+        0xBF87_0001, // s_cbranch_vccnz L2
+        0x8982_6A02, // s_xor_b64 s[2:3], s[2:3], vcc
+        0xF490_0180,
+        0x0000_0000, // L2: s_memtime s[6:7]
+        0xBF06_8006, // s_cmp_eq_u32 s6, 0
+        0xBF87_0003, // s_cbranch_scc1 L3
+        0xBE82_03FF,
+        0x0000_1234, // s_mov_b32 s2, 0x1234
+        0xBF82_0001, // s_branch L4
+        0xBF80_0000, // L3: s_nop 0
+        0xBE88_1002, // L4: s_bcnt1_i32_b64 s8, s[2:3]
+        0x7E02_0208, // v_mov_b32 v1, s8
+    ];
+    let r = lowered(BODY, 64, false).err();
+    let why = "a lane mask holding lanes elsewhere read as data: read back from a VGPR lane in \
+               a wave64 program, on host lanes, or not a mask where it was spilled";
+    assert!(
+        matches!(r, Some(crate::ShaderError::Unsupported { what, .. }) if what == why),
+        "{r:?}"
+    );
+}

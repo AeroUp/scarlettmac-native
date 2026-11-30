@@ -4239,6 +4239,25 @@ impl<'a> Lower<'a> {
         }
         let &b = self.def_block.get(&lo).ok_or(INPUT)?;
         let inst = self.def_inst(lo).ok_or(INPUT)?;
+        // A mask the console spilled to a VGPR lane with `v_writelane_b32` and read back with
+        // `v_readlane_b32` of that lane (the structure's `restored`): the register holds what
+        // the spilled one held, on every path, so its number is the spilled mask's number. Only
+        // in a 32-lane program on console lanes, where a mask is one dword and one lane brings
+        // it back; a wave64 pair read back from two lanes, host lanes, and a read-back of what
+        // is no tracked mask stay refused.
+        if let Some(&from) = self.x.st.restored.get(&lo) {
+            const SPILL: Why = "a lane mask holding lanes elsewhere read as data: read back from \
+                                a VGPR lane in a wave64 program, on host lanes, or not a mask \
+                                where it was spilled";
+            if self.x.native.wave64
+                || self.mask_data != MaskData::Console
+                || from == lo
+                || !self.x.st.masks.contains_key(&from)
+            {
+                return Err(SPILL);
+            }
+            return Ok((self.mask_dword(from)?, self.s.m.i32(0)));
+        }
         let Fields::Sop {
             dst: Some(Operand::Scalar { code, .. }),
             src,
