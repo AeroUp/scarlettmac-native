@@ -95,6 +95,10 @@ pub fn format(dxgi: u32) -> Option<Format> {
         40 => Format::D32Float,
         // D32_FLOAT_S8X24_UINT (19, 20) and the console's variant (44, 45).
         19 | 20 | 44 | 45 => Format::D32FloatS8,
+        // The stencil-plane shader views X32_TYPELESS_G8X24_UINT (22, and console 120
+        // `X16_TYPELESS_G8_UINT` via `pc_format`) and X24_TYPELESS_G8_UINT (47): views of the
+        // host's D32FloatS8 texture, never textures of their own (`TextureInfo::desc`).
+        22 | 47 => Format::X32Stencil8,
         71 => Format::Bc1,
         74 => Format::Bc2,
         77 => Format::Bc3,
@@ -512,6 +516,18 @@ mod tests {
             assert_eq!(super::format(dxgi), Some(Format::R32Float), "DXGI {dxgi}");
         }
         assert_eq!(super::format(44), Some(Format::D32FloatS8));
+    }
+
+    /// The stencil-plane shader views (22, 47 and the console's 120, the stencil of its
+    /// `D16_UNORM_S8_UINT`) are stencil views of the host's depth and stencil texture; they gave
+    /// no format before, so the view showed the depth plane and read 0 for the stencil.
+    #[test]
+    fn stencil_shader_view_formats_decode_to_the_stencil_plane() {
+        use victory_backend::resources::Format;
+        for dxgi in [22, 47, 120] {
+            assert_eq!(super::format(dxgi), Some(Format::X32Stencil8), "DXGI {dxgi}");
+        }
+        assert!(Format::X32Stencil8.is_integer() && !Format::X32Stencil8.is_depth());
     }
 
     #[test]

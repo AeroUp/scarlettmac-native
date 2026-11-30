@@ -26,8 +26,8 @@ const S_WAITCNT_LGKM: u32 = 0xBF8C_C07F;
 /// Pool offset of `dst`, at `VA_A + 0x4_0000`.
 const DST: usize = 0x6_0000;
 
-/// What the fast path refuses `words` for (five user SGPRs, two wave64 waves a group, which
-/// lockstep does not take).
+/// What the translation refuses `words` for (five user SGPRs, two wave64 waves a group, which
+/// lockstep takes only after a cross-lane operation between host waves in divergent code).
 fn refusal(words: &[u32]) -> Option<String> {
     try_translate_wave(words, 5, 0, 128, true, shaders::options()).err().map(|e| e.to_string())
 }
@@ -1344,15 +1344,20 @@ fn a_mask_swapped_into_a_pair_by_64_bit_xors_in_a_32_lane_wave_is_that_mask_at_a
     let mut w = swapped_mask(0x8988_0008).to_vec(); // s_xor_b64 s[8:9], s[8:9], s[0:1]
     w.push(S_ENDPGM);
     assert_eq!(refusal32(&w), None);
-    // Look-alike: a third XOR with another pair is no swap; `s8` is the mask XORed with data.
+    // Look-alike: a third XOR with `s[2:3]` instead of `s[0:1]`. `s8` started as a copy of `s2`
+    // and `s[2:3]` is never written, so `s8 = (s2 ^ mask) ^ s2` is the mask again. Since the
+    // EXEC-skip join takes the arm's value (the console wave runs the arm), it translates and
+    // must give the same lanes as the swap.
     let mut other = swapped_mask(0x8988_0208).to_vec(); // s_xor_b64 s[8:9], s[8:9], s[2:3]
     other.push(S_ENDPGM);
-    let why = refusal32(&other);
-    assert!(why.as_ref().is_some_and(|r| r.contains("at a join of several edges")), "{why:?}");
+    assert_eq!(refusal32(&other), None);
     let got = run32(&w, 0);
     if got.is_empty() {
         return;
     }
+    assert_eq!(got[..10], [1; 10]);
+    assert_eq!(got[10..], [0; 22]);
+    let got = run32(&other, 0);
     assert_eq!(got[..10], [1; 10]);
     assert_eq!(got[10..], [0; 22]);
 }
@@ -1615,9 +1620,13 @@ fn wave64_lane63_writelane_and_salu_or_reductions_run_on_the_gpu() {
             0x88FE_107E, // s_or_b64 exec, exec, s[16:17]
             S_ENDPGM,
         ]);
+        // The fast path refuses it; lockstep, which now also takes groups of several waves for
+        // this refusal, does not for a dispatch of thread counts, where the refusal shows.
+        let counts = victory_shader::emit::Options { thread_counts: true, ..shaders::options() };
+        let fast = try_translate_wave(&lockstep_words, 5, 0, 128, true, counts).err();
         assert!(
-            refusal(&lockstep_words).is_some(),
-            "readlane behind EXEC branch must refuse emit_fast"
+            fast.as_ref().is_some_and(|e| e.to_string().contains("between host waves in divergent code")),
+            "readlane behind EXEC branch must refuse emit_fast: {fast:?}"
         );
         assert_eq!(&run_io(&lockstep_words, 0, 64, 0), fast_out);
     }

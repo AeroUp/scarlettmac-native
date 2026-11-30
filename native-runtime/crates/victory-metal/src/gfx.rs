@@ -335,7 +335,40 @@ fn pixel_format(f: Format) -> MTLPixelFormat {
         Format::R16Snorm => MTLPixelFormat::R16Snorm,
         Format::R8Snorm => MTLPixelFormat::R8Snorm,
         Format::Rgb10a2Uint => MTLPixelFormat::RGB10A2Uint,
+        Format::X32Stencil8 => MTLPixelFormat::X32_Stencil8,
     }
+}
+
+/// How a view of `source` shows `view`'s stencil, when it is a stencil view: the pixel format and
+/// channel swizzle it is made with, and the format it answers to. A stencil-plane view of a depth
+/// and stencil texture (`X32Stencil8`, or `R8Uint`, D3D's `R8_UINT` view of the stencil plane) is
+/// Metal's `X32_Stencil8` view of it, and a stencil view of an `R8Uint` texture (a stencil twin)
+/// is that texture; either reads the stencil as an unsigned integer in red. D3D reads the
+/// `*_G8*_UINT` formats' stencil in green, so an `X32Stencil8` view moves it there with a swizzle:
+/// (0, stencil, 0, 1). Guess: the console's stencil views read 0 and 1 in the other channels too,
+/// as D3D12 drivers return them; the title's programs seen read green alone.
+fn stencil_view(source: MTLPixelFormat, view: Format) -> Option<(MTLPixelFormat, MTLTextureSwizzleChannels)> {
+    let format = match (source, view) {
+        (MTLPixelFormat::Depth32Float_Stencil8, Format::X32Stencil8 | Format::R8Uint) => MTLPixelFormat::X32_Stencil8,
+        (MTLPixelFormat::R8Uint, Format::X32Stencil8) => MTLPixelFormat::R8Uint,
+        _ => return None,
+    };
+    let swizzle = if view == Format::X32Stencil8 {
+        MTLTextureSwizzleChannels {
+            red: MTLTextureSwizzle::Zero,
+            green: MTLTextureSwizzle::Red,
+            blue: MTLTextureSwizzle::Zero,
+            alpha: MTLTextureSwizzle::One,
+        }
+    } else {
+        MTLTextureSwizzleChannels {
+            red: MTLTextureSwizzle::Red,
+            green: MTLTextureSwizzle::Green,
+            blue: MTLTextureSwizzle::Blue,
+            alpha: MTLTextureSwizzle::Alpha,
+        }
+    };
+    Some((format, swizzle))
 }
 
 /// Whether a texture of `from` may be viewed as `to`: uncompressed formats of one texel size, or
@@ -1278,15 +1311,16 @@ impl ResourceBackend for Metal {
         // over a depth buffer): it keeps its own, and shaders read it as the
         // float it holds.
         let source = t.tex.pixelFormat();
-        let format = if is_depth(source) {
-            source
-        } else {
-            pixel_format(v.format)
+        let stencil = stencil_view(source, v.format);
+        let format = match stencil {
+            Some((f, _)) => f,
+            None if is_depth(source) => source,
+            None => pixel_format(v.format),
         };
-        let title_format = if is_depth(source) { t.format } else { v.format };
+        let title_format = if is_depth(source) && stencil.is_none() { t.format } else { v.format };
         // Metal asserts on a format it cannot cast the texture to, too: a title view left in a
         // heap over a resource object the title has since made anew, with another format.
-        if format != source && !castable(t.format, v.format) {
+        if stencil.is_none() && format != source && !castable(t.format, v.format) {
             return Err(format!("a {:?} view of a {:?} texture", v.format, t.format));
         }
         // Metal asserts (it does not return nil) on a range past the texture, which a
@@ -1310,8 +1344,12 @@ impl ResourceBackend for Metal {
         };
         // SAFETY: the ranges are inside the texture.
         let tex = unsafe {
-            t.tex
-                .newTextureViewWithPixelFormat_textureType_levels_slices(format, ty, levels, layers)
+            match stencil {
+                Some((_, swizzle)) => t.tex.newTextureViewWithPixelFormat_textureType_levels_slices_swizzle(
+                    format, ty, levels, layers, swizzle,
+                ),
+                None => t.tex.newTextureViewWithPixelFormat_textureType_levels_slices(format, ty, levels, layers),
+            }
         }
         .ok_or("newTextureView refused (format not view-compatible)")?;
         Ok(Texture {
@@ -1513,7 +1551,11 @@ impl GraphicsBackend for Metal {
 
 
     fn submit_passes(&self, queue: &Queue, work: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
-        let result = self.encode_submission(queue, work);
+        // Metal hands out command buffers, encoders and descriptors autoreleased. The title's
+        // threads have no pool that is ever drained, so without this each submission's command
+        // buffers and encoders (and the labels they hold) stayed alive for the rest of the run.
+        // What the host keeps is held by `Retained` and outlives the pool.
+        let result = objc2::rc::autoreleasepool(|_| self.encode_submission(queue, work));
         // A submission that never committed still owes its fence signals: nothing else raises
         // them, and a title thread waiting on one (SetEventOnCompletion, a queue wait, a poll of
         // the value) would wait for good -- which is the title's watchdog ending the run.
@@ -1544,9 +1586,13 @@ impl Metal {
         }
         if self.trace_fails {
             report_in_flight();
-            self.trace_enc.borrow_mut().clear();
             self.trace_args.borrow_mut().clear();
         }
+        // Each submission names only its own encoders. This was cleared only with
+        // `VICTORY_TRACE_GPU_FAILS`, so with `VICTORY_TRACE_RT` alone the names piled up.
+        self.trace_enc.borrow_mut().clear();
+        // `VICTORY_TRACE_GPU_TIME`: what a submission that returned before its commit encoded goes.
+        self.gpu_work.borrow_mut().clear();
         let mut cb = self.new_command_buffer(queue).map_err(SubmitFailure::uncommitted)?;
         // `VICTORY_METAL_RESIDENCY_SETS=cb`: the title memory this command buffer's encoders name,
         // and nothing else, is what it asks Metal to keep reachable. A blit cannot name its own
@@ -1663,13 +1709,32 @@ impl Metal {
                 let piece = ((n + 1) / per) as u64;
                 cb.encodeSignalEvent_value(ProtocolObject::from_ref(&**event), piece);
                 let owed = Owed::of(vec![(event.clone(), piece)], &work.passes[first..=n], 0);
-                // The trace names what this piece holds, not the whole submission.
+                // The trace names what this piece holds, not the whole submission. The names are
+                // read once, before either use: the failure trace used to take them, which left
+                // the commit line (`VICTORY_TRACE_COMMITS`) and the frame line's label empty for
+                // every piece.
+                let enc = if self.trace_fails {
+                    self.trace_enc.borrow().join(" | ")
+                } else {
+                    String::new()
+                };
                 let tinfo = self.trace_fails.then(|| {
-                    let enc = std::mem::take(&mut *self.trace_enc.borrow_mut()).join(" | ");
-                    (format!("{label} piece {piece} | {enc}"), std::mem::take(&mut *self.trace_args.borrow_mut()))
+                    (
+                        format!("{label} piece {piece} | {enc}"),
+                        std::mem::take(&mut *self.trace_args.borrow_mut()),
+                    )
                 });
-                let enc = if self.trace_fails { self.trace_enc.borrow().join(" | ") } else { String::new() };
-                self.commit_piece(queue, &cb, owed, piece, tinfo, frame_commit(tracing, &encode_start, &enc));
+                self.commit_piece(
+                    queue,
+                    &cb,
+                    owed,
+                    piece,
+                    tinfo,
+                    frame_commit(tracing, &encode_start, &enc),
+                );
+                // The next piece lists only its own encoders (`commit_piece` takes these only
+                // when commits are traced).
+                self.trace_enc.borrow_mut().clear();
                 first = n + 1;
                 cb = match self.next_piece(queue, work.waits, &mut attached_heaps, Some((&**event, piece))) {
                     Ok(cb) => {
@@ -1729,6 +1794,7 @@ impl Metal {
             format!("{} passes", work.passes.len())
         };
         let frame = frame_commit(tracing, &encode_start, &enc);
+        let gpu_work = self.take_gpu_work();
         let failed = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             // The command buffer's residency set must outlive it: this block does, and drops it
@@ -1742,6 +1808,9 @@ impl Metal {
             GPU_NANOS.fetch_add((gpu * 1e9) as u64, std::sync::atomic::Ordering::Relaxed);
             GPU_BUFFERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             trace_done(serial, done);
+            if let Some(work) = &gpu_work {
+                crate::gputime::completed(done.GPUStartTime(), done.GPUEndTime(), work);
+            }
             if let Some(frame) = &frame {
                 frame.done(serial, queue_id, gpu);
             }
@@ -1850,6 +1919,8 @@ impl Metal {
         frame: Option<FrameCommit>,
     ) {
         let owed = std::sync::Arc::new(owed);
+        // `VICTORY_TRACE_GPU_TIME`: this piece's pipelines, so the next piece lists only its own.
+        let gpu_work = self.take_gpu_work();
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
         // Tests: a piece the GPU drops, as one it fails (its passes and its event signal not run).
@@ -1883,6 +1954,9 @@ impl Metal {
             GPU_NANOS.fetch_add((gpu * 1e9) as u64, std::sync::atomic::Ordering::Relaxed);
             GPU_BUFFERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             trace_done(serial, done);
+            if let Some(work) = &gpu_work {
+                crate::gputime::completed(done.GPUStartTime(), done.GPUEndTime(), work);
+            }
             if let Some(frame) = &frame {
                 frame.done(serial, queue_id, gpu);
             }
@@ -2556,6 +2630,10 @@ static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 std::thread_local! {
     /// Tests: the piece of this thread's split submissions that the GPU drops, as one it fails.
     static DROP_PIECE: Cell<Option<u64>> = const { Cell::new(None) };
+    /// Tests: what each commit line of this thread would say after its serial and queue.
+    static COMMITTED_LABELS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// Tests: the pipelines `VICTORY_TRACE_GPU_TIME` would get for each command buffer committed.
+    static COMMITTED_WORK: RefCell<Vec<Vec<crate::gputime::Encoder>>> = const { RefCell::new(Vec::new()) };
 }
 /// Tracing: command buffers committed and not yet completed, by serial: when, and what they carry.
 static IN_FLIGHT: std::sync::Mutex<std::collections::BTreeMap<u64, (std::time::Instant, String)>> =
@@ -2737,16 +2815,40 @@ impl Metal {
     fn cap_label(&self, s: String) -> Retained<objc2_foundation::NSString> {
         let capped = cap_label_str(s.clone());
         let n = objc2_foundation::NSString::from_str(&capped);
-        self.trace_enc.borrow_mut().push(if commits_traced() { s } else { capped });
+        // Kept only for a trace that reads them. Kept always, they were never cleared unless
+        // `VICTORY_TRACE_GPU_FAILS` was on: every encoder's label of the run stayed in memory.
+        // Tests read them too (`COMMITTED_LABELS`).
+        if self.trace_fails || rt_tracing() || commits_traced() || cfg!(test) {
+            self.trace_enc.borrow_mut().push(if commits_traced() { s } else { capped });
+        }
         n
     }
 
     /// The commit line of [`commits_traced`]: this command buffer's encoders, which are then
     /// forgotten so the next piece lists only its own.
     fn trace_commit(&self, serial: u64, queue_id: usize, what: &str) {
+        #[cfg(test)]
+        COMMITTED_LABELS.with(|l| l.borrow_mut().push(format!("{what} | {}", self.trace_enc.borrow().join(" | "))));
         if commits_traced() {
             let enc = std::mem::take(&mut *self.trace_enc.borrow_mut()).join(" | ");
             tracing::warn!("cb commit #{serial} q{queue_id:x} t={:.3} {what} | {enc}", crate::metal::since_start());
+        }
+    }
+
+    /// `VICTORY_TRACE_GPU_TIME`: the pipelines of the command buffer about to commit.
+    fn take_gpu_work(&self) -> Option<Vec<crate::gputime::Encoder>> {
+        // Off, nothing was recorded and this takes an empty list.
+        let work = std::mem::take(&mut *self.gpu_work.borrow_mut());
+        // Tests see every command buffer's pipelines, with or without the switch.
+        #[cfg(test)]
+        COMMITTED_WORK.with(|w| w.borrow_mut().push(work.clone()));
+        crate::gputime::enabled().then_some(work)
+    }
+
+    /// `VICTORY_TRACE_GPU_TIME`: an encoder's pipelines, for the command buffer's GPU time.
+    pub(crate) fn gpu_encoder(&self, items: impl FnOnce() -> crate::gputime::Encoder) {
+        if crate::gputime::enabled() || cfg!(test) {
+            self.gpu_work.borrow_mut().push(items());
         }
     }
 
@@ -2957,6 +3059,7 @@ impl Metal {
                     ) else {
                         continue;
                     };
+                    let (tex, option, mip0, slice0) = plane_rows(dst);
                     // SAFETY: buffer bounds, pitches, alignments, and texture region are validated above.
                     unsafe {
                         e.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
@@ -2965,11 +3068,11 @@ impl Metal {
                             *row_pitch,
                             slice_bytes,
                             size(*sz),
-                            &dst.tex,
-                            *dst_slice,
-                            *dst_mip,
+                            &tex,
+                            slice0 + *dst_slice,
+                            mip0 + *dst_mip,
                             origin(*dst_origin),
-                            depth_plane(dst),
+                            option,
                         )
                     };
                 }
@@ -2998,19 +3101,20 @@ impl Metal {
                     ) else {
                         continue;
                     };
+                    let (tex, option, mip0, slice0) = plane_rows(src);
                     // SAFETY: buffer bounds, pitches, alignments, and texture region are validated above.
                     unsafe {
                         e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
-                            &src.tex,
-                            *src_slice,
-                            *src_mip,
+                            &tex,
+                            slice0 + *src_slice,
+                            mip0 + *src_mip,
                             origin(*src_origin),
                             size(*sz),
                             &dst.0.buf,
                             dst_off,
                             *row_pitch,
                             slice_bytes,
-                            depth_plane(src),
+                            option,
                         )
                     };
                 }
@@ -3024,11 +3128,33 @@ impl Metal {
             // Always labelled: a command buffer the GPU fails or hangs on names its encoders, and
             // an encoder's label has to exist when it is made (see `name_render_pipeline`).
             let fills = ops.iter().filter(|o| matches!(o, BlitOp::Fill { .. })).count();
+            self.gpu_encoder(|| {
+                vec![crate::gputime::Item {
+                    name: "blit".into(),
+                    kind: crate::gputime::Kind::Blit,
+                    count: ops.len() as u32,
+                    weight: Some(1.0),
+                }]
+            });
             e.setLabel(Some(&self.cap_label(format!("blit: {} ops ({fills} fills)", ops.len()))));
         }
         e.endEncoding();
         Ok(())
     }
+}
+
+/// What a copy between `t` and buffer rows goes through: the texture, the blit option and the
+/// offsets of `t`'s levels and slices in it. A depth and stencil texture's rows are its depth
+/// plane; a stencil view's (`X32_Stencil8`, [`stencil_view`]) are the stencil plane of the depth
+/// and stencil texture it views, a byte a texel.
+fn plane_rows(t: &Texture) -> (Retained<ProtocolObject<dyn MTLTexture>>, MTLBlitOption, usize, usize) {
+    if t.tex.pixelFormat() == MTLPixelFormat::X32_Stencil8
+        && let Some(parent) = t.tex.parentTexture()
+    {
+        return (parent, MTLBlitOption::StencilFromDepthStencil, t.tex.parentRelativeLevel(), t.tex.parentRelativeSlice());
+    }
+    let option = if t.format == Format::D32FloatS8 { MTLBlitOption::DepthFromDepthStencil } else { MTLBlitOption::None };
+    (t.tex.clone(), option, 0, 0)
 }
 
 /// The blit option a copy between `t` and buffer rows takes: a depth and stencil texture's rows
@@ -3451,6 +3577,22 @@ impl Metal {
                     None => l.push_str(&format!(" {}x{}x{}; ", d.groups[0], d.groups[1], d.groups[2])),
                 }
             }
+            // Each dispatch weighs its thread groups; an indirect one's are not known here.
+            self.gpu_encoder(|| {
+                dispatches
+                    .iter()
+                    .filter(|d| runs(d))
+                    .map(|d| {
+                        let k = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
+                        crate::gputime::Item {
+                            name: names.get(&k).cloned().unwrap_or_else(|| format!("{k:#x}")),
+                            kind: crate::gputime::Kind::Compute,
+                            count: 1,
+                            weight: d.indirect.is_none().then(|| d.groups.iter().product::<usize>() as f64),
+                        }
+                    })
+                    .collect()
+            });
             e.setLabel(Some(&self.cap_label(l)));
         }
         e.endEncoding();
@@ -4021,12 +4163,31 @@ impl Metal {
                 }
             }
             let mut l = format!("render: {} draws", rp.draws.len());
-            for (k, n) in seen {
+            for &(k, n) in &seen {
                 match names.get(&k) {
                     Some(name) => l.push_str(&format!("; {name} x{n}")),
                     None => l.push_str(&format!("; {k:#x} x{n}")),
                 }
             }
+            // Each pipeline weighs its draws; a pass with none (a clear) is a pass of its own.
+            self.gpu_encoder(|| {
+                if seen.is_empty() {
+                    return vec![crate::gputime::Item {
+                        name: "render pass, no draws".into(),
+                        kind: crate::gputime::Kind::Other,
+                        count: 1,
+                        weight: Some(1.0),
+                    }];
+                }
+                seen.iter()
+                    .map(|&(k, n)| crate::gputime::Item {
+                        name: names.get(&k).cloned().unwrap_or_else(|| format!("{k:#x}")),
+                        kind: crate::gputime::Kind::Draw,
+                        count: n as u32,
+                        weight: Some(n as f64),
+                    })
+                    .collect()
+            });
             drop(names);
             e.setLabel(Some(&self.cap_label(l)));
         }
@@ -4417,6 +4578,36 @@ mod owed_tests {
         m.submit_passes(&q, &PassSubmission { waits: &[], passes: &passes, signals: &[(&fence, 2)] }).unwrap();
         assert_eq!(m.command_buffers() - before, 1);
         assert!(m.wait(&fence, 2, 5000));
+    }
+
+    /// Every piece of a split submission names its own encoders in its commit line, and hands
+    /// `VICTORY_TRACE_GPU_TIME` its own pipelines.
+    #[test]
+    fn each_piece_of_a_split_submission_names_its_own_encoders() {
+        let m = Metal::new().unwrap().with_passes_per_buffer(1);
+        let region = Region::new(page_size(), None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        // SAFETY: inside the region; the GPU is idle.
+        let at = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
+        let q = m.create_queue().unwrap();
+        let fence = m.create_fence(0).unwrap();
+        // Pass n holds n + 1 fills, so each piece's label is its own.
+        let passes: Vec<_> = (0..3usize)
+            .map(|n| Pass::Blit((0..=n).map(|k| BlitOp::Fill { dst: (&buf, at(k * 8)), len: 8, value: 1 }).collect()))
+            .collect();
+        COMMITTED_LABELS.with(|l| l.borrow_mut().clear());
+        COMMITTED_WORK.with(|w| w.borrow_mut().clear());
+        m.submit_passes(&q, &PassSubmission { waits: &[], passes: &passes, signals: &[(&fence, 1)] }).unwrap();
+        assert!(m.wait(&fence, 1, 5000));
+        let labels = COMMITTED_LABELS.with(|l| l.borrow().clone());
+        assert_eq!(labels.len(), 3, "{labels:?}");
+        assert_eq!(labels[0], "piece 1 | blit: 1 ops (1 fills)");
+        assert_eq!(labels[1], "piece 2 | blit: 2 ops (2 fills)");
+        assert!(labels[2].ends_with("| blit: 3 ops (3 fills)"), "{labels:?}");
+        let work = COMMITTED_WORK.with(|w| w.borrow().clone());
+        let counts: Vec<Vec<u32>> = work.iter().map(|b| b.iter().flatten().map(|i| i.count).collect()).collect();
+        assert_eq!(counts, vec![vec![1], vec![2], vec![3]]);
+        assert!(work.iter().flatten().flatten().all(|i| i.kind == crate::gputime::Kind::Blit));
     }
 
     /// A piece of a split submission that the GPU fails (here one the test drops: its passes and

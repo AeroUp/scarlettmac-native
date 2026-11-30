@@ -261,6 +261,7 @@ pub(super) fn computed_subword_test_shader(op: u32, bounds: u32) -> super::HostS
         atomic_locks: false, bias_as_gradients: false, narrow_waves: false,
         wave32_host: false, zero_copy_memory: true, view_marks: false,
         rect_list: false, copy_params: [0; 32],
+        refuse_unknown_kept_lanes: false, pair_spin_probe: None,
     }).unwrap();
     super::HostShader {
         stage: HwStage::Cs, dxil: l.dxil, splits: l.splits, table_entries: l.table_entries,
@@ -350,6 +351,8 @@ fn lower_ps(
         view_marks: false,
         rect_list: false,
         copy_params: [0; 32],
+        refuse_unknown_kept_lanes: false,
+        pair_spin_probe: None,
     })
 }
 
@@ -396,6 +399,8 @@ fn lower_vs(
         view_marks: false,
         rect_list,
         copy_params: [0; 32],
+        refuse_unknown_kept_lanes: false,
+        pair_spin_probe: None,
     })
 }
 
@@ -1983,6 +1988,8 @@ fn store_cs(dwords: u8, setup: &[u32], store: [u32; 2]) -> Result<Lowered, Shade
         view_marks: false,
         rect_list: false,
         copy_params: [0; 32],
+        refuse_unknown_kept_lanes: false,
+        pair_spin_probe: None,
     })
 }
 
@@ -2399,6 +2406,8 @@ fn computed_descriptor_cs(computed: bool) -> Result<Lowered, ShaderError> {
         view_marks: false,
         rect_list: false,
         copy_params: [0; 32],
+        refuse_unknown_kept_lanes: false,
+        pair_spin_probe: None,
     })
 }
 
@@ -2491,6 +2500,8 @@ fn indexed_srv_cs(stride: u32) -> Result<Lowered, ShaderError> {
         view_marks: false,
         rect_list: false,
         copy_params: [0; 32],
+        refuse_unknown_kept_lanes: false,
+        pair_spin_probe: None,
     })
 }
 
@@ -2997,10 +3008,84 @@ fn a_lane_read_behind_an_exec_branch_translates_in_lockstep() {
 }
 
 #[test]
-fn divergent_readlane_in_a_two_wave_group_is_refused() {
-    // Only local IDs 0..40 enter the branch. They should all read 1035 from lane 35;
-    // the second console wave skips the branch and cannot join a group-wide barrier.
-    let err = emit_wave64_cs(LOCKSTEP_READLANE, 128, false).err();
+fn divergent_readlane_in_groups_of_several_waves_runs_in_lockstep() {
+    // Only local IDs 0..40 enter the branch, and read 1035 from lane 35; the other console waves
+    // skip it. The fast path refuses (no group barrier fits there); lockstep runs each console
+    // wave on its own, its two host waves syncing with each other alone.
+    for threads in [128, 256, 96, 1024] {
+        if let Err(e) = emit_wave64_cs(LOCKSTEP_READLANE, threads, false) {
+            panic!("{threads} threads: {e}");
+        }
+    }
+}
+
+/// [`LOCKSTEP_READLANE`] with the lane read in a scalar loop of four trips.
+const LOCKSTEP_READLANE_LOOP: &[u32] = &[
+    0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+    0x4A06_00FF,
+    0x0000_03E8, // v_add_nc_u32 v3, 1000, v0
+    0x7D88_00A8, // v_cmp_gt_u32 vcc, 40, v0
+    0xBE84_246A, // s_and_saveexec_b64 s[4:5], vcc
+    0xBF88_000D, // s_cbranch_execz 13
+    0xBE87_0384, // s_mov_b32 s7, 4
+    0xD760_0006,
+    0x0001_4703, // loop: v_readlane_b32 s6, v3, 35
+    0x7E04_0206, // v_mov_b32 v2, s6
+    0x4A06_0681, // v_add_nc_u32 v3, 1, v3
+    0x8087_8107, // s_sub_u32 s7, s7, 1
+    0xBF07_8007, // s_cmp_lg_u32 s7, 0
+    0xBF85_FFF9, // s_cbranch_scc1 loop
+    0xDC70_8000,
+    0x0002_0201, // global_store_dword v1, v2, s[2:3]
+    0x7E04_027F, // v_mov_b32 v2, exec_hi
+    0xDC70_8100,
+    0x0002_0201, // global_store_dword v1, v2, s[2:3] offset:256
+    0x88FE_047E, // s_or_b64 exec, exec, s[4:5]
+    0xBF81_0000, // s_endpgm
+];
+
+#[test]
+fn a_lane_read_in_a_loop_of_a_group_of_several_waves_is_refused() {
+    // Each trip of a loop would sync each console wave's halves twice (`pair_barrier`), polling a
+    // count: a loop of light or ray steps took seconds (#48). A group of one console wave keeps
+    // lockstep's group barriers.
+    for threads in [128, 256, 96] {
+        let err = emit_wave64_cs(LOCKSTEP_READLANE_LOOP, threads, false).err();
+        assert!(
+            matches!(err, Some(ShaderError::Unsupported { what: super::lower::PAIR_LOOP, .. })),
+            "{threads} threads: {err:?}",
+        );
+    }
+    if let Err(e) = emit_wave64_cs(LOCKSTEP_READLANE_LOOP, 64, false) {
+        panic!("one console wave: {e}");
+    }
+}
+
+#[test]
+fn divergent_readlane_in_a_two_wave_group_of_thread_counts_is_refused() {
+    // A dispatch of thread counts can launch a group short of threads, which a pair's barrier
+    // count would wait for: no lockstep there.
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 16,
+        layout: vec![root_const(0, 5)],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [128, 1, 1], float_mode: None }),
+        code: bytes_of(LOCKSTEP_READLANE),
+    };
+    let p = ir::build(&native.code, true, native.vgprs).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let mut empty = b"DXBC".to_vec();
+    empty.extend([0; 16]);
+    empty.extend([1, 0, 0, 0]);
+    empty.extend(32u32.to_le_bytes());
+    empty.extend(0u32.to_le_bytes());
+    let c = Container::parse(&empty).unwrap();
+    let options = Options { wave32_host: true, thread_counts: true, ..Options::default() };
+    let err = super::emit_with(&c, &native, &p, &st, &io, &res, options).err();
     assert!(
         matches!(err, Some(ShaderError::Unsupported { what: super::lower::DIVERGENT_EXCHANGE, .. })),
         "expected a divergent exchange refusal, got {err:?}",
@@ -3468,6 +3553,8 @@ fn lower_ms_wave(words: &[u32], threads: u32, wave64: bool) -> Result<Lowered, S
         view_marks: false,
         rect_list: false,
         copy_params: [0; 32],
+        refuse_unknown_kept_lanes: false,
+        pair_spin_probe: None,
     })
 }
 

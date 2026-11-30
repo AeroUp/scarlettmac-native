@@ -636,21 +636,6 @@ impl Waitable {
     fn try_take(&self) -> bool {
         self.wait(Some(Duration::ZERO))
     }
-
-    /// Undoes a take (a wait-all that could not take every object). A
-    /// manual-reset event was not changed by it, and setting it again is
-    /// a no-op.
-    fn give_back(&self) {
-        match self {
-            Waitable::Event(e) => e.set(),
-            Waitable::Semaphore(s) => {
-                s.release(1);
-            }
-            Waitable::Mutex(m) => {
-                m.release();
-            }
-        }
-    }
 }
 
 pub extern "system" fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32 {

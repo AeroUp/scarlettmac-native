@@ -395,11 +395,14 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
         zero_copy_memory: false,
         rect_list: false,
         copy_params: [0; 32],
+        // The D3D12 host reads the 0 too (`Lower::get`'s known gap).
+        refuse_unknown_kept_lanes: false,
         extra_params: 0,
         // `DispatchX` runs thread counts as group counts here (`list::dispatch_x`).
         thread_counts: false,
         // shortcut: this key has no options; integer targets are made on the native host only.
         integer_targets: 0,
+        pair_spin_probe: None,
     };
     let translate =
         |c: &[u8]| victory_shader::emit::translate_with(c, options).map_err(|e| e.to_string());

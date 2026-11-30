@@ -63,6 +63,8 @@ fn lowered(
         view_marks: false,
         rect_list: false,
         copy_params: [0; 32],
+        refuse_unknown_kept_lanes: false,
+        pair_spin_probe: None,
     })
 }
 
@@ -226,6 +228,8 @@ fn a_vertex_id_rect_list_export_makes_every_value_before_its_first_store() {
             view_marks: false,
             rect_list: true,
             copy_params: [0; 32],
+            refuse_unknown_kept_lanes: false,
+            pair_spin_probe: None,
         },
         true,
     )

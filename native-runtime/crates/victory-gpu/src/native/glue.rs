@@ -1173,6 +1173,9 @@ pub(crate) fn present(queue: This, planes: &[This]) {
     }
     super::hosttime::presented(present_started.elapsed());
     frame_line();
+    // `VICTORY_TRACE_GPU_TIME=1`: GPU time by shader, every 64 presents.
+    #[cfg(target_os = "macos")]
+    victory_metal::gputime::presented();
 }
 
 /// The last presented frame's size, read without waiting for the GPU (see
@@ -2758,6 +2761,12 @@ pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
 /// with its shader hashes, for any that covers the watched range (the candidate writers of a page
 /// whose bytes changed at a present).
 fn watch_dispatch(t: &MetalTitle, l: &MetalList) {
+    // `VICTORY_TRACE_TEX_SYNC`: what the dispatch may write in title memory.
+    if super::tex_sync_trace::enabled() {
+        for (addr, size) in t.host.table_uav_ranges(l.list.compute_args()) {
+            super::tex_sync_trace::gpu_wrote(addr, size);
+        }
+    }
     if !super::title_watch::enabled() {
         return;
     }

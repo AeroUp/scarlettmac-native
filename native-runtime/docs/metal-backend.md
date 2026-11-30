@@ -732,6 +732,86 @@ and raises fence values.
   scalar the host cannot make poisons its whole VGPR value, so a `v_readlane` of a *different* lane,
   whose value is known, refuses too. Per-lane values through the register's phis would let the
   descriptor dword be spilt and never read.
+- **A register joining a lane mask and data at an EXEC skip** (29 November; issues #5 and #11). The
+  199 kept programs refused as "a register joining a lane mask and data, read as data" were all
+  32-lane compute programs whose SGPR (often one of an 8-dword descriptor load's) holds a lane mask on
+  one edge of a join and data on the other, where the join follows an `s_cbranch_execz` over an arm:
+  the mask is a `v_cmp` (or an `s_andn2`/`s_or` of compares, or a mask join) copied into the register
+  by `s_mov_b32` in the arm or before the branch, the data an `s_load`/`s_buffer_load`, an `s_mul` of
+  loaded values, a constant or a `v_readlane`; the joined value is spilled (`v_writelane_b32`),
+  copied, swapped (`s_xor`), compared (`s_cmp_lg_i32`) or carried into later joins. On the console
+  the register is the wave's: the wave runs the arm whenever one of its lanes enters it, so after the
+  join every lane, the skipping ones too, holds what the arm left; only when no lane enters does it
+  hold what the skip brings. The per-lane join gave a skipping lane the skip's number, which a
+  `v_writelane` then spilled to the restoring lane. Now (`Lower::skip_join_edge`,
+  `Lower::wave_join_number`) such a join is the console's: a lane of the skip edge reads, at the top
+  of the join, the number of the first lane that came from the arm (a ballot of "came from the arm",
+  then `waveReadLaneAt`; through the exchange across the halves of a wave64 on a 32-lane host), or
+  its own where none did. It applies where the skip is `s_cbranch_execz`/`execnz` (the wave enters
+  the region exactly when a lane does), the region has no other way in and no end, and its only ways
+  out lead to the join: its fallthrough or branches on a value the same in every lane (the wave and
+  its lanes leave by the same edge; 9 of the programs have such an early exit). Elsewhere it stays
+  refused, with the reason saying which: "...: at a per-lane join that is not an EXEC skip's" (a
+  per-lane loop, a skip on VCC) or "...: without the console's lanes" (pixel and vertex programs).
+  A failed numbering leaves nothing a later read takes (its phis get zeros and the numbers cached on
+  the way are dropped), so a program that never needed the value is refused no more than before.
+  Sweep of the 31,597 kept containers: 38 newly translated (`424cd8ae96f3d6e5` among them), 0
+  regressions, and no program left with this reason: 81 move to "a lane mask holding lanes elsewhere
+  read as data: not written by a scalar ALU instruction" (`15120460b1c6f21f`), 33 to "a descriptor
+  read only as data" (`a45ddc5bf29fa1ed`), 29 to "a constant buffer's descriptor read as data", 14 to
+  "an image dimension (cube or MSAA)" (`34b2260aea58dc1f`), 7 to "a lane mask read as data" and 2 to
+  "a join whose incoming values were not all made" (behind which is the not-a-scalar-ALU class).
+  112 programs that translated change output: each read the join with a vector instruction (mostly a
+  `v_writelane_b32` spill) whose result was given up on and never needed, and now gets the number
+  (and the lane read that makes it). Tests: `mask_tests::a_mask_joined_with_data_at_an_exec_skip_*`
+  and `..._past_a_vcc_skip_stays_refused`, and on the GPU `victory-gpu` `mask_join_tests` (the wave
+  model of `guard_tests.rs` from #28, copied and given the register): 10,000 random programs in 32-
+  and 64-lane waves (`VICTORY_TEST_MASK_JOIN_PROGRAMS=5000`) match the console, 2,607 of which main
+  refuses. Seen there and not changed: a vector instruction whose value is given up on under a guard,
+  then written again under another guard, left the lanes outside both guards 0 instead of refusing
+  (the next item: the earlier value where there is one, a known gap where there is none); and the translation takes a join of two data values per lane, which the
+  console compiler never needs (it keeps such a value in a VGPR), so the random programs avoid that.
+- **Lanes a guarded write keeps: the register's earlier value where there is one; a known gap where
+  there is none** (29 November; issue #5, on top of the item above). A VGPR write under a lane guard
+  is `select(guard, new, old)`, and where `old` had no DXIL form (`Val::Missing`: an instruction given
+  up on, a first interpolation half, a lane mask read as data) `Lower::write_placed` took 0 for it, so
+  the lanes outside the guard read 0 where the console keeps what the register held. Each guarded
+  VGPR write, and each VGPR an instruction given up on writes under a guard, now records what it keeps
+  (`Lower::keeps`: the old value and the guard). The lanes outside are made from the earlier value
+  through writes given up on, whose own outside lanes kept it (`Lower::kept_value`): a value given up
+  on in some lanes and written again in the same or more lanes leaves the others what they held, not
+  0. A read of such a write also reads the joins its outside lanes kept (`Lower::get`,
+  `Lower::kept_lanes`, `Lower::live_edges`), so their edges are made (a mask's number, a loaded
+  input) instead of left 0; an edge only such a read needs that cannot be made stays 0.
+  - **Known gap: lanes with no earlier value still read 0.** Where the lanes a read reaches (the
+    reader's guard when it reads each lane's own value, else every lane, followed back through the
+    guards with the structurisation's lane booleans) include lanes given up on or a value with no
+    form, the translation goes on with the 0, as before. Refusing those reads instead
+    (`Options::refuse_unknown_kept_lanes`, set by the native host under
+    `VICTORY_REFUSE_UNKNOWN_KEPT_LANES=1`, off by default) refuses 1,248 programs of the kept store
+    that translate (27 bound in the runs on this machine): 1,040 "the first half of an
+    interpolation" (a `v_interp_p1` half kept through a join outside a later guarded write and read
+    by unguarded arithmetic), 138 "a lane mask holding lanes elsewhere read as data: not written by
+    a scalar ALU instruction", 26 "...: the EXEC a saveexec keeps, or a mask written with EXEC", 26
+    "a hardware SGPR input", 6 "an opaque lane mask", 4 "...: shifted on the host's lanes", 4 "a lane
+    mask read as data", 2 "a carry-in from an untracked mask", 1 "a lane-mask join of an untracked
+    mask: data whose high dword is not known", 1 "a constant lane mask"; 21 refused programs also
+    stop earlier, at "the first half of an interpolation". Most read lanes the console compiler left
+    undefined (arithmetic hoisted out of a branch, its result in those lanes unused), where any value
+    is right, but the translation cannot tell those from lanes a program uses, and two compares whose
+    lanes nest (below 16, below 20) are not known to. So dropping those draws was judged worse than
+    the 0; the switch is there to measure them in a run.
+  - Sweep of the 31,597 kept containers (#40's branch against this one, default options): 0 newly
+    translated, 0 regressions, 6 programs change output (none bound in the runs on this machine; with
+    the switch they are refused, "an opaque lane mask"); the Metal Shader Converter takes all 6 (one
+    process each, 0 crashes).
+  - Tests: `lower::tests::lanes_a_guarded_write_keeps_from_a_value_given_up_on_are_not_zero`; on the
+    GPU `mask_join_tests::lanes_outside_a_guarded_write_keep_what_they_held_before_a_value_given_up_on`
+    (an instruction the translation gives up on, `v_lerp_u8`, as `Node::GiveUp`; 5 shapes, which read
+    0 on #40's branch) and `...::a_lane_given_up_on_and_read_is_refused_with_the_switch`. The random
+    programs give values up in half of them and read the register into data VGPRs that later guarded
+    writes keep; a program with a value given up on and not written over at once runs with the
+    switch, where reading a lane given up on must be refused: 5,000 programs, 0 mismatches.
 - **Title memory at computed addresses: the pool-offset contract** (`native/addr.rs`, compute shaders). A
   shader that reads or writes through a pointer it computes (`global_*`, `s_load` from a loaded address,
   atomics, BVH nodes) finds the memory through the translator's page table (`emit` "Title memory"): per
@@ -840,14 +920,379 @@ to a bare `s_endpgm` dropped (`ir::keep_lanes_to_end`): the usual `if (id < n) {
 Its lanes then run on to the end with EXEC off, as on the console while their wave has a lane left, and reach
 every barrier. Only a wave with no lane left runs that code too, which changes nothing but scalar memory
 writes (a program with one is not changed). Of 30 dumped story-load shaders refused for these two reasons,
-9 translate with this and the barriers behind uniform branches (27 November). 16-bit wave reductions across the halves are refused. Fixing a
-read across the halves in a per-lane branch needs if-conversion of the region so both halves always arrive
-(not done).
+9 translate with this and the barriers behind uniform branches (27 November). 16-bit wave reductions across the halves are refused. A read
+across the halves in a per-lane branch runs in lockstep, if-converted per console wave (`lockstep.rs`; for
+groups of several console waves, see the next section).
 
 Verified: unit tests with synthetic programs (`emit/wave32_tests.rs`); the lowered containers pass
 `metal-shaderconverter` (no IRError 6). Not measured: the 528 corpus shaders (the cache holds translated DXIL,
 not console shaders; re-translate with the option to count). Not run on the GPU: the compute backend has no
 descriptor heaps or root signatures for translator output yet.
+
+### Cross-lane operations in divergent code, groups of several console waves (29 November)
+
+The refusal "a cross-lane operation between host waves in divergent code" was left only for groups of
+several console waves: lockstep (`emit/lockstep.rs`, `docs/native-host.md`) took groups of one. In the
+kept corpus (31,597 containers) it refused 31 programs, 14 of them bound in the world run, among them
+`898d9c1a5605ad81` (a writer of the ray-traced lighting pass's inputs, #11) and `ab95b63f73b77253` (#8).
+All 31 are wave64 compute, in groups of 2 (9 programs), 4 (11) and 16 (11) console waves. Their first
+cross-lane operation inside divergent code, by the lowering that refused:
+
+| Operation | Programs |
+|---|---|
+| a lane mask read as a scalar: the ballot's number (`s_bcnt1`, `s_ff1`, a mask moved to data) | 12 |
+| a wave vote as data: SCC of a mask operation read by `s_cselect`, `s_mov`, `s_add` | 10 |
+| `ds_append` (one atomic per console wave, its value shared by both halves) | 4 |
+| `v_readlane_b32` | 3 |
+| a whole-wave reduction (DPP section) | 2 |
+
+What made the code divergent there (the branches whose region holds the operation and whose condition
+can differ between host waves; a program often has several): an EXEC skip (`s_cbranch_execz`, or SCC of
+an EXEC write) in 24; a branch on a scalar from a `v_readfirstlane_b32` (each host wave reads its own first
+lane, and each console wave its own) in 9, `898d9c1a5605ad81` among them; a loop whose trips can differ between host waves or console waves in 11; a wave vote
+deciding a branch in 4 (`s_cbranch_vccz` in 2, `s_cmp_lg` of a ballot's count in 2). No program was wave32.
+
+Why not each half alone (option b): every one of these values is the console wave's, read by both halves
+(a count of the whole wave's lanes, the vote, a lane of the other half), and the divergence is real across
+the halves (lanes of one half on, of the other off), so the exchange is needed. If-conversion of the whole
+group (one program counter for every console wave, a design note in `docs/native-host.md`) would need a
+group-wide scalar to branch on, which W console waves do not have.
+
+What is done: lockstep, per console wave. Lockstep already if-converts a console wave exactly: every
+branch on a mask becomes a test of the whole mask's number, the same in both host waves, so both run
+every block the same number of times, EXEC guards each vector instruction, and the exchanges are allowed
+everywhere. What kept it to groups of one console wave was the exchange's group barrier: console waves of
+one group take different branches, so not every thread of the group reaches it. With several console
+waves (`Lower::pair_sync`) the exchanges' barriers, and lockstep's barriers around LDS writes, are
+barriers between the two host waves of one console wave alone (`Lower::pair_barrier`):
+
+- The exchange slots are the console wave's own 64 (`pair_slots`: a host wave's ballot or reduction sits
+  at its first lane's slot), so console waves exchanging at different times never share a slot.
+- Each console wave has a barrier count in group-shared memory, cleared in the entry block (the one group
+  barrier the program adds). At a barrier every thread adds 1 and waits until the count reaches the next
+  multiple of its console wave's threads (64, or what a short last wave has; 32 or fewer means one host
+  wave, which waits for nobody). Since no thread passes a barrier before all of its console wave's threads
+  have come, the n-th barrier a thread meets returns a count in `[(n - 1) * threads, n * threads)`, so the
+  target needs no state of its own. A shared-memory fence comes before the add and after the wait.
+- Exact because both host waves of a console wave run the same blocks the same number of times
+  (lockstep), so they meet the same sequence of these barriers, in any order the lowering places them in
+  (a mask's ballot goes in the block that writes the mask, which `Module::split_before_end` splits: what
+  the block held moves to a new block, the block keeps its terminator and runs after the wait). The title's
+  own `s_barrier` stays a group barrier: each console wave reaches it as on the console.
+- No deadlock: a pair barrier waits only for the other half, which runs the same sequence. It needs the
+  host waves of a threadgroup to make progress while one spins: Metal does not promise that, Apple GPUs do
+  it (all the tests below pass, none hangs). The wait is bounded (`PAIR_SPINS`, 2^20 tries): past it a
+  thread goes on, so a broken promise gives wrong values, not a hung GPU.
+- One lane waits for its host wave: the first lane of each host wave adds and polls, and the wave's other
+  lanes branch past the spin and meet that lane again after it. That needs the lanes of one host wave to
+  rejoin before the code after the barrier, with the spinning lane's memory order carried to them. Metal
+  promises no ordering between those threads either; Apple GPUs run a simdgroup's lanes together, so they
+  do (the crosslane tests check the values). A second unpromised behaviour, next to forward progress.
+
+Where it runs: after the fast path refuses a program of several console waves for this reason alone, as
+lockstep runs after any refusal for groups of one (so nothing that translates changes). Refused
+precisely: dispatches of thread counts (`Options::thread_counts`, off in the host: a short last group
+could lack threads a count waits for; the refusal stays this one), groups over 1,024 threads, and what
+lockstep refuses already (a branch it cannot make uniform, a branch on a per-lane scalar).
+
+Measured (kept corpus, `-j 3`, `origin/main` against the branch): 31 newly translated (14 bound in the
+world run), `898d9c1a5605ad81` and `ab95b63f73b77253` among them; 0 changed outputs, 0 regressions, no
+other reason changed. All 31 pass `metal-shaderconverter` (one process each, 0 crashes). Their metallibs:
+8.8 to 265 KB, median 46 KB; 1.83 times (median; 1.31 to 3.86, 1.99 in total) the size of the fast path's
+own translation of the same programs with the exchanges allowed where they are (a reference only: that
+translation is wrong where the halves part), and 1.26 times (median; 1.10 to 1.75) lockstep with group
+barriers (also a reference only). For the targets: `898d9c1a5605ad81` 43 KB (1.68, 1.31),
+`ab95b63f73b77253` 115 KB (1.89, 1.19). The cost is mostly lockstep's: both arms of every branch run, each
+vector instruction under a guard.
+
+Tests: `victory-gpu` on Metal, `crosslane_tests`: a model of the console's waves (one PC and EXEC each, a
+group of several) against the GPU, lane by lane: a lane read and a ballot in one console wave of two or
+four, console waves going round a loop with lane reads different numbers of times, a wave vote as a
+branch, short last waves (96 and 160 threads), and random programs (EXEC skips, else arms, per-lane loops,
+votes as branches, ballots and EXEC counts as data, lane and first-lane reads, stores, atomics; groups of
+64 to 256 threads): 4,000 run, 0 mismatches, 0 refused (`VICTORY_TEST_CROSSLANE_PROGRAMS`, 60 by
+default). All of these are refused before. `victory-shader`: `wave32_tests::lockstep_in_a_group_of_several_waves_syncs_each_waves_halves_alone`
+(one group barrier, fences around the pairs' counts), `lockstep_syncs_a_group_of_one_console_wave_whole`
+(groups of one unchanged), `gfx_refusal_tests::divergent_readlane_in_groups_of_several_waves_runs_in_lockstep`
+and `divergent_readlane_in_a_two_wave_group_of_thread_counts_is_refused`.
+
+**Not in loops (29 November, after game runs).** In windowed Series S runs on an M4 Max this branch
+had command buffers of 9 to 10 s (14 in one run, 11 in another) and, in a quiet A/B against `main` (0
+slow buffers), one of 10.4 s followed by GPU timeouts. Three programs it newly translates did real work
+in the slow buffers of all three runs: `fa229615e5c05580` (indirect, 900 to 2,700 groups of 8x16),
+`e2a55bc9fd02a4ef` (indirect, 400 to 1,200 groups of 8x16) and `eee76bf6265f33bb` (80x45 groups of 16x16).
+Structurally (opcode names and counts only): all three are groups of whole console waves (128 or 256
+threads), with one `s_endpgm` and no early exit. `eee76bf6265f33bb` has 36 blocks, no loop, LDS writes and
+one `s_barrier` outside divergent code, 48 pair barriers in all. `e2a55bc9fd02a4ef` has 343 blocks, no loop,
+no LDS, 1,376 pair barriers. `fa229615e5c05580` has 401 blocks and six back edges: two nests of a scalar
+loop over a mask's set bits (`s_ff1_i32_b32`) around a loop its lanes leave on their own (SCC of
+`s_andn2_b64`, bounded by `s_min_u32` of a `v_readlane_b32` field), and two counted loops, with 20 to 30
+pair barriers on each trip of the inner loops (a ballot for each EXEC skip and mask test).
+
+What a missed partner would look like was looked for and not found. `Options::pair_spin_probe` (tests
+only) has each pair barrier add, at a title address, the threads that gave up waiting, the threads
+through it and the most tries a wait took. Over the targeted tests, 1,000 random programs (including
+branches on SCC of a mask operation and on a first-lane read's bit, `v_cmpx`, loops left on SCC and
+whole-wave reads), groups of 8x16 and 16x16 threads, a host wave held up by 15,000 guarded instructions
+of its own, and the six programs of the timed-out buffer run with zero inputs, no thread gave up. A
+legitimate wait took up to about 17,000 tries (scalar loops of exchanges, 2,700 groups, other work on the
+GPU), so the bound stays 2^20 (`PAIR_SPINS`; 2^14 would cut such waits short).
+
+Guess (the game's trip counts are not known here): the time is the barriers' own. Lockstep runs a
+console wave's loop until its last lane leaves, and each pair barrier is two fences, an atomic add and
+a poll by every thread of the console wave. A synthetic scalar loop of 32 x 64 trips with about two pair
+barriers a trip took some 300 ms for 2,700 groups of 128 threads (M4 Max); `fa229615e5c05580`'s 20 to
+30 a trip, in two such nests, comes to seconds per dispatch for trip counts of that order. Outside loops
+a thread passes each pair barrier at most once, so `e2a55bc9fd02a4ef` and `eee76bf6265f33bb` are bounded
+by their length (a chain of 800 pair barriers took 15 ms for 2,700 groups).
+
+So lockstep keeps groups of several console waves out of loops: an exchange (or a barrier around an LDS
+write) in an IR block on a cycle refuses the program, "a cross-lane operation between host waves in a
+loop of a group of several console waves" (`PAIR_LOOP`, checked in `exchange_site` and
+`split_barrier`). Groups of one console wave keep their group barriers in loops. Corpus (21,570
+containers, `-j 4`): against `origin/main`, 15 newly translated (`e2a55bc9fd02a4ef`, `eee76bf6265f33bb`,
+`898d9c1a5605ad81` among them; this branch before the change: 30) and 15 refused for the new reason
+(`fa229615e5c05580` and `ab95b63f73b77253` among them), 0 changed outputs, 0 regressions. Against this
+branch before the change: those 15 refused, 14 of the other 15 with the same output, and
+`61a6c35cf9a06a5a` with less: 19 instructions of its loop blocks (VALU results whose guard or operand
+needs an exchange there, `s_cselect_b32` of a mask operation's SCC) are no longer made, as for any
+refused value that no store, export or branch reads (one that is read refuses the program); its DXIL goes
+from 99,188 to 95,008 bytes. All 15 pass `metal-shaderconverter` (one process each). Tests: `victory-gpu` `crosslane_tests`:
+`console_waves_of_a_group_going_round_a_loop_with_lane_reads_are_refused`,
+`a_scalar_loop_of_exchanges_in_a_group_of_waves_is_refused_not_run_for_seconds`,
+`pair_barriers_never_give_up_waiting_over_many_groups` (1,000 groups each, 0 threads giving up, the pair
+barriers counted), and the random programs, which now check the probe too and accept only this refusal,
+of a program with a loop in a group of several waves; `victory-shader`:
+`gfx_refusal_tests::a_lane_read_in_a_loop_of_a_group_of_several_waves_is_refused`.
+
+**A cheaper wait and a budget (29 November, second A/B).** With loops refused the game still had slow
+command buffers (8 of 5 to 8 s with GPU timeouts in one 480 s run, 6 of 3.4 s in another; `main` 0 in
+three), holding `e2a55bc9fd02a4ef`, `6b9a7a8c152de2d7` and `eee76bf6265f33bb`, which have no loop.
+Measured: loop-free lane reads in an arm every thread takes (`ReadLane` chains, two pair barriers each),
+2,000 groups of 256 threads, M4 Max, best of three:
+
+| Pair barriers | Every thread adds and polls | First lane of each host wave | One console wave a group (group barriers) | 256 threads, no divergence (group barriers) |
+|---|---|---|---|---|
+| 16 | 2.6 to 2.9 ms | 0.8 to 0.9 ms | 0.3 to 0.6 ms | 0.3 to 0.6 ms |
+| 64 | 3.5 to 7.4 ms | 1.2 ms | 0.3 to 0.6 ms | 0.3 to 0.6 ms |
+| 256 | 10.4 to 14.8 ms | 1.5 to 3.2 ms | 0.3 to 0.7 ms | 0.4 to 0.9 ms |
+| 1,024 | 27.4 ms | 4.5 to 4.8 ms | 0.8 to 0.9 ms | 1.5 to 1.6 ms |
+
+A wait took 1.0 to 1.3 polls on average (with the probe's fourth dword, the sum of tries), the longest
+up to 25,000. So the cost was the atomics themselves, 64 adds and 64 polls on one address per barrier,
+not a starved partner. The wait is now the host wave's first lane's alone (`pair_barrier`): it adds the
+wave's thread count (a ballot's bit count) and polls; the other lanes wait for it where the branch ends;
+the count's arithmetic is unchanged. That is a sixth of the cost at 1,024 barriers. Correct over the
+same tests: the random programs (1,000 of each kind) match the console's waves and no wait gave up.
+
+These measurements do not account for seconds: `e2a55bc9fd02a4ef` has 344 pair barriers, `eee76bf6265f33bb`
+48 (the earlier count of 1,376 counted every pass of the lowering's retries). Guess: something of the
+real programs (their size, long memory waits between barriers, other work on the GPU) multiplies it, and
+the barrier count is what they share. So a program of several console waves in lockstep may have at most
+32 pair barriers (`PAIR_BUDGET`; past it "... more than lockstep's budget of pair barriers",
+`PAIR_MANY`): 2,000 groups cost about 1 ms there with the cheaper wait. The 15 programs that translated
+had 42 to 354 (`bda8690d6d3c62fd` 42, `22bac47e3a8446f9` and `eee76bf6265f33bb` 48, `00fc302d8e70d1b6`
+and `67a13ba4cde171c6` 74, `61a6c35cf9a06a5a` 84, `3eb987c47ade66bb` 98, `7675b795738af176` and
+`898d9c1a5605ad81` 105, `60d3de294bbb476a` and `6b9a7a8c152de2d7` 132, `08b62ac5ce40cceb` 148,
+`46130467a01e0600` 166, `e2a55bc9fd02a4ef` 344, `facae4e1cc3c251f` 354), so none does now. Corpus (21,570, `-j 4`) against `origin/main`:
+0 newly translated, 0 changed outputs, 0 regressions; the 30 programs of the old refusal are refused for
+cost (15 `PAIR_MANY`, 15 `PAIR_LOOP`).
+Test: `crosslane_tests::a_program_past_the_pair_barrier_budget_is_refused` (8 lane reads run and match
+over 2,000 groups with every pair barrier counted, 24 are refused, one console wave runs both).
+
+Found on the way (not changed): the fast path takes `s_cbranch_vccz`/`vccnz` as each lane's own VCC bit
+(`structure.rs`: compiled code only skips work the lanes outside the mask would not change). A wave vote
+as a branch whose body changes lanes outside the vote (`if (WaveActiveAnyTrue(c)) x += 1`) is then wrong in
+the lanes whose own bit is clear, where nothing else sends the program to lockstep: a synthetic program of
+64 and of 128 threads, `v_cmp_gt_u32 vcc, 20, v0; s_cbranch_vccz; v_add_nc_u32 v1, 1, v1`, adds 1 in
+lanes 0 to 19 only on Metal, where the console adds it in every lane. How many translated programs have
+that shape is not known (13,910 translated containers have a `vccz` or `vccnz` branch, most on uniform
+conditions). A fix would send a vote branch whose region writes lanes outside its mask to lockstep.
+
+## Lane conditions and guarded runs: smaller pipelines (#20, 29 November)
+
+Metal's pipeline compile time tracks the metallib's size (#20). In the large wave32 compute family
+(`9155c0be0cbc67fd` and its siblings) 40% of the DXIL instructions were `select`s. Counted by the code that
+makes them, about 42,000 of 9155c0be's 48,945 came from writing lane conditions (`Lower::boolean`, a select
+for each decision-diagram node whose two branches are both non-constant), and about 500 from guarded VGPR writes. Of the
+lane conditions, 22,000 were the masks a join's phi takes on each edge (`fill_phis`), 7,500 branch conditions, 6,000 masks
+balloted as data, and the rest instruction guards and the masks `v_cndmask` and carry-ins read. Each was
+written as the whole function of every atom it tested.
+
+What changed, all in `victory-shader`:
+
+- **Lane conditions are written only as large as the lanes that compute them need** (`Bools::within`,
+  Coudert and Madre's restrict). A value made in a block is only computed by the lanes that run that block,
+  and every one of those meets `Structured::reach` there, the same fact that already drops guards. So a
+  guard, a branch condition, a mask a `v_cndmask` or carry-in reads, or a mask balloted in its defining
+  block is written as the smallest function that agrees with it wherever `reach` holds (`Lower::lane_bool`,
+  `Lower::form`). A join's phi takes on each edge the mask as simple as the lanes taking that edge allow
+  (`Structured::joined`: `reach` of the predecessor and the branch towards the join). The result tests only
+  atoms the original tests, so it is defined wherever the original was. It is used only if it has fewer
+  nodes, and only after a walk of both diagrams with the care set (`Bools::agree`) proves they agree there.
+  Only functions written with a select are restricted. Not in lockstep, where every lane runs every block.
+- **Guarded runs** (`Guarded` in `emit/lower.rs`, where the invariant is written down): a lane-local VALU
+  instruction under the same guard as a VGPR write reads the written value, not its select, and a write
+  over a guarded value under the same guard keeps that value's old value for the lanes outside. Anything else
+  (a store, an atomic, a load, a phi, a cross-lane operation, another guard) reads the select, and the bitcode
+  writer drops the selects left unread.
+
+| | metallib KB | DXIL insts | selects | cold compile ms, alone | 6 at once |
+|---|---|---|---|---|---|
+| 9155c0be0cbc67fd | 820 to 461 | 120,999 to 71,407 | 48,945 to 7,311 | 3,370 to 1,500 | 4,830 to 1,730 |
+| 828f77a3a9ad0bb8 | 833 to 390 | 125,541 to 65,348 | 59,053 to 6,806 | 2,910 to 1,060 | 4,530 to 1,330 |
+| 6962fe252045c29a | 1,170 to 1,122 | 43,761 to 36,417 | 7,181 to 424 | 9,140 to 8,760 | 9,920 to 9,260 |
+
+(09d594eb, 699291be, 17a4df8a track 9155c0be. Cold: the metallib's `HASH` tag changed so the OS cache
+misses; medians of three on an M4 Max with other work running.) The int8 dot-product kernels such as
+6962fe25 stay slow: their time is the one huge block (#20). Translating takes 5-7% longer (two corpus samples
+timed against `main`), the converter less (0.7 to 0.2 s for 9155c0be); both are cached on disk.
+
+**How it was checked.** A corpus sweep of 31,597 containers against `main`: no regression, 19,065 outputs
+changed, and 8 more translate (an atom the simplified condition no longer tests had no form). Every
+changed program converts with `metal-shaderconverter`, one process each, with no crash (two fail as on
+`main`). Unit tests: `Bools::within` against every assignment of random functions
+(`structure::tests::within_*`), and selects per guarded run (`emit/guard_tests.rs`). On the GPU
+(`victory-gpu`, `native/guard_tests.rs`): programs of our own with part of the wave off, checked lane by lane
+against a model of the console's wave (one PC, EXEC): what lanes outside a run keep after it, `v_readlane` of
+an off lane in a run, stores and atomics in a run, and random programs of guarded runs, branches that skip on
+EXEC, else arms, loops whose lanes leave at different iterations, compares with `v_cndmask`, lane reads,
+stores and atomics, in 32- and 64-lane waves (`VICTORY_TEST_GUARD_PROGRAMS`, 40 of each by default). 4,000 of
+them matched the model with this change and on `main`; most translate differently with it.
+
+**Gaps the random programs found, older than this change**: `v_readfirstlane_b32` under a guard with no
+branch, the upper half of a 64-lane wave's `v_readfirstlane_b32`, a lane read after a loop whose lanes leave at
+different iterations, and VCC read after such a loop. See the next section (all four fixed).
+
+## Lane reads in divergent code (29 November)
+
+The random programs of #20 (`victory-gpu`, `native/guard_tests.rs`) found four gaps older than that change.
+
+**`v_readfirstlane_b32` under a guard with no branch** (fixed). The result is a scalar, so the instruction has
+no guard of its own, and the host's `WaveReadLaneFirst` reads the first thread that runs. Where EXEC was
+narrowed by a branch, that is EXEC's first lane. Where it was narrowed without a branch, every thread runs the
+read, so it read the host wave's first thread. Now such a read (`Lower::first_lane`) takes the lowest bit of
+the ballot of its guard and reads that lane with `WaveReadLaneAt`; with no bit set it reads lane 0, as the
+console does with EXEC empty. A read with no guard, or with a guard that has no form, is unchanged, and so are
+lockstep and a waterfall loop's reads. Corpus (31,597 kept containers, against #28's branch): 284 outputs
+changed, every one a program with such a guarded read (214 mesh programs, 70 compute, 33 of those only
+once `ir::keep_lanes_to_end` keeps their lanes past an early exit), and no regression.
+
+**The upper half of a 64-lane wave's `v_readfirstlane_b32`** (fixed where both halves arrive together). On
+32-lane host waves each half read its own first lane, so the upper half read lane 32 (or its first lane on)
+even with lanes of the lower half on. Now, in a block every thread of the group runs together
+(`exchange_site`), the read goes through the exchange (`Lower::wide_first_lane`): each half reads its own
+first lane on; console lane 0 posts the lower half's value, lane 1 whether the lower half has a lane on, and
+lane 32 the upper half's value; every thread then takes the lower half's value if it has a lane on, else the
+upper half's. One round trip and two barriers. Such a read now turns on `halves` for a wave64 compute program
+of more than 32 lanes on a 32-lane host; a waterfall loop's reads do not. Where the halves do not arrive
+together (behind a per-lane branch, in a per-lane loop) each still reads its own half's first lane: the halves
+never meet there, so no exchange is possible, and the program is not refused for it. Where `halves` is on only
+for these reads (`exchange_optional`), another operation reaching across the halves where they do not arrive
+together (`wide_ballot`, `wide_read_lane`) keeps its host wave's result as before (`Lower::host_fallback`) instead of
+refusing the program; two programs of the corpus need that. A scalar branch on a first-lane read's result is
+still not taken as uniform across the halves (`split_scc`), though at an exchange site it now is; trusting
+those would let more programs place barriers (not done). Corpus: 234 outputs changed, all wave64 compute
+programs of more than 32 lanes with such a read (400 translate), and no regression.
+
+**A lane read after a loop whose lanes leave at different iterations, and VCC read after one** (fixed:
+loops whose lanes leave together). The fast path made the loop's `s_cbranch_execnz` a branch on the lane's own
+bit, so each lane left the loop on its own, and code after the loop relied on the host compiler running the
+lanes that left early together with those that left last. HLSL and DXIL do not promise that, and Apple's
+compiler does not always do it. The smallest program found by the random generator, in a 32-lane wave: a loop
+that lane `l` leaves after `1 + l % 4` iterations, `v_readlane_b32` of lane 30, a second loop with the same
+counts. The lanes that left the first loop last (3, 7, ...) read 0: they ran the lane read apart from lane 30.
+Probes of that shape on the GPU: it depends on what the compiler can see (six of seven pairs of loop counts
+fail as the generator writes them, three when each limit adds a user SGPR); a store between the read and the
+second loop, or no second loop, hides it; declaring `waveReadLaneAt` `noduplicate` or `convergent` (attribute
+kind 43) changes nothing. VCC (bug 4) has the same cause: on the console a compare in a later iteration writes
+0 for a lane that has left (it is off), so after the loop only the lanes of the last iteration hold its
+compare; here a lane that left early held its own last compare, 1.
+
+What changed (`structure.rs`, `emit/lower.rs`):
+
+- **Which loops** (`structure::converged_loops`). The program is structured once as before. A natural loop
+  with a per-lane exit or back edge then has its lanes leave together where the blocks run after it (an outer
+  loop's included, its own not) read other lanes (`crosses_lanes`: `v_readlane` but not of a spilled scalar,
+  `v_readfirstlane` but not a waterfall loop's, DPP, `ds_swizzle`, permutes, `ds_append`/`ds_consume`, a
+  whole-wave section, a lane mask read as a number, such as `v_mbcnt` of EXEC), or read a lane mask the loop
+  wrote (`reads_loop_masks`: VCC from its compares, and what scalar code after it computes from such a mask,
+  read by a select, a carry-in, a branch, or an EXEC write). The masks EXEC is computed from in the loop (the
+  lanes done, the exit compare) rebuilding EXEC after it are no such read. A mask spilled to a VGPR lane
+  (`v_writelane_b32`) is each lane's own on the host. A waterfall loop (one block reading the first lane)
+  is left alone: its reads are each lane's own, so every lane leaves it after one pass. Every other loop
+  keeps per-lane exits, which need no guards in its body.
+- **How** (`Lanes::leave_together`). The program is structured again with each such branch (an EXEC, VCC or
+  mask-SCC test leaving the loop or going back to its header, so every exit of a loop with several) on a new
+  atom, `Atom::Any(mask, block)`: some lane of the console wave has the mask's bit, the same in every lane.
+  The edges also say that a lane with the bit goes the way of "some lane". Lanes whose EXEC bit is off then go
+  round with the others, as on the console, and the path-sensitive pass does the rest: the EXEC join at the
+  header no longer resolves to the lanes that entered, so the body's instructions are guarded by it (stores,
+  atomics and VGPR writes of lanes that left do nothing, and a lane that left keeps what it held), and a
+  compare's mask is ANDed with that EXEC, which gives VCC its console value after the loop. An
+  `s_cbranch_execz` skip inside the body stays per-lane: skipping is right for a lane that is off. If the
+  second structuring fails (conditions too large), the program keeps the first.
+- **Facts at the header** (`Lanes::loop_facts`). LLVM's loops gather the lanes done in a mask and restore EXEC
+  from it after the loop (`s_or_b64 exec, exec, done`). The diagrams cannot see that a lane that left stays
+  in `done`, so everything after the loop would be guarded by `exec | done`, which always holds. The header
+  assumes `!entry_exec | exec | y` for each mask `y` it joins, and keeps the facts every back edge keeps
+  (`Lanes::broken_facts`; dropped ones are not assumed again, Houdini-style), so what remains is an inductive
+  invariant. Code after such a loop is then unguarded as before.
+- **Lowering** (`Lower::any_lane`). `Atom::Any` is the OR of the ballot of the mask's lane condition, made in
+  the branch's block, where every lane of the console wave still in the loop arrives. Where a host wave is
+  the console wave (wave32) that is exact. A 64-lane wave on 32-lane hosts (`halves`) asks both halves
+  through the exchange (`wide_ballot`, two group barriers per iteration) where the loop's block is an
+  exchange site: in a group of one console wave, `in_step` now takes a branch on `Atom::Any` as alike in both
+  halves, so a loop entered in step stays in step, and `halves` is turned on for a one-wave wave64 group with
+  such a loop. Elsewhere (a group of several console waves, whose waves leave at different iterations and
+  cannot share group barriers; a loop inside a per-lane branch) each half asks its own lanes: reads within a
+  half after the loop are right, and a cross-half read there goes through the exchange as before, but VCC
+  after the loop can still be wrong in lanes of the half that left first (left as before: no case seen). In
+  pixel, vertex and mesh programs the host's wave is not the console's either: each host wave goes round
+  while one of its own lanes is on, which keeps the lanes DPP, quad and lane reads within it need. The loop's
+  iteration limit is unchanged.
+- **Barriers.** A title's `s_barrier` in such a loop is now reached by every lane of the console wave in every
+  iteration where the test is the console wave's (wave32, or both halves together), as on the console;
+  before, lanes that had left missed it. Where each half asks alone the halves can still differ, as before.
+- **Seeding.** The second structuring starts with the joins the first found wrong and the converged headers'
+  mask joins taken as atoms, which saves the rounds that would find them so one by one.
+- **A mask the loop gathers, read after a uniform exit** (`Lower::data_made`). Lanes that left go round with
+  EXEC off and leave with the rest, so a mask they gathered in the loop (`s_or_b64 s[8:9], s[8:9], exec`)
+  reaches the code after a uniform (SCC) exit through the header's join, where before they left by the back
+  edge's own exit. With console lanes a lane-mask join took such a join's data as the register's number, but
+  that read did not make the data live, so it was filled as unread: 0 on the back edge, and every lane read 0
+  (`split_wave_tests::a_mask_of_the_lanes_leaving_a_loop_by_a_uniform_exit_holds_them`, upper 32 lanes). Data
+  that is not made in every lane is no longer taken as the number where the structure gives the join a form
+  of its own whose edges each bring a tracked mask or a value (`Lower::join_has_form`; here the header's
+  join as `Atom::Phi`): the join's other cases come first. Elsewhere the number is read as before (a known
+  gap): refusing there, or making such data live, refused 39 programs of the kept store that translate.
+- Not done: reads inside a loop's own body of lanes that left it early (a `v_readlane` of such a lane in a
+  later iteration), and VCC read after an else arm a branch skips (lanes of the first arm skip it one by one
+  and keep their own compare; the console writes 0 for them: a probe on the GPU, lanes under 5 with a
+  compare in each arm, reads it wrong). The random generator avoids both; neither is new.
+
+**How it was checked.** The two reproducers pass and fail without the change
+(`a_lane_read_after_two_divergent_loops_waits_for_every_lane`,
+`vcc_after_a_loop_holds_only_the_lanes_of_its_last_iteration`, which now also has a 64-lane wave whose halves
+would leave at different iterations, and fails with each half asking alone). The random generator now puts lane
+reads and first-lane reads after loops, and `v_cndmask_b32` reads VCC wherever each lane that runs it holds the
+console's (after a compare, a loop, an if; not past a skipped else arm that writes VCC); its model skips an arm
+a branch skips with no lane on. 8,000 random programs (4,000 of each wave size; 3,537 read lanes or VCC after a
+loop) match the model, and without the change the first programs of that shape fail. Unit tests:
+`structure::tests::lanes_leave_a_loop_*`. Corpus (31,597 kept containers, against #29's branch): 3,709 outputs
+changed, no regression, none newly translated, no other refusal. Each changed program has such a loop (4,517
+of the corpus do, by `ir::build`; of the rest, 707 are refused either way and 101 wave64 compute programs keep
+their output): 2,880 pixel programs (2,114 of them wave64), 589 compute (80 wave64), 233 mesh, 7 vertex. What
+follows their loops (programs, any of their loops): DPP 1,866 (quad and row steps, derivatives), a mask the
+loop wrote 1,092, `v_readfirstlane` 660, a whole-wave section 421, a mask read as a number about 300,
+`v_readlane` 15. (A mask spilled to a VGPR lane counted at first, thousands of loops; it is each lane's own.)
+The masks may be over-counted: LLVM merges a boolean a loop defines and code after it reads into a mask that
+keeps each lane's bit from its last iteration, which is right per lane; telling those apart is not done.
+All 3,709 convert with `metal-shaderconverter`, one process each, on both branches, with no crash. Cost: metallib +1.1% in all (335.5 to 339.1 MB; median +0.6%, 99th
+percentile +11%, most +55%, a 49 KB library; the largest libraries +0 to 4%), the converter's time +0.5%
+(180.3 to 181.3 s); pipeline compile time, which follows metallib size (#20), was not measured. Translating the
+corpus takes 29% more CPU (734 to 949 s), all in programs with such loops (the structuring runs twice there,
+about 1.3 times as long the second time); others +2%.
 
 ## Where the host's lock goes (`VICTORY_TRACE_LOCK=1`, 29 November)
 
@@ -941,6 +1386,33 @@ a remirror).
   reference, vertex and index buffer views, the pipeline) appear to clone or drop no `Rc` (not audited),
   and could then take only the list's own lock. That shortens the title threads' waits more than the hold (`hold_record_ms`,
   `record_calls`).
+
+## GPU time by shader (`VICTORY_TRACE_GPU_TIME=1`, 29 November)
+
+Apple GPUs cannot time an encoder (`sampleCountersInBuffer` asserts; `docs/native-host.md`), only a
+whole command buffer (`GPUEndTime - GPUStartTime`). Split the submissions with
+`VICTORY_PASSES_PER_BUFFER=<n>` (1 is exact per pass) and set `VICTORY_TRACE_GPU_TIME=1`: each
+completed command buffer's time is shared over the pipelines it encoded (`victory-metal`,
+`gputime.rs`), and every 64 presents one line is logged:
+
+```
+gpu time frames=64 buffers=<n> per_buffer=<n> busy_ms=<ms> unattributed_ms=<ms> (<p>%) shaders=<n> top: <ms>ms x<count> <kind> <name> | ...
+```
+
+- `top`: the 15 pipelines with the most GPU time since the last line, longest first. `kind` is
+  `compute` (`name` is the shader hash; `count` its dispatches), `draw` (`name` the vertex and pixel
+  hashes; `count` its draws), `blit` (`count` its ops) or `other` (a render pass with no draws).
+- Weighting: a command buffer's time is split evenly over its encoders, then within an encoder by
+  thread groups (`x*y*z`, compute) or draws (render). An encoder with an indirect dispatch, whose
+  group count the CPU does not know, weighs each dispatch 1. With `per_buffer=0` (no split) a whole
+  submission's time is shared by passes, which is only a rough guide.
+- Overlap: pieces may overlap on the GPU (a piece's `GPUStartTime` can precede the previous piece's
+  end; its wait counts as GPU time), and so may other queues' buffers. Each buffer counts only
+  `end - max(start, prev_end)` (never below 0), `prev_end` being the latest end seen in completion
+  order, so `busy_ms` is the time the GPU was busy, not the sum of overlapping buffers.
+- `unattributed_ms`: buffers that encoded no pass (waits and signals only). The present's own
+  command buffers are not counted.
+- Off, nothing is recorded (one flag check per encoder).
 
 ## Ray tracing: findings and plan (29 November)
 

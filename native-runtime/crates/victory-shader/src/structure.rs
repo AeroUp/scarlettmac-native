@@ -59,6 +59,10 @@ pub enum Atom {
     Opaque(Value, Value),
     /// A constant mask other than all lanes or none.
     Constant(u64),
+    /// Some lane of the console wave has its bit of the mask (a node of the same [`Bools`]) where
+    /// block `.1` ends: the same in every lane, like an SCC. The test of a loop whose lanes leave
+    /// together ([`Structured::converged`]).
+    Any(Bool, usize),
 }
 
 /// Reduced ordered binary decision diagrams over [`Atom`]s.
@@ -288,16 +292,19 @@ impl Bools {
     /// too large to finish.
     pub fn meet(&self, all: &[(Bool, bool)]) -> bool {
         let mut budget = MAX_MEET;
-        self.meet_in(all.to_vec(), &mut budget, &mut HashSet::new())
+        let mut all = all.to_vec();
+        self.meet_in(&mut all, &mut budget, &mut Set::default(), &mut Vec::new())
     }
 
     /// `refuted`: conditions no lane meets, so a split reaching them again
     /// stops at once (diagrams sharing most atoms reach the same ones often).
+    /// `spare`: lists for the splits below, reused rather than made for each.
     fn meet_in(
         &self,
-        mut all: Vec<(Bool, bool)>,
+        all: &mut Vec<(Bool, bool)>,
         budget: &mut usize,
-        refuted: &mut HashSet<Vec<(Bool, bool)>>,
+        refuted: &mut Set<Vec<(Bool, bool)>>,
+        spare: &mut Vec<Vec<(Bool, bool)>>,
     ) -> bool {
         let fails = |&(b, holds): &(Bool, bool)| b == if holds { Bool::FALSE } else { Bool::TRUE };
         if all.iter().any(fails) {
@@ -306,7 +313,7 @@ impl Bools {
         all.retain(|&(b, _)| b != Bool::FALSE && b != Bool::TRUE);
         all.sort_unstable();
         all.dedup();
-        if refuted.contains(&all) {
+        if refuted.contains(all.as_slice()) {
             return false;
         }
         if all.is_empty() || *budget == 0 {
@@ -315,18 +322,18 @@ impl Bools {
         *budget -= 1;
         let top = |b: Bool| self.nodes[b.0 as usize].0;
         let v = all.iter().map(|&(b, _)| top(b)).min().expect("not empty");
+        let mut next = spare.pop().unwrap_or_default();
         let met = [false, true].into_iter().any(|value| {
-            let next = all
-                .iter()
-                .map(|&(b, holds)| {
-                    let (lo, hi) = self.split(b, v);
-                    (if value { hi } else { lo }, holds)
-                })
-                .collect();
-            self.meet_in(next, budget, refuted)
+            next.clear();
+            next.extend(all.iter().map(|&(b, holds)| {
+                let (lo, hi) = self.split(b, v);
+                (if value { hi } else { lo }, holds)
+            }));
+            self.meet_in(&mut next, budget, refuted, spare)
         });
+        spare.push(next);
         if !met {
-            refuted.insert(all);
+            refuted.insert(all.clone());
         }
         met
     }
@@ -402,6 +409,165 @@ impl Bools {
         r
     }
 
+    /// A copy to make more nodes in (the `ite` cache left behind): node ids stay the same.
+    pub(crate) fn fork(&self) -> Bools {
+        Bools {
+            nodes: self.nodes.clone(),
+            unique: self.unique.clone(),
+            memo: Map::default(),
+            atoms: self.atoms.clone(),
+            born: self.born.clone(),
+            ids: self.ids.clone(),
+            overflow: self.overflow,
+        }
+    }
+
+    /// A function equal to `f` in every lane where `care` holds, and smaller than `f` if it can
+    /// be (Coudert and Madre's restrict): what `f` says in lanes outside `care` is left to
+    /// whatever makes it smallest. It tests only atoms `f` tests, so it can be written wherever
+    /// `f` can. `care` is first weakened to what it says about those atoms (the others
+    /// quantified out), which only widens the lanes it must agree in. The result is checked
+    /// ([`Bools::agree`]); if that fails, it is not smaller, `f` writes no select
+    /// ([`Bools::chooses`]) or the table would overflow, `f` is returned unchanged.
+    pub(crate) fn within(&mut self, f: Bool, care: Bool) -> Bool {
+        if self.overflow || care == Bool::TRUE || care == Bool::FALSE {
+            return f;
+        }
+        // Only a select costs much to write: a condition with none is left as it is.
+        if !self.chooses(f) {
+            return f;
+        }
+        let nodes = self.nodes.len();
+        // What the care set says about `f`'s atoms alone: the others quantified out once.
+        let mut keep = self.vars(f);
+        keep.sort_unstable();
+        let care = self.project(care, &keep, &mut Map::default());
+        let r = if care == Bool::TRUE { f } else { self.within_in(f, care, &mut Map::default()) };
+        if self.overflow {
+            // Undo every node made here: the caller's table stays as it was.
+            self.overflow = false;
+            self.nodes.truncate(nodes);
+            self.unique.retain(|_, b| (b.0 as usize) < nodes);
+            // A cache: its keys may name the nodes undone.
+            self.memo.clear();
+            return f;
+        }
+        if r != f && self.agree(r, f, care, &mut Set::default()) && self.size(r) < self.size(f) {
+            r
+        } else {
+            f
+        }
+    }
+
+    fn within_in(&mut self, f: Bool, c: Bool, memo: &mut Map<(Bool, Bool), Bool>) -> Bool {
+        if self.overflow {
+            return f;
+        }
+        // No lane: anything will do, and `f` itself is smallest to keep.
+        if c == Bool::FALSE || c == Bool::TRUE || f == Bool::TRUE || f == Bool::FALSE {
+            return f;
+        }
+        if f == c {
+            return Bool::TRUE;
+        }
+        if let Some(&r) = memo.get(&(f, c)) {
+            return r;
+        }
+        let (fv, flo, fhi) = self.nodes[f.0 as usize];
+        let (cv, clo, chi) = self.nodes[c.0 as usize];
+        let r = if cv < fv {
+            // `f` does not test `c`'s top atom: the lanes cared about are those of either value.
+            let c = self.or(clo, chi);
+            self.within_in(f, c, memo)
+        } else {
+            let (c0, c1) = self.split(c, fv);
+            if c0 == Bool::FALSE {
+                self.within_in(fhi, c1, memo)
+            } else if c1 == Bool::FALSE {
+                self.within_in(flo, c0, memo)
+            } else {
+                let lo = self.within_in(flo, c0, memo);
+                let hi = self.within_in(fhi, c1, memo);
+                self.mk(fv, lo, hi)
+            }
+        };
+        memo.insert((f, c), r);
+        r
+    }
+
+    /// `c` with every variable not in `keep` (sorted) existentially quantified.
+    fn project(&mut self, c: Bool, keep: &[u32], memo: &mut Map<Bool, Bool>) -> Bool {
+        if self.overflow {
+            return Bool::TRUE;
+        }
+        let (v, lo, hi) = self.nodes[c.0 as usize];
+        if v == TERMINAL {
+            return c;
+        }
+        // Nothing kept from here down, and a node is met by some lane.
+        if keep.last().is_none_or(|&last| v > last) {
+            return Bool::TRUE;
+        }
+        if let Some(&r) = memo.get(&c) {
+            return r;
+        }
+        let l = self.project(lo, keep, memo);
+        let h = self.project(hi, keep, memo);
+        let r = if keep.binary_search(&v).is_ok() { self.mk(v, l, h) } else { self.or(l, h) };
+        memo.insert(c, r);
+        r
+    }
+
+    /// Whether `a` and `b` are the same in every lane where `c` holds: a walk of the three
+    /// together that makes no node. The diagrams are canonical, so once `c` is true, `a` and `b`
+    /// agree only as the same node; until then `c` tests a variable, which the walk splits on.
+    fn agree(&self, a: Bool, b: Bool, c: Bool, seen: &mut Set<(Bool, Bool, Bool)>) -> bool {
+        if c == Bool::FALSE || a == b {
+            return true;
+        }
+        if c == Bool::TRUE {
+            return false;
+        }
+        if !seen.insert((a, b, c)) {
+            return true;
+        }
+        let top = |x: Bool| self.nodes[x.0 as usize].0;
+        let v = top(a).min(top(b)).min(top(c));
+        let ((a0, a1), (b0, b1), (c0, c1)) = (self.split(a, v), self.split(b, v), self.split(c, v));
+        self.agree(a0, b0, c0, seen) && self.agree(a1, b1, c1, seen)
+    }
+
+    /// Whether a node of `b` is written as a select: one whose low cofactor is not false and
+    /// whose high one is not true (the others are an `and`, an `or` or the atom).
+    pub(crate) fn chooses(&self, b: Bool) -> bool {
+        let (mut seen, mut stack) = (Seen::default(), vec![b]);
+        while let Some(b) = stack.pop() {
+            let (v, lo, hi) = self.nodes[b.0 as usize];
+            if v == TERMINAL || !seen.insert(b) {
+                continue;
+            }
+            if lo != Bool::FALSE && hi != Bool::TRUE {
+                return true;
+            }
+            stack.extend([lo, hi]);
+        }
+        false
+    }
+
+    /// The number of decision nodes of `b`.
+    pub(crate) fn size(&self, b: Bool) -> usize {
+        let (mut seen, mut stack, mut n) = (Seen::default(), vec![b], 0);
+        while let Some(b) = stack.pop() {
+            let (v, lo, hi) = self.nodes[b.0 as usize];
+            if v == TERMINAL || !seen.insert(b) {
+                continue;
+            }
+            n += 1;
+            stack.extend([lo, hi]);
+        }
+        n
+    }
+
     /// `b` with each atom that `known` decides replaced by its value. The
     /// atoms are replaced together, in one walk of `b`: cofactors for
     /// different variables commute, and a walk per atom made this cost the
@@ -456,6 +622,12 @@ pub struct Structured {
     pub reach: Vec<Bool>,
     /// The lane's bit of each lane-mask value, by its low dword's value.
     pub masks: Map<Value, Bool>,
+    /// A lane mask a join's phi takes along an edge, by block, edge (predecessor index) and the
+    /// mask's low dword, where a smaller function than [`Structured::masks`] gives the same bit
+    /// in every lane that takes the edge (those [`Structured::reach`] says enter the predecessor
+    /// and branch this way; [`Bools::within`]). Only those lanes read what the phi takes along
+    /// the edge. Not made in [`lockstep`], where every lane takes every edge.
+    pub joined: Map<(usize, usize, Value), Bool>,
     /// Lane masks not derived from EXEC or VALU results (constants, opaque
     /// values, uniform selects) resolved at uses such as `v_cndmask_b32`.
     pub other: Map<Value, Bool>,
@@ -476,6 +648,9 @@ pub struct Structured {
     pub discards: Map<(usize, usize), Bool>,
     /// Made by [`lockstep`]: the lowering runs the console wave's one PC in every lane.
     pub lockstep: bool,
+    /// Blocks whose branch tests an [`Atom::Any`]: the per-lane exits and back edges of loops whose
+    /// lanes leave together, as the console wave's do (`converged_loops`).
+    pub converged: Vec<usize>,
 }
 
 /// Whether every atom of `m` is uniform or the join of `v` itself: a mask the structurisation
@@ -536,8 +711,44 @@ pub fn lockstep(program: &Program) -> Result<Structured, ShaderError> {
 }
 
 fn structure_as(program: &Program, helpers: bool, lockstep: bool) -> Result<Structured, ShaderError> {
+    let none = (Set::default(), Vec::new());
+    let (first, mut unresolved) = structure_with(program, helpers, lockstep, none, HashSet::new())?;
+    if lockstep {
+        return Ok(first);
+    }
+    let converge = converged_loops(program, &first);
+    if converge.0.is_empty() {
+        return Ok(first);
+    }
+    // The joins found wrong per lane stay so, and so do the lane masks a loop whose lanes leave
+    // together joins at its header (a lane that left comes round with its own): each would
+    // otherwise cost a round of its own to find.
+    for &h in &converge.1 {
+        let phis = program.blocks[h].phis.iter();
+        unresolved.extend(phis.filter(|f| matches!(f.reg, Reg::S(_))).map(|f| f.value));
+    }
+    // shortcut: where the lanes cannot leave together (the conditions grow too large), they
+    // leave one by one as before.
+    match structure_with(program, helpers, lockstep, converge, unresolved) {
+        Ok((st, _)) => Ok(st),
+        Err(_) => Ok(first),
+    }
+}
+
+/// [`structure_as`] with the branches of `converge.0` taken by the whole console wave together,
+/// `converge.1` the headers of their loops, and the joins of `unresolved` known not to be
+/// constant. Also returns the joins found so in the end.
+fn structure_with(
+    program: &Program,
+    helpers: bool,
+    lockstep: bool,
+    converge: (Set<usize>, Vec<usize>),
+    unresolved: HashSet<Value>,
+) -> Result<(Structured, HashSet<Value>), ShaderError> {
     let mut l = Lanes::new(program)?;
     l.lockstep = lockstep;
+    (l.converge, l.headers) = converge;
+    l.unresolved = unresolved;
     if !helpers {
         l.kills.clear();
     }
@@ -546,7 +757,13 @@ fn structure_as(program: &Program, helpers: bool, lockstep: bool) -> Result<Stru
         let cond = l.paths()?;
         let wrong = l.wrong_joins(&cond);
         if wrong.is_empty() {
-            return l.finish(&execs, kill_lanes, &cond);
+            // Facts assumed at loop headers that the back edges do not keep: not assumed again.
+            let broken = l.broken_facts(&cond);
+            if broken.is_empty() {
+                let unresolved = std::mem::take(&mut l.unresolved);
+                return Ok((l.finish(&execs, kill_lanes, &cond)?, unresolved));
+            }
+            l.dropped.extend(broken);
         }
         l.unresolved.extend(wrong);
         l.reset();
@@ -627,6 +844,14 @@ struct Lanes<'a> {
     kills: HashSet<(usize, usize)>,
     /// [`lockstep`]: SCC of a mask operation is a wave-wide test, not the lane's bit.
     lockstep: bool,
+    /// Blocks whose per-lane branch the whole console wave takes together ([`converged_loops`]).
+    converge: Set<usize>,
+    /// Per such block: its branch's condition, an [`Atom::Any`] (`when` holds the edges').
+    any_when: Vec<Option<Bool>>,
+    /// The headers of the loops of `converge` ([`Lanes::loop_facts`]).
+    headers: Vec<usize>,
+    /// Facts of [`Lanes::loop_facts`] found not to hold: (header, the other mask's low dword).
+    dropped: Set<(usize, Value)>,
 }
 
 /// A mask join taken as `value` in every lane that reaches `block`: each
@@ -694,6 +919,10 @@ impl<'a> Lanes<'a> {
             restored_const: Map::default(),
             kills: HashSet::new(),
             lockstep: false,
+            converge: Set::default(),
+            any_when: vec![None; blocks.len()],
+            headers: Vec::new(),
+            dropped: Set::default(),
         };
         for block in blocks {
             if let Exit::Branch { taken, not_taken } = block.exit
@@ -782,6 +1011,7 @@ impl<'a> Lanes<'a> {
         self.joins.clear();
         self.first.fill(Bool::FALSE);
         self.when.fill(None);
+        self.any_when.fill(None);
         self.active.clear();
     }
 
@@ -900,6 +1130,9 @@ impl<'a> Lanes<'a> {
                     } else if self.kill_exit(not_taken) {
                         w = Bool::TRUE;
                     }
+                }
+                if self.converge.contains(&b) {
+                    w = self.leave_together(b, last, w);
                 }
                 self.when[b] = Some(w);
             }
@@ -1085,17 +1318,25 @@ impl<'a> Lanes<'a> {
                 Exit::End => LaneExit::End,
                 Exit::Indirect => LaneExit::Indirect,
                 Exit::Branch { taken, not_taken } => LaneExit::Branch {
-                    when: b.given(self.when[n].unwrap_or(Bool::FALSE), cond[n]),
+                    when: match self.any_when[n] {
+                        Some(any) => any,
+                        None => b.given(self.when[n].unwrap_or(Bool::FALSE), cond[n]),
+                    },
                     taken,
                     not_taken,
                 },
             })
             .collect();
+        let converged: Vec<usize> =
+            (0..blocks.len()).filter(|&n| self.any_when[n].is_some()).collect();
         if self.b.overflow {
             return Err(TOO_LARGE);
         }
+        let masks: Map<Value, Bool> = self.masks.iter().map(|(&(lo, _), &m)| (lo, m)).collect();
+        let joined = if self.lockstep { Map::default() } else { self.joined(&masks, cond) };
         Ok(Structured {
-            masks: self.masks.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
+            masks,
+            joined,
             other: self.other.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
             highs: self
                 .masks
@@ -1121,7 +1362,43 @@ impl<'a> Lanes<'a> {
             guards,
             reach: cond.to_vec(),
             lockstep: self.lockstep,
+            converged,
         })
+    }
+
+    /// [`Structured::joined`].
+    fn joined(
+        &mut self,
+        masks: &Map<Value, Bool>,
+        cond: &[Bool],
+    ) -> Map<(usize, usize, Value), Bool> {
+        let p = self.p;
+        let mut joined = Map::default();
+        for (block, b) in p.blocks.iter().enumerate() {
+            if b.phis.is_empty() {
+                continue;
+            }
+            for n in 0..self.incoming[block].len() {
+                let (q, taken) = self.incoming[block][n];
+                if b.preds.get(n) != Some(&q) {
+                    continue;
+                }
+                // Lanes taking the edge: those entering `q` that branch this way (either way
+                // when both edges lead here, as the lowering joins them in one block).
+                let both =
+                    p.blocks[q].exit.successors().iter().filter(|&&s| s == block).count() > 1;
+                let care = if both { cond[q] } else { self.edge(cond[q], q, taken) };
+                for phi in &b.phis {
+                    let Some(&arg) = phi.args.get(n) else { continue };
+                    let Some(&m) = masks.get(&arg) else { continue };
+                    let r = self.b.within(m, care);
+                    if r != m {
+                        joined.insert((block, n, arg), r);
+                    }
+                }
+            }
+        }
+        joined
     }
 
     fn key(&self, value: impl Fn(Reg) -> Option<Value>, code: u8) -> Option<Key> {
@@ -2252,13 +2529,171 @@ impl<'a> Lanes<'a> {
         }
     }
 
+    /// The branch `inst` ending block `b` of a loop whose lanes leave together
+    /// ([`converged_loops`]), `w` its per-lane condition: it tests whether some lane of the
+    /// console wave has the bit of the mask it reads (EXEC; VCC and EXEC; a mask operation's
+    /// SCC), as the console does, and not the lane's own bit. A lane whose EXEC bit is off then
+    /// goes round with the others. The branch's own condition is the [`Atom::Any`] alone
+    /// (`any_when`); the edges' (returned) also say that a lane with the bit goes the way of
+    /// "some lane", which the atom alone does not tell the diagrams.
+    fn leave_together(&mut self, b: usize, inst: &Inst, w: Bool) -> Bool {
+        let exec = self.exec(inst);
+        let (m, some) = match inst.name() {
+            "s_cbranch_execz" => (exec, false),
+            "s_cbranch_execnz" => (exec, true),
+            n @ ("s_cbranch_vccz" | "s_cbranch_vccnz") => {
+                let vcc = match self.key(|r| inst.read(r), VCC) {
+                    Some(k) => self.mask(k).0,
+                    None => Bool::FALSE,
+                };
+                (self.b.and(vcc, exec), n.ends_with("nz"))
+            }
+            n @ ("s_cbranch_scc0" | "s_cbranch_scc1") => {
+                match inst.read(Reg::Scc).and_then(|scc| self.scc_lane.get(&scc)) {
+                    Some(&m) => (m, n == "s_cbranch_scc1"),
+                    None => return w,
+                }
+            }
+            _ => return w,
+        };
+        if m == Bool::TRUE || m == Bool::FALSE {
+            return w;
+        }
+        let any = self.b.atom(Atom::Any(m, b), self.index[b]);
+        let either = self.b.or(any, m);
+        let (edge, own) = if some {
+            (either, any)
+        } else {
+            (self.b.not(either), self.b.not(any))
+        };
+        self.any_when[b] = Some(own);
+        edge
+    }
+
+    /// The facts assumed at the header `h` of a loop whose lanes leave together, as
+    /// `(other mask's low dword, fact)`: for each lane mask `y` the header joins besides EXEC,
+    /// "a lane that came in with EXEC on has EXEC or `y`" (`!e | exec | y`, `e` EXEC on entry).
+    ///
+    /// A lane that left such a loop goes round with EXEC off, and the diagrams cannot see that
+    /// the loop keeps a lane that left in the mask it left by: LLVM's loops gather the lanes
+    /// done in a mask (`s_or_b64 done, vcc, done; s_andn2_b64 exec, exec, done`) and restore
+    /// EXEC from it after the loop (`s_or_b64 exec, exec, done`). Without the fact, every lane
+    /// after the loop would be guarded by `exec | done` of its last iteration, which always
+    /// holds. A fact holds as the lanes come in from before the loop (EXEC is then `e`); it is
+    /// kept only if every back edge keeps it too where it held at the header
+    /// ([`Lanes::broken_facts`]), so what remains holds whenever a lane enters the header.
+    fn loop_facts(&mut self, h: usize) -> Vec<(Value, Bool)> {
+        let p = self.p;
+        let phis = &p.blocks[h].phis;
+        let pair = |code: u8| {
+            let lo = phis.iter().position(|f| f.reg == Reg::S(code))?;
+            let hi = if p.wave64 {
+                phis.iter().position(|f| f.reg == Reg::S(code + 1))?
+            } else {
+                lo
+            };
+            Some((lo, hi))
+        };
+        let forward: Vec<usize> = (0..self.incoming[h].len())
+            .filter(|&n| self.index[self.incoming[h][n].0] < self.index[h])
+            .collect();
+        let (Some((xl, xh)), &[n]) = (pair(EXEC), &forward[..]) else { return Vec::new() };
+        let key = |l: usize, k: usize, n: Option<usize>| match n {
+            Some(n) => (phis[l].args[n], phis[k].args[n]),
+            None => (phis[l].value, phis[k].value),
+        };
+        let known = |m: &Map<Key, Bool>, o: &Map<Key, Bool>, k: Key| {
+            m.get(&k).or_else(|| o.get(&k)).copied()
+        };
+        let (Some(x), Some(e)) = (
+            known(&self.masks, &self.other, key(xl, xh, None)),
+            known(&self.masks, &self.other, key(xl, xh, Some(n))),
+        ) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for f in phis {
+            let Reg::S(code) = f.reg else { continue };
+            if code == EXEC || code == EXEC + 1 || p.wave64 && code % 2 == 1 {
+                continue;
+            }
+            let Some((yl, yh)) = pair(code) else { continue };
+            if self.dropped.contains(&(h, f.value)) {
+                continue;
+            }
+            let Some(y) = known(&self.masks, &self.other, key(yl, yh, None)) else { continue };
+            let ne = self.b.not(e);
+            let xy = self.b.or(x, y);
+            out.push((f.value, self.b.or(ne, xy)));
+        }
+        out
+    }
+
+    /// The facts of [`Lanes::loop_facts`] that a back edge does not keep, given `cond`.
+    fn broken_facts(&mut self, cond: &[Bool]) -> Vec<(usize, Value)> {
+        let p = self.p;
+        let mut broken = Vec::new();
+        for h in self.headers.clone() {
+            let facts = self.loop_facts(h);
+            if facts.is_empty() {
+                continue;
+            }
+            let phis = &p.blocks[h].phis;
+            let find = |code: u8| phis.iter().position(|f| f.reg == Reg::S(code));
+            let half = |l: usize| {
+                let Reg::S(code) = phis[l].reg else { return Some(l) };
+                if p.wave64 { find(code + 1) } else { Some(l) }
+            };
+            let Some(xl) = find(EXEC) else { continue };
+            let Some(xh) = half(xl) else { continue };
+            for n in 0..self.incoming[h].len() {
+                let (q, taken) = self.incoming[h][n];
+                if self.index[q] < self.index[h] {
+                    continue;
+                }
+                let at = |l: usize, k: usize| (phis[l].args[n], phis[k].args[n]);
+                let e = self.edge(cond[q], q, taken);
+                let x = self.mask(at(xl, xh)).0;
+                for &(y, _) in &facts {
+                    if broken.contains(&(h, y)) {
+                        continue;
+                    }
+                    let Some(yl) = phis.iter().position(|f| f.value == y) else { continue };
+                    let Some(yh) = half(yl) else { continue };
+                    // Where the fact's entry mask is off it holds anyway: only `x | y` is checked,
+                    // in the lanes taking the back edge that came in with EXEC on.
+                    let fwd = (0..self.incoming[h].len())
+                        .find(|&k| self.index[self.incoming[h][k].0] < self.index[h]);
+                    let Some(fwd) = fwd else { continue };
+                    let entry = self.mask((phis[xl].args[fwd], phis[xh].args[fwd])).0;
+                    let yv = self.mask(at(yl, yh)).0;
+                    let xy = self.b.or(x, yv);
+                    let ne = self.b.not(entry);
+                    let fact = self.b.or(ne, xy);
+                    if !self.b.implies(e, fact) {
+                        broken.push((h, y));
+                    }
+                }
+            }
+        }
+        broken
+    }
+
     /// What a lane knows on entering each block, to a fixpoint. A loop
     /// header forgets what the back edge says about atoms the loop redefines.
+    /// The header of a loop whose lanes leave together also knows its
+    /// [`Lanes::loop_facts`].
     fn paths(&mut self) -> Result<Vec<Bool>, ShaderError> {
         let n = self.p.blocks.len();
         let mut cond = vec![Bool::FALSE; n];
         if let Some(&entry) = self.order.first() {
             cond[entry] = Bool::TRUE;
+        }
+        let mut facts = vec![Bool::TRUE; n];
+        for h in self.headers.clone() {
+            for (_, f) in self.loop_facts(h) {
+                facts[h] = self.b.and(facts[h], f);
+            }
         }
         for _ in 0..MAX_ROUNDS {
             let mut changed = false;
@@ -2273,6 +2708,7 @@ impl<'a> Lanes<'a> {
                     }
                     c = self.b.or(c, e);
                 }
+                c = self.b.and(c, facts[s]);
                 if c != cond[s] {
                     cond[s] = c;
                     changed = true;
@@ -2307,6 +2743,252 @@ fn check_reducible(p: &Program, order: &[usize], index: &[usize]) -> Result<(), 
         }),
         None => Ok(()),
     }
+}
+
+/// The loops whose lanes must leave together, as the console wave's do: the blocks of their
+/// per-lane exits and back edges, which then test whether some lane of the wave is still on
+/// ([`Atom::Any`]).
+///
+/// The per-lane form lets each lane leave a loop on its own, and what runs after it then relies
+/// on the host compiler running the lanes that left early together with those that left last,
+/// which DXIL does not promise and Apple's compiler does not always do. That matters only where
+/// something after the loop looks at other lanes, or at what a lane mask the loop wrote holds in
+/// lanes that left early (on the console a compare in a later iteration writes 0 there):
+/// [`crosses_lanes`], [`reads_loop_masks`]. Every other loop keeps per-lane exits, which need no
+/// guards in its body.
+///
+/// Not a waterfall loop (one block reading the first lane): its reads are each lane's own, so
+/// every lane leaves it after one pass. Reads inside a loop's own body of lanes that left it
+/// early are not looked for.
+fn converged_loops(p: &Program, st: &Structured) -> (Set<usize>, Vec<usize>) {
+    let n = p.blocks.len();
+    let order = crate::ir::reverse_postorder(&p.blocks);
+    let mut index = vec![usize::MAX; n];
+    for (i, &b) in order.iter().enumerate() {
+        index[b] = i;
+    }
+    let succ = |b: usize| p.blocks[b].exit.successors();
+    // Natural loops, by header (the graph is reducible).
+    let mut loops: Vec<(usize, Vec<bool>)> = Vec::new();
+    for &q in &order {
+        for h in succ(q) {
+            if index[h] > index[q] {
+                continue;
+            }
+            let k = match loops.iter().position(|l| l.0 == h) {
+                Some(k) => k,
+                None => {
+                    loops.push((h, vec![false; n]));
+                    loops.len() - 1
+                }
+            };
+            let body = &mut loops[k].1;
+            body[h] = true;
+            let mut stack = vec![q];
+            while let Some(x) = stack.pop() {
+                if index[x] == usize::MAX || std::mem::replace(&mut body[x], true) {
+                    continue;
+                }
+                stack.extend(p.blocks[x].preds.iter().copied());
+            }
+        }
+    }
+    let (mut out, mut headers) = (Set::default(), Vec::new());
+    if loops.is_empty() {
+        return (out, headers);
+    }
+    let per_lane: Vec<bool> = (0..n)
+        .map(|b| {
+            matches!(st.exits[b], LaneExit::Branch { when, .. }
+                if st.bools.support(when).iter().any(|a| !matches!(a, Atom::Uniform(_))))
+        })
+        .collect();
+    // Blocks that read other lanes.
+    let crossing: Vec<bool> = (0..n)
+        .map(|b| p.blocks[b].insts.iter().any(|i| crosses_lanes(p, st, b, i)))
+        .collect();
+    for (h, body) in loops {
+        let leaves: Vec<usize> = (0..n)
+            .filter(|&b| body[b] && per_lane[b] && succ(b).iter().any(|&s| s == h || !body[s]))
+            .collect();
+        let waterfall = (0..n).all(|b| body[b] == (b == h)) && waterfall_block(p, h);
+        if leaves.is_empty() || waterfall {
+            continue;
+        }
+        // The blocks run after the loop (an outer loop's included; the loop's own are not).
+        let mut after = vec![false; n];
+        let mut stack: Vec<usize> = (0..n)
+            .filter(|&b| body[b])
+            .flat_map(succ)
+            .filter(|&s| !body[s])
+            .collect();
+        while let Some(x) = stack.pop() {
+            if body[x] || std::mem::replace(&mut after[x], true) {
+                continue;
+            }
+            stack.extend(succ(x));
+        }
+        if (0..n).any(|b| after[b] && crossing[b])
+            || reads_loop_masks(p, st, &order, &body, &after)
+        {
+            out.extend(leaves);
+            headers.push(h);
+        }
+    }
+    (out, headers)
+}
+
+/// A loop of one block that reads the first lane: a waterfall loop, whose first-lane reads are
+/// each lane's own on the host.
+fn waterfall_block(p: &Program, b: usize) -> bool {
+    p.blocks[b].exit.successors().contains(&b)
+        && p.blocks[b].insts.iter().any(|i| i.name() == "v_readfirstlane_b32")
+}
+
+/// Whether code in the blocks `after` a loop (of blocks `body`) reads a lane mask the loop wrote,
+/// such as VCC from its last compare. On the console a compare in a later iteration writes 0 for
+/// a lane that has left; here that lane keeps its own last compare. (Reading other lanes,
+/// [`crosses_lanes`], is the other way code after a loop sees the lanes that left it early.)
+///
+/// Such masks are those the loop's instructions and joins write, other than EXEC, and what
+/// scalar code after the loop computes from them, other than EXEC. The masks EXEC is computed
+/// from in the loop (the lanes done, the exit compare) are no such read where they rebuild EXEC
+/// after it: a lane that left holds the same bit of them there as on the console (done, not on).
+fn reads_loop_masks(
+    p: &Program,
+    st: &Structured,
+    order: &[usize],
+    body: &[bool],
+    after: &[bool],
+) -> bool {
+    let is_mask = |v: Value| {
+        st.masks.contains_key(&v) || st.other.contains_key(&v) || st.highs.contains_key(&v)
+    };
+    let exec = |r: Reg| matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1);
+    // The masks EXEC is computed from in the loop.
+    let mut leaving: Set<Value> = Set::default();
+    for (b, block) in p.blocks.iter().enumerate() {
+        if !body[b] {
+            continue;
+        }
+        for inst in &block.insts {
+            if inst.writes.iter().any(|w| exec(w.0)) {
+                leaving.extend(inst.reads.iter().filter(|r| !exec(r.0)).map(|r| r.1));
+            }
+        }
+    }
+    let mut tainted: Set<Value> = Set::default();
+    for (b, block) in p.blocks.iter().enumerate() {
+        if !body[b] {
+            continue;
+        }
+        let phis = block.phis.iter().map(|f| (f.reg, f.value));
+        let writes = block.insts.iter().flat_map(|i| i.writes.iter().copied());
+        for (r, v) in phis.chain(writes) {
+            if matches!(r, Reg::S(_)) && !exec(r) && is_mask(v) {
+                tainted.insert(v);
+            }
+        }
+    }
+    if tainted.is_empty() {
+        return false;
+    }
+    // What scalar code and joins after the loop compute from them (in program order, again
+    // only where a join takes a value from a later block).
+    loop {
+        let n = tainted.len();
+        for &b in order {
+            if !after[b] {
+                continue;
+            }
+            let block = &p.blocks[b];
+            for f in &block.phis {
+                if !exec(f.reg) && f.args.iter().any(|a| tainted.contains(a)) {
+                    tainted.insert(f.value);
+                }
+            }
+            for inst in &block.insts {
+                if matches!(inst.fields, Fields::Sop { .. })
+                    && !inst.writes.iter().any(|w| exec(w.0))
+                    && inst.reads.iter().any(|r| tainted.contains(&r.1))
+                {
+                    tainted.extend(inst.writes.iter().map(|w| w.1));
+                }
+            }
+        }
+        if tainted.len() == n {
+            break;
+        }
+    }
+    for (b, block) in p.blocks.iter().enumerate() {
+        if !after[b] {
+            continue;
+        }
+        for inst in &block.insts {
+            let read = |v: &Value| tainted.contains(v);
+            let observes = if matches!(inst.fields, Fields::Sop { .. }) {
+                // EXEC rebuilt after the loop from a mask it was not computed from in the loop.
+                inst.writes.iter().any(|w| exec(w.0))
+                    && inst.reads.iter().any(|r| read(&r.1) && !leaving.contains(&r.1))
+            } else {
+                // A select, a carry-in, a branch on VCC or SCC.
+                inst.reads.iter().any(|r| read(&r.1))
+            };
+            if observes {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether `inst`, in block `b`, reads other lanes on the host, where a lane that left a loop
+/// early and runs apart from the others would be missed. A waterfall loop's first-lane read is
+/// the lane's own; a lane write and a spilled scalar read back are each lane's alone.
+fn crosses_lanes(p: &Program, st: &Structured, b: usize, inst: &Inst) -> bool {
+    let n = inst.name();
+    let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
+    let mask_operand = |op: &Operand| {
+        matches!(*op, Operand::Scalar { code, .. }
+            if code != NULL && inst.read(Reg::S(code)).is_some_and(is_mask))
+    };
+    let whole_wave = match &inst.fields {
+        Fields::Sop { src, .. } => match n {
+            "s_or_saveexec_b64" | "s_or_saveexec_b32" => src.first() == Some(&Operand::Const(193)),
+            "s_nand_saveexec_b64" | "s_nand_saveexec_b32" => {
+                src.first() == Some(&Operand::Const(128))
+            }
+            _ => false,
+        },
+        _ => false,
+    };
+    // A lane mask read as a number (as `emit::lower`'s `reads_mask_as_data`), such as a lane count
+    // (`v_mbcnt` of EXEC). Not a mask spilled to a VGPR lane: each lane writes its own.
+    let as_data = match &inst.fields {
+        _ if n == "v_writelane_b32" => false,
+        Fields::Sop { .. }
+            if inst.writes.iter().any(|&(r, w)| matches!(r, Reg::S(_)) && is_mask(w)) =>
+        {
+            false
+        }
+        Fields::Sop { src, .. } => src.iter().any(mask_operand),
+        Fields::Valu(v) if n != "v_cndmask_b32" && !n.contains("_co_ci_") => {
+            v.src.iter().any(mask_operand)
+        }
+        _ => false,
+    };
+    let restored = n == "v_readlane_b32"
+        && inst.writes.first().is_some_and(|w| st.restored.contains_key(&w.1));
+    (n == "v_readlane_b32" && !restored)
+        || (n == "v_readfirstlane_b32" && !waterfall_block(p, b))
+        || n.starts_with("ds_swizzle")
+        || n.contains("permute")
+        || n.starts_with("v_permlane")
+        || matches!(n, "ds_append" | "ds_consume")
+        || n.contains("addtid")
+        || matches!(&inst.fields, Fields::Valu(v) if v.dpp.is_some())
+        || whole_wave
+        || as_data
 }
 
 /// What `v`, which `inst` writes, is a copy of: the SGPR an `s_mov` moves (each dword of a pair
@@ -2569,6 +3251,63 @@ mod tests {
             s.bools.node(when),
             Some((Atom::Lane(_), Bool::TRUE, Bool::FALSE))
         ));
+    }
+
+    /// `divergent_loop_exits_per_lane`'s loop, then `tail`.
+    fn loop_then(tail: &[u32]) -> Program {
+        let mut w = vec![
+            0xBE82_0480, // s_mov_b64 s[2:3], 0
+            0x4A00_0081, // 4: v_add_nc_u32 v0, 1, v0
+            0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+            0x8882_026A, // s_or_b64 s[2:3], vcc, s[2:3]
+            0x8AFE_027E, // s_andn2_b64 exec, exec, s[2:3]
+            0xBF89_FFFB, // s_cbranch_execnz -> 4
+            0x88FE_027E, // s_or_b64 exec, exec, s[2:3]
+        ];
+        w.extend(tail);
+        w.push(S_ENDPGM);
+        build(&w, true)
+    }
+
+    /// Whether block `b` branches on whether some lane of the wave is on.
+    fn tests_any(s: &Structured, b: usize) -> bool {
+        matches!(s.exits[b], LaneExit::Branch { when, .. }
+            if matches!(s.bools.support(when)[..], [Atom::Any(..)]))
+    }
+
+    #[test]
+    fn lanes_leave_a_loop_together_where_a_lane_read_follows() {
+        // v_readlane_b32 s4, v0, 1
+        let s = structure(&loop_then(&[0xD760_0004, 0x0001_0300])).unwrap();
+        assert_eq!(s.converged, [1]);
+        assert!(tests_any(&s, 1), "{:?}", s.exits);
+        // The lanes that left go round with EXEC off: the body is guarded.
+        assert!(s.guards[1].iter().any(Option::is_some), "{:?}", s.guards);
+        // After it every lane that came in is on again (`exec | done`, `Lanes::loop_facts`).
+        let s = structure(&loop_then(&[0xD760_0004, 0x0001_0300, 0x7E02_0280])).unwrap();
+        assert!(s.guards[2].iter().all(Option::is_none), "{:?}", s.guards);
+        // So does a first-lane read, DPP, or VCC from the loop's last compare.
+        for tail in [
+            &[0x7E02_0500][..], // v_readfirstlane_b32 s1, v0
+            &[0x7E02_02FA, 0xFF01_1100], // v_mov_b32_dpp v1, v0 row_shr:1
+            &[0x0202_0280], // v_cndmask_b32 v1, 0, v1, vcc
+        ] {
+            let s = structure(&loop_then(tail)).unwrap();
+            assert!(tests_any(&s, 1), "{tail:x?}: {:?}", s.exits);
+        }
+    }
+
+    #[test]
+    fn lanes_leave_a_loop_one_by_one_where_nothing_reads_other_lanes() {
+        for tail in [
+            &[0x7E02_0280][..], // v_mov_b32 v1, 0
+            // A fresh compare: VCC no longer the loop's.
+            &[0x7D84_0080, 0x0202_0280], // v_cmp_eq_u32 vcc, 0, v0; v_cndmask_b32 v1, 0, v1, vcc
+        ] {
+            let s = structure(&loop_then(tail)).unwrap();
+            assert!(s.converged.is_empty(), "{tail:x?}");
+            assert_eq!(guarded(&s), 0, "{tail:x?}: {:?}", s.guards);
+        }
     }
 
     #[test]
@@ -3366,6 +4105,61 @@ mod tests {
     }
 
     #[test]
+    fn within_agrees_where_the_care_set_holds_and_is_no_larger() {
+        let (mut b, xs) = atoms(12);
+        let mut shrunk = 0;
+        for seed in 0..200 {
+            let f = mixed(&mut b, &xs, seed, 24);
+            let care = mixed(&mut b, &xs, seed ^ 0x51ed, 2 + seed as usize % 12);
+            let r = b.within(f, care);
+            assert!(b.size(r) <= b.size(f), "seed {seed}");
+            if r != f {
+                shrunk += 1;
+            }
+            let (fs, rs) = (b.vars(f), b.vars(r));
+            assert!(rs.iter().all(|v| fs.contains(v)), "seed {seed}: an atom `f` does not test");
+            for bits in 0..1u64 << 12 {
+                if value_at(&b, care, bits) {
+                    let (rv, fv) = (value_at(&b, r, bits), value_at(&b, f, bits));
+                    assert_eq!(rv, fv, "seed {seed}, {bits:b}");
+                }
+            }
+        }
+        assert!(shrunk > 50, "{shrunk} of 200 made smaller");
+        // No lane, or every lane: `f` as it is.
+        let f = mixed(&mut b, &xs, 7, 24);
+        assert_eq!(b.within(f, Bool::FALSE), f);
+        assert_eq!(b.within(f, Bool::TRUE), f);
+        // A select whose condition the care set decides: the arm taken.
+        let f = b.ite(xs[0], xs[1], xs[2]);
+        assert_eq!(b.within(f, xs[0]), xs[1]);
+        let n0 = b.not(xs[0]);
+        assert_eq!(b.within(f, n0), xs[2]);
+        // A condition with no select is left as it is.
+        let g = b.and(xs[0], xs[1]);
+        assert_eq!(b.within(g, xs[1]), g);
+    }
+
+    #[test]
+    fn within_undoes_its_nodes_when_the_table_overflows() {
+        let (mut b, xs) = atoms(12);
+        let f = mixed(&mut b, &xs, 3, 24);
+        let care = mixed(&mut b, &xs, 4, 6);
+        let nodes = b.nodes.len();
+        // Room for no new node.
+        let fill = MAX_NODES - nodes;
+        b.nodes.extend(std::iter::repeat_n((TERMINAL, Bool::FALSE, Bool::FALSE), fill));
+        let r = b.within(f, care);
+        assert!(!b.overflow);
+        assert_eq!(b.nodes.len(), MAX_NODES);
+        for bits in 0..1u64 << 12 {
+            if value_at(&b, care, bits) {
+                assert_eq!(value_at(&b, r, bits), value_at(&b, f, bits), "{bits:b}");
+            }
+        }
+    }
+
+    #[test]
     fn given_matches_a_walk_per_variable() {
         let (mut b, xs) = atoms(12);
         for seed in 0..60 {
@@ -3381,6 +4175,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// [`Bools::meet`] (its splits reuse their lists) is exactly whether some assignment of the
+    /// atoms meets every condition, for lists of up to four conditions, constants and repeats
+    /// among them, asked one after another.
+    #[test]
+    fn meet_is_whether_some_assignment_meets_every_condition() {
+        let (mut b, xs) = atoms(10);
+        let mut fs = vec![Bool::FALSE, Bool::TRUE];
+        for seed in 0..24 {
+            fs.push(mixed(&mut b, &xs, seed, 1 + seed as usize % 12));
+        }
+        let (mut met, mut refuted) = (0, 0);
+        for seed in 0..400u64 {
+            let pick = |k: u64| seed.wrapping_mul(0x9e37_79b9).rotate_left(7 * k as u32);
+            let all: Vec<(Bool, bool)> = (0..1 + seed % 4)
+                .map(|k| (fs[pick(k) as usize % fs.len()], pick(k + 5) % 2 == 0))
+                .collect();
+            let some = (0..1u64 << 10).any(|bits| {
+                all.iter().all(|&(f, holds)| value_at(&b, f, bits) == holds)
+            });
+            assert_eq!(b.meet(&all), some, "seed {seed}: {all:?}");
+            if some { met += 1 } else { refuted += 1 }
+        }
+        assert!(met > 40 && refuted > 40, "{met} met, {refuted} refuted");
     }
 
     #[test]

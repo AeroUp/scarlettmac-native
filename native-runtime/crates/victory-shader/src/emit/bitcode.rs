@@ -497,6 +497,31 @@ impl Module {
     pub fn terminate(&mut self, block: usize, t: Term) {
         self.blocks[block].term = Some(t);
     }
+    /// Splits `block` where it now ends: its phis and instructions so far move to a new block,
+    /// which every branch to `block` now enters, and `block` keeps only its terminator (if it has
+    /// one yet). What is added to `block` from here on runs after what it held, and a value made
+    /// there before still dominates it. The new block (no terminator yet) is returned.
+    pub fn split_before_end(&mut self, block: usize) -> usize {
+        let head = self.new_block();
+        self.blocks[head].phis = std::mem::take(&mut self.blocks[block].phis);
+        self.blocks[head].body = std::mem::take(&mut self.blocks[block].body);
+        let to = |x: &mut usize| {
+            if *x == block {
+                *x = head;
+            }
+        };
+        for b in &mut self.blocks {
+            match &mut b.term {
+                Some(Term::Br(x)) => to(x),
+                Some(Term::CondBr(_, x, y)) => {
+                    to(x);
+                    to(y);
+                }
+                _ => {}
+            }
+        }
+        head
+    }
 
     pub fn md_str(&mut self, s: &str) -> Md {
         self.mds.push(MdDef::Str(s.into()));
@@ -610,6 +635,16 @@ impl Module {
         calls
             .filter(|&&i| plan.live[i as usize])
             .filter(|&&i| matches!(self.insts[i as usize].op, Op::Call(f, _) if self.funcs[f as usize].name == name))
+            .count()
+    }
+
+    /// Selects that [`Module::write`] writes.
+    #[cfg(test)]
+    pub fn written_selects(&self) -> usize {
+        let plan = self.plan();
+        plan.layout.iter().flat_map(|&b| &self.blocks[b].body)
+            .filter(|&&i| plan.live[i as usize])
+            .filter(|&&i| matches!(self.insts[i as usize].op, Op::Select(..)))
             .count()
     }
 

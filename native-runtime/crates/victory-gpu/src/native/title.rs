@@ -265,6 +265,11 @@ pub struct Title<B: PresentBackend> {
     /// (they would cost a command buffer and its fence and do nothing). A segment that waits is
     /// kept even when it has no commands: its waits still have to hold the queue.
     pub skip_empty_lists: bool,
+    /// `VICTORY_TARGET_SYNC_NAMED=1`: a texture made for the GPU to write (render target, depth,
+    /// unordered access) that the GPU has not written takes a change the scanner or a probe found
+    /// in its title memory only at a submission whose tables or commands name it, or when the GPU
+    /// first writes it ([`super::textures::waits_for_name`]). Off by default.
+    pub target_sync_named: bool,
     /// Sample textures straight from title memory where the layout allows it
     /// ([`super::textures::Title::zero_copy_texture`]): on unless `VICTORY_TEXTURE_ZERO_COPY=0`,
     /// and off in tests unless one turns it on (they fill title memory with solid bytes, which a
@@ -392,6 +397,7 @@ impl<B: PresentBackend> Title<B> {
             shaders: Default::default(),
             compile_wait: std::time::Duration::MAX,
             skip_empty_lists: crate::switch::on("VICTORY_SKIP_EMPTY_LISTS"),
+            target_sync_named: crate::switch::on("VICTORY_TARGET_SYNC_NAMED"),
             zero_copy: cfg!(not(test)) && crate::native::textures::zero_copy_on(),
             release_pages: cfg!(not(test)) && crate::native::textures::release_pages_on(),
             release_streamed: cfg!(not(test)) && crate::native::textures::release_streamed_on(),
