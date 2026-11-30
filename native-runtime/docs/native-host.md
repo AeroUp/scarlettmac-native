@@ -3524,6 +3524,26 @@ A second run (`VICTORY_TRACE_TARGETS=1`) settled why `gpu_written` is never set 
 
 The same run's `apply_ms` (median 156 ms in the world) was 96 ms of texture bookkeeping under the lock (`keep_named` 55 ms, of which nearly all is `NativeHost::resources_named` reading every table span of every draw with a `mach_vm_read_overwrite` and decoding each record, and `sync_jobs_bounded` 37 ms) and 57 ms of uploads (`sync_apply`, mostly those 4K targets). `keep_named` runs at every submission once any copy was given up and not made again (`names_wanted`, `any_evicted`).
 
+### The G-buffer's shards: a mesh program's first-lane read was each host wave's (#517)
+
+With the world drawing, the G-buffer held long fans and sheets on every kind of mesh geometry
+(characters, cars, buildings): some triangles right, others spread from a point. They were there
+before lighting. The common G-buffer mesh programs are wave64 NGG groups of 128 threads, and their
+threads are console lanes (`lane_index_at`), so each 32-lane host wave is half a console wave.
+They take wave-wide values with `v_readfirstlane_b32` (7 to 10 per program), several from values
+that differ per lane: meshlets packed several to a group give each lane its own meshlet's vertex
+and primitive counts. That lowered to `waveReadLaneFirst`, the host wave's own first lane, so lanes
+32 to 63 of each console wave read lane 32's value, not lane 0's, and built their vertices and
+primitives from the wrong meshlet.
+
+A wave64 mesh program's `v_readfirstlane_b32` now reads the console wave's first active lane where
+every thread runs the block once (`once_blocks`): each host wave finds its own first lane on and
+that lane's value, its lane 0 stores the value and its lane 1 whether any lane was on, and after a
+group barrier every thread takes the lower half's value if it had a lane on, else the upper half's
+(`mesh_first_lane`, `halves.rs`). Elsewhere the read stays per host wave. Cost: two group barriers
+and 4 bytes of group-shared memory per thread.
+Test: `export_tests::a_wave64_mesh_programs_first_lane_read_is_its_console_waves`.
+
 ## Zero-count dispatches, draws and buffer blits
 
 D3D12 treats zero-sized dispatches (`Dispatch`, `DispatchX` with thread counts), draws with zero
