@@ -4483,3 +4483,56 @@ fn a_frames_texture_work_is_bounded_in_wall_time() {
         }
     });
 }
+
+/// Texture memory is read a 16 KiB piece at a time (`safe_read_copied`): the bytes are the ones a
+/// single read gives, whatever the range's start and length.
+#[test]
+fn a_read_in_pieces_gives_the_bytes_of_one_read() {
+    use crate::native::{COPIED_READ_PIECE, reads_in_pieces, safe_read, safe_read_copied};
+    let src: Vec<u8> = (0..5 * COPIED_READ_PIECE as u32 + 777).map(|i| (i.wrapping_mul(2_654_435_761) >> 11) as u8).collect();
+    for (start, len) in [
+        (0, src.len()),
+        (5, 3 * COPIED_READ_PIECE + 123),
+        (4097, COPIED_READ_PIECE + 1),
+        (9, COPIED_READ_PIECE),
+        (1, 1),
+        (3, 0),
+    ] {
+        let from = &src[start..start + len];
+        let (mut pieces, mut whole) = (vec![0xa5u8; len], vec![0x5au8; len]);
+        assert!(safe_read_copied(from.as_ptr(), &mut pieces), "{start}+{len}");
+        assert!(safe_read(from.as_ptr(), &mut whole), "{start}+{len}");
+        assert_eq!(pieces, from, "{start}+{len}");
+        assert_eq!(pieces, whole, "{start}+{len}");
+    }
+    // One call up to a piece, and always with `VICTORY_TEXTURE_READ_WHOLE`.
+    assert!(!reads_in_pieces(COPIED_READ_PIECE, false));
+    assert!(reads_in_pieces(COPIED_READ_PIECE + 1, false));
+    assert!(!reads_in_pieces(64 << 20, true));
+}
+
+/// A range whose later pages cannot be read fails as one read of it does (what the buffer holds
+/// then is not relied on: a texture's read goes on region by region, zeros in the hole).
+#[test]
+fn a_read_in_pieces_fails_at_memory_that_cannot_be_read() {
+    use crate::native::{COPIED_READ_PIECE, safe_read, safe_read_copied};
+    use victory_platform::mem::{Protect, protect};
+    const P: usize = COPIED_READ_PIECE;
+    let task = unsafe { super::mach_task_self() };
+    let mut va = 0u64;
+    assert_eq!(unsafe { super::mach_vm_allocate(task, &mut va, 4 * P as u64, 1) }, 0);
+    let mem = unsafe { std::slice::from_raw_parts_mut(va as *mut u8, 2 * P) };
+    for (i, b) in mem.iter_mut().enumerate() {
+        *b = (i / 251) as u8 ^ 0x3c;
+    }
+    unsafe { protect((va as usize + 2 * P) as *mut u8, P, Protect::NO_ACCESS) }.unwrap();
+    let mut out = vec![0xeeu8; 4 * P];
+    assert!(!safe_read_copied(va as *const u8, &mut out));
+    let mut one = vec![0u8; 4 * P];
+    assert!(!safe_read(va as *const u8, &mut one));
+    // A texture's read fills the hole with zeros and keeps what lies either side of it.
+    let tex = super::super::textures::read_memory(va as *const u8, 4 * P);
+    assert_eq!(&tex[..2 * P], &mem[..]);
+    assert!(tex[2 * P..].iter().all(|&b| b == 0));
+    assert_eq!(unsafe { super::mach_vm_deallocate(task, va, 4 * P as u64) }, 0);
+}
