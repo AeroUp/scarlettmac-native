@@ -1607,7 +1607,14 @@ and Metal then failed ordinary command buffers with `kIOGPUCommandBufferCallback
   (3 GiB by default) across the copies, counted from what is out. The fault path's page set holds
   4 GiB of pages, and a page made `PROT_NONE` but not in the set would fault into the loader's
   handler rather than ours — a crash instead of a restore — so `release_pages` refuses the release
-  that would cross the cap. The memory line counts `streamed_mib` (decoded bytes the streamer
+  that would cross the cap. The pass over idle copies sums what is out once, adds each copy it
+  releases, and stops at the cap (30 November): it offered every idle copy to `release_pages`,
+  which sums every released copy at each call, so the pass grew with the copies idle times the
+  copies out (#75 measured about 850 ms of every world frame under the host's lock, `jobs_ms` with
+  `VICTORY_TRACE_LOCK=1`, with some 31,000 copies and the cap reached). Which copies go is
+  unchanged: a copy `release_pages` refuses for another reason takes none of the cap's room
+  (`the_release_pass_keeps_the_cap_copy_by_copy`). The memory line counts `streamed_mib` (decoded
+  bytes the streamer
   filled), split into `streamed_detiled_mib` (only the console's swizzle kept them from being
   sampled in place) and `streamed_bcpack_mib` (unpacked from BCPack/BCn), `streamed_total_mib`
   (bytes host writers wrote since the start), `streamed_released_mib` (given back at the upload),
