@@ -5122,7 +5122,7 @@ mod tests {
         // Seconds: 21 s idle with 20 s the threshold, while the frame count never moved.
         assert!(idle_enough(now, used(21), 0, 0, 20, 600));
         // Just used: neither threshold is met, though many frames passed.
-        assert!(!idle_enough(now, used(1), 0, 10_000, 20, 600));
+        assert!(!idle_enough(now, used(1), 10_000, 10_000, 20, 600));
         // Frames: 600 presented frames with a fresh clock (a fast title) release too.
         assert!(idle_enough(now, used(1), 0, 601, 20, 600));
         // A just-used copy at frame 601 with a fresh clock: frames decide.
