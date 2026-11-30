@@ -128,6 +128,46 @@ pub fn safe_read(at: *const u8, out: &mut [u8]) -> bool {
     }
 }
 
+/// The most [`safe_read_copied`] asks the kernel for in one call: one 16 KiB page.
+pub(crate) const COPIED_READ_PIECE: usize = 16 << 10;
+
+/// Whether [`safe_read_copied`] reads a range of `len` bytes a piece at a time (`whole`:
+/// `VICTORY_TEXTURE_READ_WHOLE`, which asks for one call as before).
+pub(crate) fn reads_in_pieces(len: usize, whole: bool) -> bool {
+    !whole && len > COPIED_READ_PIECE
+}
+
+/// [`safe_read`] for large ranges (texture memory): the same bytes, read at most
+/// [`COPIED_READ_PIECE`] a call.
+///
+/// A `mach_vm_read_overwrite` of more than a couple of pages into a page-aligned buffer does not
+/// copy bytes into the buffer: the kernel makes a copy object and puts it in the buffer's place in
+/// the address map. Each page of the buffer then faults when it is first read (the hash) and the
+/// pages the buffer had are thrown away, and with several threads reading at once the map
+/// changes queue behind one another. A read of one page is copied straight into the buffer the
+/// caller already has. Measured under Rosetta on a 32 MiB texture mapped 64 KiB at a time from a
+/// memory entry, six threads (docs/native-host.md, "What reading a texture's memory costs"):
+/// read + hash 29.7 ms a texture in one call, 14.2 ms in 16 KiB pieces.
+///
+/// False as soon as a piece cannot be read. What `out` holds then is not to be relied on (the
+/// pieces before it are read; a failed whole read may leave the buffer as it was): the texture
+/// reads that call this go over the range again region by region and write every byte of it.
+/// `VICTORY_TEXTURE_READ_WHOLE=1` reads in one call as before.
+pub fn safe_read_copied(at: *const u8, out: &mut [u8]) -> bool {
+    static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let whole = *WHOLE.get_or_init(|| {
+        let whole = crate::switch::on("VICTORY_TEXTURE_READ_WHOLE");
+        tracing::info!(whole, "texture memory reads (VICTORY_TEXTURE_READ_WHOLE=1 for one call a span, as before)");
+        whole
+    });
+    if !reads_in_pieces(out.len(), whole) {
+        return safe_read(at, out);
+    }
+    out.chunks_mut(COPIED_READ_PIECE)
+        .enumerate()
+        .all(|(i, piece)| safe_read(at.wrapping_add(i * COPIED_READ_PIECE), piece))
+}
+
 #[cfg(all(test, target_os = "macos"))]
 mod tests;
 

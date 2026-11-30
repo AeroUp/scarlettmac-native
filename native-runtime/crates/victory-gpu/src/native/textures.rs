@@ -237,7 +237,7 @@ fn read_texture_bytes_known(at: *const u8, out: &mut [u8], known_partial: bool) 
         at,
         out,
         known_partial,
-        super::safe_read,
+        super::safe_read_copied,
         victory_platform::mem::next_region,
     );
     #[cfg(not(target_os = "macos"))]
@@ -394,12 +394,12 @@ pub(super) fn read_scanned(memory: Option<&PoolTable>, at: usize, out: &mut [u8]
 }
 
 /// Reads `[at, at + out.len())` of title memory: coalescing mapped spans through [`PoolTable`]
-/// first when a pool backs the range (one fault-checked `safe_read` per contiguous mapped span and
+/// first when a pool backs the range (one fault-checked `safe_read_copied` per contiguous mapped span and
 /// zero syscalls over unmapped fine-mip holes), else through [`read_texture_bytes_known`].
 fn read_bytes(memory: Option<&PoolTable>, at: usize, out: &mut [u8], known_partial: bool) -> bool {
     if let Some(whole) = memory.and_then(|m| {
         m.read_mapped_with(at, out, |span_at, dst| {
-            if super::safe_read(span_at as *const u8, dst) {
+            if super::safe_read_copied(span_at as *const u8, dst) {
                 true
             } else {
                 let _ = read_texture_bytes_known(span_at as *const u8, dst, true);
