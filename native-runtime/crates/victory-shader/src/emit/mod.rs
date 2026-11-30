@@ -313,6 +313,7 @@ pub const TRANSLATION_SWITCHES: &[&str] = &[
     "VICTORY_DEBUG_VS_POS",
     "VICTORY_DEBUG_VS_TRI",
     "VICTORY_NO_LOCKSTEP",
+    "VICTORY_NO_DESCRIPTOR_JOINS",
 ];
 
 /// The [`TRANSLATION_SWITCHES`] that are set, as `NAME=value` lines in the
@@ -489,6 +490,16 @@ pub struct UserData {
     /// [`ROOT_SRV_VIEW`], [`ROOT_UAV_VIEW`] or [`ROOT_VIEW_OFFSET`] name
     /// its view's heap index or its offset in that view instead.
     pub dword: u32,
+}
+
+/// Whether a lane-mask join's edge that is a dword of a descriptor the program loads and
+/// uses reads as no lane (`Lower::descriptor_dword`), which is the default.
+/// `VICTORY_NO_DESCRIPTOR_JOINS=1` refuses such a join as before, for comparisons: the rule
+/// rests on what the console's compiler does with a mask's registers, not on a proof from
+/// the program, so a run can be made without it (one of [`TRANSLATION_SWITCHES`]).
+pub fn descriptor_joins() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NO_DESCRIPTOR_JOINS").is_none_or(|v| v != "1"))
 }
 
 /// How a translation is made.

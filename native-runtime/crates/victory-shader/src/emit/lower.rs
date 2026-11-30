@@ -16684,6 +16684,43 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Whether `v` is a dword a scalar load reads for a descriptor the program uses as one: an
+    /// image's, a sampler's or a buffer's that some instruction reads through
+    /// ([`Source::Loaded`], directly or through a join or select of sources), or an `s_mov`
+    /// copy of one.
+    fn descriptor_dword(&self, v: Value) -> bool {
+        fn names(s: &Source, site: Site) -> bool {
+            match s {
+                Source::Loaded { load, .. } => *load == site,
+                Source::Phi { args, .. } | Source::Select { args, .. } => {
+                    args.iter().any(|a| names(a, site))
+                }
+                _ => false,
+            }
+        }
+        let Some(&b) = self.def_block.get(&v) else {
+            return false;
+        };
+        let insts = &self.x.p.blocks[b].insts;
+        let Some(i) = insts.iter().position(|i| i.writes.iter().any(|w| w.1 == v)) else {
+            return false;
+        };
+        let inst = &insts[i];
+        if matches!(inst.name(), "s_mov_b32" | "s_mov_b64") {
+            // A copy keeps every bit: the dword it copies, in the same place of the pair.
+            let k = inst.writes.iter().position(|w| w.1 == v);
+            let from = k.and_then(|k| {
+                inst.reads
+                    .iter()
+                    .filter(|r| matches!(r.0, Reg::S(_)))
+                    .nth(k)
+            });
+            return from.is_some_and(|&(_, x)| x != v && self.descriptor_dword(x));
+        }
+        matches!(inst.fields, Fields::Smem { .. })
+            && self.descriptors.values().any(|s| names(s, (b, i)))
+    }
+
     /// The instruction writing `v`.
     fn def_inst(&self, v: Value) -> Option<&'a Inst> {
         self.def_insts.get(&v).copied()
@@ -17415,6 +17452,19 @@ impl<'a> Lower<'a> {
                             None
                         };
                         self.lane_bit(qb, word, hi)
+                    }
+                    // The registers reused for a descriptor the region loads and uses (an image,
+                    // a sampler or a buffer read through it): the console's compiler gives a
+                    // mask's registers to other values only where it no longer needs the mask,
+                    // so no lane means what this edge brings as a lane mask. The host has the
+                    // view, not the console's dwords (most have no DXIL form), so it reads as no
+                    // lane. `VICTORY_NO_DESCRIPTOR_JOINS=1` refuses these joins as before.
+                    (None, Some(Val::I32(_) | Val::Missing(_)))
+                        if super::descriptor_joins()
+                            && self.descriptor_dword(arg)
+                            && high.is_none_or(|h| self.descriptor_dword(h.args[n])) =>
+                    {
+                        self.s.m.bool(false)
                     }
                     (None, Some(Val::I32(_))) if !self.console_lanes => {
                         return Err(unsupported(offset, HOST_LANES));
