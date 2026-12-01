@@ -803,3 +803,27 @@ fn permlane16_and_permlanex16_lower_within_host32_half() {
     // Both stay within the 32-lane half, so no cross-half LDS exchange barriers are needed.
     assert_eq!(l.barriers, 0);
 }
+
+/// `if (WaveActiveAnyTrue(v0 < 20)) v1 += 1`, stored: the vote is the console wave's, across both
+/// host waves.
+const VOTE: &[u32] = &[
+    0x7D88_0094, // v_cmp_gt_u32 vcc, 20, v0
+    0xBF86_0001, // s_cbranch_vccz -> store
+    0x4A02_0281, // v_add_nc_u32 v1, 1, v1
+    0x3404_0082, // store: v_lshlrev_b32 v2, 2, v0
+    0xD834_0000,
+    0x0000_0102, // ds_write_b32 v2, v1
+    S_ENDPGM,
+];
+
+#[test]
+fn a_vcc_vote_ballots_the_whole_console_wave() {
+    // The lane's own bit of VCC needed no exchange; the console's test of the whole of it does.
+    let l = lowered(VOTE, 64, true, true).unwrap();
+    assert_eq!(l.wave_size, Some(32));
+    assert!(l.exchanges);
+    assert_eq!(l.barriers, 2);
+    // One host wave is the whole console wave: its own ballot.
+    let l = lowered(VOTE, 32, true, true).unwrap();
+    assert_eq!((l.barriers, l.exchanges), (0, false));
+}

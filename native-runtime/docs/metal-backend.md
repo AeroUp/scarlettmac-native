@@ -1109,6 +1109,94 @@ lanes 0 to 19 only on Metal, where the console adds it in every lane. How many t
 that shape is not known (13,910 translated containers have a `vccz` or `vccnz` branch, most on uniform
 conditions). A fix would send a vote branch whose region writes lanes outside its mask to lockstep.
 
+### Wave votes as branches (29 November)
+
+`s_cbranch_vccz`/`vccnz` test the whole of VCC (64 or 32 bits), and `s_cbranch_scc0/1` after a mask
+operation test SCC, "some bit of the result is set" (`s_cmp_eq` of masks: "every lane's bits are equal").
+The console's wave takes such a branch whole. The fast path (`structure.rs`) took every one as the lane's own
+bit, which is the console's only where the lanes on agree: `if (WaveActiveAnyTrue(c)) x += 1` added 1 only
+in the lanes where `c` holds (reproduced on Metal at 64 and 128 threads by the cross-lane work). A silent
+miscompile: wrong values, no refusal. `s_cbranch_execz/execnz` and SCC of an EXEC write (`s_and_saveexec`)
+stay per lane: lanes outside EXEC change nothing. `s_cbranch_cdbg*` and the special operands `vccz`/`execz`
+are refused already (`ir.rs`, `lower.rs`).
+
+Now (`Lanes::votes`): a branch on a lane mask's bit stays per lane where every lane on that reaches it has the
+same bit, decided over the per-lane booleans with the atoms that are the same in all lanes kept: SCCs, and
+compares of values no lane has its own of (`Divergence`, the console compiler's own divergence analysis:
+lane ids, attributes, DPP, `v_mbcnt`, permutes, atomics' returns, joins of vector values where lanes part,
+values from loops lanes leave at different trips; a value an instruction wrote with EXEC off in some of those
+lanes is no longer theirs). That is how the compiler branches on a uniform floating-point condition, with
+VCC (GFX10 has no scalar float compare). It stays per lane too where the lanes sent the other way would
+change nothing on the console's side (`Lanes::idle_skip`: the skip of an if-converted region, each lane taking
+its old value back by `v_cndmask_b32` on the vote, or of a region that narrows EXEC first; nothing stored for
+those lanes; the other side is the join). Every other such branch tests an atom of its own (`Vote`): the
+ballot, at the branch, of each lane's own bit, through the exchange of both host waves for a wave64 console
+wave (`wide_ballot`), the same in every lane. Guess: a lane that does not reach the branch (EXEC off) has no
+bit set in the mask, as the console's compares leave lanes outside EXEC. Pixel and vertex programs ballot
+the host's wave, as for their other mask uses.
+
+Kept per lane, as before (counted): a program whose whole votes leave it refused for another reason
+(`translate_with` retries with `structure::per_lane`): mesh programs (no ballot of the console's wave), and
+joins, descriptors or masks the lowering does not take behind a uniform branch yet, or a vote read in a
+block its branch does not dominate. A wave64 vote that needs the exchange in divergent code is refused
+(`DIVERGENT_EXCHANGE`) or runs in lockstep (groups of one console wave; the cross-lane work's lockstep for
+groups of several takes these too). When lockstep then refuses it for a reason of its own (a pair barrier in
+a loop or past the budget), the votes go per lane by default, as on `main`: per lane they need no exchange, so
+the program translates, wrong where a vote's lanes disagree (a known gap; 18 programs of the kept store, 14
+bound in the world runs). `VICTORY_REFUSE_SPLIT_VOTES=1` (`Options::refuse_split_votes`) refuses them instead
+(`emit::per_lane_after`, `emit_with_exchange`). Found by the random programs: a group of several console waves
+with a loop and a `vccnz` vote ran the vote's body in lanes the console skips
+(`vote_tests::a_vote_lockstep_refuses_in_a_group_of_waves_is_not_taken_per_lane`, with the switch;
+`a_vote_lockstep_refuses_keeps_its_votes_per_lane_by_default`).
+
+Decision (with #71's loops whose lanes leave together, "A lane read after a loop ..." below): both test a
+mask branch over the whole wave, and the branch both apply to is a converged loop's exit or back edge. That
+one is #71's: it tests `Atom::Any` (`Lanes::leave_together`) and is never also a vote. Votes apply to every
+other branch. A branch that was a vote still counts as a per-lane exit when `converged_loops` picks the
+loops, so votes do not change which loops converge, and `per_lane` (the fallback with no votes) keeps the
+converged loops as `main` does. `Divergence::left_loop` counts a converged loop's values as each lane's
+own: the wave leaves at one trip, but each lane's EXEC bit goes off at its own trip, so the lane holds that
+trip's value. That keeps more branches as votes, the conservative side. A gap this leaves as on `main`: in a
+wave64 group of several console waves, where the halves cannot meet, each half's `Atom::Any` asks its own
+lanes, so a half can leave a vote loop (EXEC unchanged) before the console wave does. Tests:
+`structure::tests::a_vote_at_a_converged_loops_exit_is_the_loops_test_of_the_wave` (fails without the
+`converged_loops` change) and on Metal `vote_tests::a_converged_loops_vote_exit_goes_round_while_some_lane_does`
+(a `vccnz` and an `s_and` SCC back edge with a ballot after it, plain and behind an EXEC skip, against the
+console model).
+
+Measured (kept corpus, 31,597 containers, `-j 3`, `origin/main` against the branch; bound = among the 3,188
+hashes the world runs' logs bind):
+
+| | programs | bound |
+|---|---|---|
+| with a branch the analysis takes as a vote | 8,552 | 980 |
+| output changed (votes now tested whole): pixel 5,676, compute 503, vertex 23 | 6,202 | 610 |
+| votes kept per lane (mesh 432, pixel 882, compute 77) | 1,391 | 105 |
+| newly refused: wave64 compute, a vote's exchange in divergent code (groups of several waves) | 22 | 17 |
+| other regressions | 0 | 0 |
+
+Two programs refused before are refused for another reason (a lane-mask join of an untracked mask). The
+changed programs branched the lane's own way where a vote's lanes disagree; whether a value changed then
+depends on what the outvoted lanes compute on each side (a fast/slow pair of paths that agree gives the same
+value), so not every one was visibly wrong. All 6,202 changed programs pass `metal-shaderconverter` (one process
+each, 0 crashes, 0 errors).
+
+After the merge with #71 (`origin/main` 43b5cf0 against the merge, default options, `-j 4`): 6,245 outputs
+changed, 0 newly translated, 2 refused for another reason (the lane-mask join above), and the same 2
+regressions as before the merge (wave64 compute, past lockstep's budget of pair barriers). All 6,245 changed
+programs pass `metal-shaderconverter` (one process each, 0 crashes, 0 errors).
+
+Tests: `structure::tests` (a VCC vote, SCC votes of `s_and` and `s_cmp_eq`, a uniform compare of SGPRs, SCC of
+a saveexec, an if-converted skip; each vote test fails without the change), `wave32_tests::a_vcc_vote_ballots_the_whole_console_wave`
+(the exchange's two barriers), and on Metal `victory-gpu` `vote_tests`: a console wave model (one PC and
+EXEC per 32- or 64-lane wave) against the GPU lane by lane, for the `WaveActiveAnyTrue` program above at 32
+to 128 threads, each kind of vote (`vccz`, `vccnz`, `s_and` SCC, `s_cmp_eq` SCC) with some, all or no lane in
+the vote behind an EXEC skip and with short last waves, uniform VCC branches, and random programs (EXEC skips,
+else arms, per-lane loops, votes after compares, uniform branches, ballots, counts, selects, stores,
+atomics; wave32 at 32 to 96 threads, wave64 at 64 to 128): of 3,000, 2,282 ran with 0 mismatches and 718
+(all wave64 in groups of two waves) were refused for the exchange in divergent code (`VICTORY_TEST_VOTE_PROGRAMS`,
+60 by default).
+
 ## Lane conditions and guarded runs: smaller pipelines (#20, 29 November)
 
 Metal's pipeline compile time tracks the metallib's size (#20). In the large wave32 compute family

@@ -662,6 +662,8 @@ struct Lower<'a> {
     ballots: Map<Value, (V, V)>,
     /// 32-bit scalar values of individual wave64 mask halves written by 32-bit SOP ops.
     half_ballots: Map<Value, V>,
+    /// Wave votes taken where their branch is ([`Lower::vote`]), by their atom's value.
+    vote_bits: Map<Value, V>,
     /// SCC written by a scalar operation on masks, by value: the dwords of
     /// the mask result it says is not zero.
     mask_scc: Map<Value, (Value, Option<Value>)>,
@@ -1323,6 +1325,8 @@ impl<'a> Lower<'a> {
                         || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
                         || reads_mask_as_data(x.st, i)
                 })
+                // A wave vote taken as a branch: the console wave's mask, by ballot.
+                || !x.st.votes.is_empty()
                 || {
                     // Masks held as numbers or constant lane sets: the lane
                     // tests its own bit by its console lane.
@@ -1589,6 +1593,7 @@ impl<'a> Lower<'a> {
             ballots: Map::default(),
             half_ballots: Map::default(),
             mask_scc: Map::default(),
+            vote_bits: Map::default(),
             uniform_scc: Map::default(),
             uniform_bits: Map::default(),
             balloting: Set::default(),
@@ -5187,6 +5192,7 @@ impl<'a> Lower<'a> {
                     .copied()
                     .unwrap_or("a lane mask from a carry")
             }),
+            Atom::Uniform(v) if self.x.st.votes.contains_key(&v) => self.vote(v, at),
             Atom::Uniform(v) => match self.get(v)? {
                 Val::Bit(x) => Ok(x),
                 Val::I32(x) => {
@@ -5268,6 +5274,32 @@ impl<'a> Lower<'a> {
             Atom::Constant(_) => Err("a constant lane mask"),
             Atom::Any(m, b) => self.any_lane(m, b, at),
         }
+    }
+
+    /// A wave vote taken as a branch ([`Structured::votes`]): the ballot, where the branch is, of
+    /// each lane's own bit, across both host waves of a wave64 console wave (`wide_ballot`), the
+    /// same in every lane. Taken once there; the blocks the branch leads to read it.
+    // Guess: a lane that does not reach the branch (its EXEC off) has no bit set in the mask, as
+    // the console's compares and mask operations leave lanes outside EXEC.
+    fn vote(&mut self, v: Value, at: usize) -> Result<V, Why> {
+        if let Some(&x) = self.vote_bits.get(&v) {
+            return Ok(x);
+        }
+        if self.mask_data == MaskData::None {
+            return Err(VOTE_STAGE);
+        }
+        let vote = self.x.st.votes[&v];
+        if self.cur_ir != vote.block {
+            return Err("a wave vote read before its branch");
+        }
+        let on = self.boolean(vote.lane, at)?;
+        let (lo, hi) = self.wide_ballot(at, vote.block, on)?;
+        let word = self.s.m.bin(at, Bin::Or, lo, hi);
+        let z = self.s.m.i32(0);
+        let pred = if vote.none { pred::EQ } else { pred::NE };
+        let x = self.s.m.cmp(at, pred, word, z);
+        self.vote_bits.insert(v, x);
+        Ok(x)
     }
 
     /// [`Atom::Any`]: whether some lane of the console wave has its bit of `m` where IR block `b`
@@ -17593,7 +17625,9 @@ fn in_loops(p: &Program) -> Vec<bool> {
 /// The refusal of LDS a split console wave shares in divergent code.
 pub(crate) const SPLIT_LDS: &str = "LDS shared in a wave the host splits, in divergent code";
 /// The refusal of a cross-lane operation between host waves in divergent code.
-pub(crate) const DIVERGENT_EXCHANGE: &str = "a cross-lane operation between host waves in divergent code";
+/// A wave vote as a branch (`Structured::votes`) where no ballot gives the console's mask.
+pub(crate) const VOTE_STAGE: &str = "a branch on a wave vote in a mesh, hull or geometry program";
+pub const DIVERGENT_EXCHANGE: &str = "a cross-lane operation between host waves in divergent code";
 
 /// Blocks each lane runs exactly once: no cycle through them, and on every
 /// path from the entry to an end. Group barriers go only there.

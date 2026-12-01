@@ -397,6 +397,8 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
         copy_params: [0; 32],
         // The D3D12 host reads the 0 too (`Lower::get`'s known gap).
         refuse_unknown_kept_lanes: false,
+        // The D3D12 host's waves are the console's: no lockstep of split waves.
+        refuse_split_votes: false,
         extra_params: 0,
         // `DispatchX` runs thread counts as group counts here (`list::dispatch_x`).
         thread_counts: false,

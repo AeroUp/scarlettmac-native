@@ -227,6 +227,9 @@ mod flow_tests;
 pub mod host;
 mod lockstep;
 mod lower;
+/// The refusal of a wave64 exchange in divergent code, which the per-lane fallback of a wave
+/// vote (`translate_with`) does not retry.
+pub use lower::DIVERGENT_EXCHANGE;
 mod mesh_size;
 mod rect;
 pub use rect::{rectangle_gs, right_angle};
@@ -545,6 +548,14 @@ pub struct Options {
     /// "Lanes a guarded write keeps"). The native host sets it under
     /// `VICTORY_REFUSE_UNKNOWN_KEPT_LANES=1`.
     pub refuse_unknown_kept_lanes: bool,
+    /// Refuses a program whose wave votes, taken whole, need the exchange between the host waves
+    /// of a wave64 console wave in divergent code, when lockstep then refuses it for a reason of
+    /// its own (a pair barrier in a loop or past the budget), instead of translating it again
+    /// with each vote the lane's own bit ([`per_lane_after`]), which is wrong where a vote's
+    /// lanes disagree. Off by default: that fallback is what `main` does for these programs (18
+    /// of the kept store, 14 bound in the world runs; docs/metal-backend.md, "Wave votes as
+    /// branches"). The native host sets it under `VICTORY_REFUSE_SPLIT_VOTES=1`.
+    pub refuse_split_votes: bool,
     /// A compute program for dispatches that give thread counts, not group counts (the console's
     /// `DispatchX` with thread dimensions): the last group in a dimension is partial. The host
     /// runs whole groups, rounded up, and passes the counts ([`DISPATCH_THREADS`]); every thread
@@ -728,15 +739,56 @@ pub fn translate_with(container: &[u8], options: Options) -> Result<HostShader, 
         native.vgprs,
         options.thread_counts && native.stage == HwStage::Cs,
     )?;
-    let guessed = graphics::is_guessed(&c);
-    let computed_buffers =
-        (guessed || native.stage == HwStage::Cs) && options.zero_copy_memory;
-    let res = resource::track_graphics(
-        &p, &native.layout, native.stage, st.as_ref().ok(), computed_buffers,
-    )?;
-    let io = io::raise_graphics(&p, &native, guessed)?;
-    let st = st?;
-    emit_with(&c, &native, &p, &st, &io, &res, options)
+    match translate_structured(&c, &native, &p, st.as_ref(), options) {
+        // shortcut: a program a wave vote taken whole (`structure::Lanes::votes`) leaves
+        // refused for another reason (a stage without a ballot of the console's wave, a join or a
+        // descriptor the lowering cannot take on a uniform branch yet) keeps the votes the lane's
+        // own bit, as before: wrong where a vote's lanes disagree and the outvoted ones' values
+        // are read. The exchange of a wave64 vote in divergent code stays refused (or runs in
+        // lockstep). A program lockstep then refuses for a reason of its own (a pair barrier in a
+        // loop or past the budget) keeps the fallback unless `refuse_split_votes`
+        // ([`per_lane_after`]). Counted in docs/metal-backend.md, "Wave votes as branches".
+        (r, exchange)
+            if per_lane_after(&r, exchange, &options) && st.as_ref().is_ok_and(|s| !s.votes.is_empty()) =>
+        {
+            let st = structure::per_lane(&p);
+            translate_structured(&c, &native, &p, st.as_ref(), options).0
+        }
+        (r, _) => r,
+    }
+}
+
+/// Whether a program translated with its wave votes taken whole, refused as `r`, is translated
+/// again with each vote the lane's own bit ([`translate_with`]): refused, but not for the exchange
+/// of a wave64 cross-lane operation in divergent code ([`DIVERGENT_EXCHANGE`]). With
+/// [`Options::refuse_split_votes`], also not by lockstep after that refusal (`exchange`,
+/// [`emit_with_exchange`]); by default such a program keeps the fallback, as on `main` (a known
+/// gap: wrong where a vote's lanes disagree).
+pub fn per_lane_after(r: &Result<HostShader, ShaderError>, exchange: bool, options: &Options) -> bool {
+    matches!(r, Err(ShaderError::Unsupported { what, .. }) if *what != lower::DIVERGENT_EXCHANGE)
+        && !(exchange && options.refuse_split_votes)
+}
+
+/// [`translate_with`] from the structurisation on, with whether the fast path refused it for the
+/// exchange ([`emit_with_exchange`]).
+fn translate_structured(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: Result<&structure::Structured, &ShaderError>,
+    options: Options,
+) -> (Result<HostShader, ShaderError>, bool) {
+    let emitted = || -> Result<(Result<HostShader, ShaderError>, bool), ShaderError> {
+        let guessed = graphics::is_guessed(c);
+        let computed_buffers =
+            (guessed || native.stage == HwStage::Cs) && options.zero_copy_memory;
+        let res =
+            resource::track_graphics(p, &native.layout, native.stage, st.ok(), computed_buffers)?;
+        let io = io::raise_graphics(p, native, guessed)?;
+        let st = st.map_err(Clone::clone)?;
+        Ok(emit_with_exchange(c, native, p, st, &io, &res, options))
+    };
+    emitted().unwrap_or_else(|e| (Err(e), false))
 }
 
 /// Emits a program whose earlier stages already ran, without write marks.
@@ -763,11 +815,29 @@ pub fn emit_with(
     res: &resource::Resources,
     options: Options,
 ) -> Result<HostShader, ShaderError> {
+    emit_with_exchange(c, native, p, st, io, res, options).0
+}
+
+/// [`emit_with`], and whether the fast path refused the program for the exchange of a wave64
+/// cross-lane operation in divergent code ([`DIVERGENT_EXCHANGE`]), which lockstep's own refusal
+/// then replaces (`lockstep::retry`).
+pub fn emit_with_exchange(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    options: Options,
+) -> (Result<HostShader, ShaderError>, bool) {
     match emit_fast(c, native, p, st, io, res, options) {
         Err(ShaderError::Unsupported { what, .. }) if lockstep::fits(native, st, &options, what) => {
-            lockstep::retry(c, native, p, io, res, options)
+            (lockstep::retry(c, native, p, io, res, options), what == lower::DIVERGENT_EXCHANGE)
         }
-        r => r,
+        r => {
+            let exchange = matches!(&r, Err(ShaderError::Unsupported { what, .. }) if *what == lower::DIVERGENT_EXCHANGE);
+            (r, exchange)
+        }
     }
 }
 

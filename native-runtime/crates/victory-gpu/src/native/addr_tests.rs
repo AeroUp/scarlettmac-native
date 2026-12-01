@@ -180,7 +180,6 @@ pub(super) fn try_translate_native(
     let mut p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     p.thread_counts = options.thread_counts;
     let st = structure::structure(&p).expect("structure");
-    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
     let io = io::raise(&p, native).expect("io::raise");
     // A container of no parts: `DXBC`, a digest, version 1.0, its size, no parts.
     let mut empty = b"DXBC".to_vec();
@@ -189,7 +188,21 @@ pub(super) fn try_translate_native(
     empty.extend(32u32.to_le_bytes());
     empty.extend(0u32.to_le_bytes());
     let c = Container::parse(&empty).expect("container");
-    emit_with(&c, native, &p, &st, &io, &res, options)
+    let emit = |st: &structure::Structured| {
+        let res = resource::track(&p, &native.layout, native.stage, Some(st)).expect("track");
+        victory_shader::emit::emit_with_exchange(&c, native, &p, st, &io, &res, options)
+    };
+    // As `translate_with` does: a program with a wave vote taken whole that the lowering refuses
+    // for another reason than the exchange (`per_lane_after`) is translated again with the votes as
+    // each lane's own bit.
+    match emit(&st) {
+        (r, exchange)
+            if victory_shader::emit::per_lane_after(&r, exchange, &options) && !st.votes.is_empty() =>
+        {
+            emit(&structure::per_lane(&p).expect("per_lane")).0
+        }
+        (r, _) => r,
+    }
 }
 
 /// A 64-lane compute shader with root constants in `s0..s3` and a root view (`kind`, a root
