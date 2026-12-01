@@ -34,6 +34,8 @@ pub enum Decoded {
         mips: Option<(u32, u32)>,
         slices: Option<(u32, u32)>,
         format: Option<Format>,
+        /// A cube view (or an array of cubes): its slices are seen as faces, six to a cube.
+        cube: bool,
     },
     Sampler {
         desc: SamplerDesc,
@@ -46,6 +48,9 @@ const BUFFER: u32 = 1;
 /// SRV `ViewDimension` of `Texture2D`; UAV's numbering is the same up to 3D.
 const TEXTURE_2D: u32 = 4;
 const TEXTURE_2D_ARRAY: u32 = 5;
+/// SRV `ViewDimension` of `TextureCube` and `TextureCubeArray`.
+const TEXTURE_CUBE: u32 = 9;
+const TEXTURE_CUBE_ARRAY: u32 = 10;
 const FLAG_RAW: u32 = 1;
 
 /// Bytes per element of a buffer view and the range it covers from `base`. `bound` is the
@@ -179,6 +184,13 @@ pub(super) fn stride_word<T>(view: &View, resources: &HashMap<usize, Res<T>>) ->
     element | kind
 }
 
+/// Whether cube views are cubes on the host (on; `VICTORY_CUBE_VIEWS=0` binds their faces as the
+/// 2D array, as before, for an A/B).
+fn cube_views() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_CUBE_VIEWS").map_or(true, |v| v.trim() != "0"))
+}
+
 /// Object and placed views have the same SRV/UAV union layout.
 fn texture_view(resource: usize, unordered: bool, d: &[u32]) -> Option<Decoded> {
     let (mips, layers) = if unordered {
@@ -187,7 +199,18 @@ fn texture_view(resource: usize, unordered: bool, d: &[u32]) -> Option<Decoded> 
         ((d[4], d[5]), (d[6], d[7]))
     };
     let format = format(d[0]);
-    let slices = if d[1] == TEXTURE_2D_ARRAY {
+    // A cube view: six faces from slice 0, or (an array of cubes) the six from its first face.
+    // Shaders sample it by direction, so the host view must be a cube too. The translator declares
+    // every cube image a `TextureCube` and leaves out a cube array's slice (`cube_direction`), so
+    // an array of cubes is shown as its first cube: a cube-array view where the program declares a
+    // cube is a type Metal does not promise to sample.
+    let cube = !unordered && matches!(d[1], TEXTURE_CUBE | TEXTURE_CUBE_ARRAY) && cube_views();
+    let slices = if d[1] == TEXTURE_2D_ARRAY || cube {
+        let layers = match d[1] {
+            TEXTURE_CUBE => (0, 6),
+            TEXTURE_CUBE_ARRAY => (layers.0, if layers.1 == 0 { 0 } else { 6 }),
+            _ => layers,
+        };
         // An empty or unrepresentable array view must not fall back to the whole texture.
         if layers.1 == 0 || mips.1 == 0 || format.is_none() {
             return None;
@@ -201,6 +224,7 @@ fn texture_view(resource: usize, unordered: bool, d: &[u32]) -> Option<Decoded> 
         mips: Some(mips),
         slices,
         format,
+        cube,
     })
 }
 
@@ -258,10 +282,11 @@ pub(super) fn decode<T>(view: &View, resources: &HashMap<usize, Res<T>>) -> Opti
                 mips: None,
                 slices: None,
                 format: None,
+                cube: false,
             }),
             Res::Texture(_) => None,
         },
-        View::Shader(r, Some(d)) if matches!(d[1], TEXTURE_2D | TEXTURE_2D_ARRAY) => {
+        View::Shader(r, Some(d)) if matches!(d[1], TEXTURE_2D | TEXTURE_2D_ARRAY | TEXTURE_CUBE | TEXTURE_CUBE_ARRAY) => {
             texture_view(*r, false, d)
         }
         View::Unordered(r, _, Some(d)) if matches!(d[1], TEXTURE_2D | TEXTURE_2D_ARRAY) => {
@@ -272,6 +297,7 @@ pub(super) fn decode<T>(view: &View, resources: &HashMap<usize, Res<T>>) -> Opti
             mips: None,
             slices: None,
             format: format(d[0]),
+            cube: false,
         }),
         View::ConsoleSampler(w) => Some(sampler(&crate::sampler::console_fields(w))),
         // shortcut: the plain D3D12 sampler description (13 words) is not decoded; titles on this
@@ -281,6 +307,28 @@ pub(super) fn decode<T>(view: &View, resources: &HashMap<usize, Res<T>>) -> Opti
 }
 
 fn sampler(f: &crate::sampler::Fields) -> Decoded {
+    // `VICTORY_TRACE_SAMPLED`: the first distinct heap samplers by the fields the host's sampler
+    // does not carry (mip filter, LOD range) and those it does (anisotropy, bias).
+    #[cfg(target_os = "macos")]
+    if super::sampled_trace::enabled() {
+        use std::sync::Mutex;
+        type Key = (u32, u32, u32, u32, u32, u32);
+        static SEEN: Mutex<Vec<Key>> = Mutex::new(Vec::new());
+        let key: Key = (f.min, f.mag, f.mip, f.min_lod.to_bits(), f.max_lod.to_bits(), f.anisotropy);
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.len() < 48 && !seen.contains(&key) {
+            seen.push(key);
+            tracing::info!(
+                filter = format!("{}/{}/{}", f.min, f.mag, f.mip),
+                min_lod = f.min_lod,
+                max_lod = f.max_lod,
+                bias = f.bias,
+                anisotropy = f.anisotropy,
+                address = ?f.address,
+                "sampled textures: a heap sampler the host makes (its LOD range is not applied)"
+            );
+        }
+    }
     let linear = |v: u32| {
         if v == 1 || v == 3 {
             Filter::Linear
@@ -562,12 +610,44 @@ mod tests {
         }
     }
 
+    /// A cube SRV (and an array of cubes) is a cube view of its six faces (six per cube from the
+    /// first face), so the host makes a cube: a 2D array bound where a shader samples a cube reads
+    /// its first face in every direction (`cube_view_tests` in `victory-metal`).
+    #[test]
+    fn cube_srvs_are_cube_views_of_their_faces() {
+        // TextureCube: first mip 1, all mips, min LOD clamp 0.
+        let cube = [28, TEXTURE_CUBE, 5768, 0, 1, u32::MAX, 0, 0, 0, 0];
+        // TextureCubeArray: first mip 0, 3 mips, first face 6, 2 cubes: its first cube.
+        let cubes = [28, TEXTURE_CUBE_ARRAY, 5768, 0, 0, 3, 6, 2, 0, 0];
+        let mut resource = [0; 14];
+        resource[0] = 3; // D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        let placed = |srv: [u32; 10]| {
+            let mut p = [0; 16];
+            p[..10].copy_from_slice(&srv);
+            View::Placed(false, resource, p)
+        };
+        for (srv, mips, slices) in [(cube, (1, u32::MAX), (0, 6)), (cubes, (0, 3), (6, 6))] {
+            for view in [View::Shader(7, Some(srv)), placed(srv)] {
+                let Some(Decoded::Image { mips: m, slices: s, format, cube, .. }) = decode(&view, &Resources::new()) else {
+                    panic!("expected a texture view");
+                };
+                assert_eq!((m, s, format, cube), (Some(mips), Some(slices), Some(Format::Rgba8Unorm), true));
+            }
+        }
+        // A 2D array view is not a cube.
+        let array = [28, TEXTURE_2D_ARRAY, 5768, 0, 0, 1, 0, 6, 0, 0];
+        let Some(Decoded::Image { slices, cube, .. }) = decode(&View::Shader(7, Some(array)), &Resources::new()) else {
+            panic!("expected a texture view");
+        };
+        assert_eq!((slices, cube), (Some((0, 6)), false));
+    }
+
     #[test]
     fn default_srv_uses_the_whole_registered_resource() {
         let resources = Resources::from([(7, Res::Texture(())), (8, Res::Buffer(0x1000, 256))]);
         assert_eq!(
             decode(&View::Shader(7, None), &resources),
-            Some(Decoded::Image { resource: 7, mips: None, slices: None, format: None })
+            Some(Decoded::Image { resource: 7, mips: None, slices: None, format: None, cube: false })
         );
         assert_eq!(
             decode(&View::Shader(8, None), &resources),

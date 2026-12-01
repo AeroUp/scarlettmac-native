@@ -99,6 +99,7 @@ fn array_texture_ranges_reach_the_backend_for_object_and_placed_views() {
                     format: Format::Rgba8Unorm,
                     mips: (1, if unordered { 1 } else { 3 }),
                     slices: (2, if unordered { 1 } else { 4 }),
+                    cube: false,
                 })
             );
         }

@@ -52,6 +52,9 @@ pub(crate) mod locktime;
 pub mod memory;
 #[cfg(target_os = "macos")]
 pub(crate) mod rt;
+/// `VICTORY_TRACE_SAMPLED`: what the textures each submission's tables name hold at encoding.
+#[cfg(target_os = "macos")]
+pub(crate) mod sampled_trace;
 pub mod shaders;
 pub mod state;
 /// `VICTORY_TRACE_TEX_SYNC`: the bytes of texture memory submissions read, by why they read them.

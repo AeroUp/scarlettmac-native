@@ -2678,6 +2678,30 @@ fn the_texture_budget_is_2_gib_unless_set() {
     assert_eq!(suggested_texture_budget(12124 * MIB, 13824 * MIB), MIN_TEXTURE_BUDGET);
 }
 
+/// Unset, the budget is the Mac's suggested figure when that is more than 2 GiB: a copy the budget
+/// gives up while a bindless heap shows it reads as transparent black, so a Mac with room keeps
+/// them. A set value, and a Mac with less room, are as before.
+#[test]
+fn an_unset_budget_takes_the_room_the_mac_has() {
+    use crate::native::textures::{DEFAULT_TEXTURE_BUDGET, suggested_texture_budget, texture_budget_on};
+    const MIB: u64 = 1 << 20;
+    // The Series S runs of 30 November: a 28,753 MiB working set, 7,776 MiB of title memory. The
+    // world's copies came to 10,064 MiB with no budget.
+    let roomy = suggested_texture_budget(28753 * MIB, 7776 * MIB);
+    assert_eq!(roomy, 13788 * MIB, "about the 13,789 MiB the run logged from its exact working set");
+    assert_eq!(texture_budget_on(None, roomy), roomy, "the room the Mac has");
+    assert!(texture_budget_on(None, roomy) > 10064 * MIB, "the world's copies fit");
+    assert_eq!(texture_budget_on(Some(" "), roomy), roomy);
+    // The 16 GB M4 and the 18 GB M3 Pro of the earlier runs: about 2 GiB as before.
+    let small = suggested_texture_budget(12124 * MIB, 7776 * MIB);
+    assert_eq!(texture_budget_on(None, small), DEFAULT_TEXTURE_BUDGET);
+    let m3 = suggested_texture_budget(13639 * MIB, 7776 * MIB);
+    assert_eq!(texture_budget_on(None, m3), 2453 * MIB);
+    // Set: what it says, whatever the Mac.
+    assert_eq!(texture_budget_on(Some("2048"), roomy), 2048 * MIB);
+    assert_eq!(texture_budget_on(Some("0"), roomy), 0, "0: no budget");
+}
+
 /// Idle give-up is off unless `VICTORY_TEXTURE_IDLE_FRAMES` sets it to a number of frames.
 #[test]
 fn texture_idle_eviction_is_off_unless_set() {
@@ -4337,6 +4361,34 @@ fn covered_placed_copy_shown_by_heap_is_evicted_over_budget_after_gpu_retires() 
     let _ = t.sync_jobs();
     assert!(!t.host.knows(shown) && t.host.is_evicted(shown), "evicted once prior GPU work retires");
     assert!(t.host.cleared() > 0, "stale heap entry was cleared");
+    assert_eq!(draw_sampling(&mut t, &pool, shown, 4), [0x33, 0, 0, 0x33]);
+    drop(views);
+}
+
+/// Under the budget, a covered placed copy a heap entry still shows stays, as with no budget: a
+/// shader that indexes the heap would read its cleared entry as transparent black. Over the budget
+/// it goes once the GPU work before it was covered is done
+/// (`covered_placed_copy_shown_by_heap_is_evicted_over_budget_after_gpu_retires`).
+#[test]
+fn a_covered_copy_a_heap_shows_stays_under_the_budget() {
+    use std::rc::Rc;
+    use victory_backend::backend::ComputeBackend;
+    let Some((mut t, pool)) = budget_title() else { return };
+    t.set_texture_budget(1 << 30);
+    let shown = budget_placed(&mut t, &pool, 0x4000, 32, 0x33);
+    let views = vec![0u32; 8];
+    show(&mut t, &views, shown);
+    t.set_texture_reach(shown, 1);
+    t.sync_textures();
+    let fence = Rc::new(t.host.backend.create_fence(0).unwrap());
+    t.gpu_epoch = 1;
+    t.queue_fences.insert(1, (fence.clone(), 1));
+    let _ = budget_placed(&mut t, &pool, 0x4800, 16, 0x33);
+    t.host.backend.signal(&fence, 1);
+    let cleared = t.host.cleared();
+    let _ = t.sync_jobs();
+    assert!(t.host.knows(shown) && !t.host.is_evicted(shown), "kept while a heap entry shows it");
+    assert_eq!(t.host.cleared(), cleared, "its heap entry still shows it");
     assert_eq!(draw_sampling(&mut t, &pool, shown, 4), [0x33, 0, 0, 0x33]);
     drop(views);
 }

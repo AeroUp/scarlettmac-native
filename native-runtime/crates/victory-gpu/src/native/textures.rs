@@ -1947,6 +1947,49 @@ impl<B: PresentBackend> Title<B> {
         self.copies_of.get(&key).map_or(key, |&(owner, _)| owner)
     }
 
+    /// What a draw sampling title texture `key` now would read (`VICTORY_TRACE_SAMPLED`), and the
+    /// texture's description when the host knows one.
+    pub(super) fn sampled_state(&self, key: usize) -> (SampledState, Option<TextureInfo>) {
+        let owner = self.owner_of(key);
+        let Some(t) = self.textures.get(&owner) else {
+            let info = self.pending.get(&key).cloned();
+            let state = if self.deferred.contains(&key) {
+                SampledState::Deferred
+            } else if self.host.is_evicted(key) {
+                SampledState::Evicted
+            } else if info.is_some() {
+                SampledState::Pending
+            } else if self.host.knows(key) {
+                // Another texture's copy, registered under this key too (a placed view that
+                // shares the texture of an object at its memory).
+                SampledState::Shared
+            } else {
+                SampledState::Unknown
+            };
+            return (state, info);
+        };
+        let state = if t.zero_copy {
+            SampledState::ZeroCopy
+        } else if t.info.render_target() || t.gpu_written || t.info.flags & UNORDERED_ACCESS != 0 {
+            SampledState::Written
+        } else if self.released.contains_key(&owner) {
+            SampledState::Released
+        } else if t.last.is_none() {
+            SampledState::NotUploaded
+        } else if t.blank {
+            SampledState::Blank
+        } else if t.dropped > t.info.dropped_levels() {
+            SampledState::Trimmed(t.dropped - t.info.dropped_levels())
+        } else if t.partial {
+            SampledState::Partial
+        } else if t.info.layout.mips.len() > 1 && t.uploaded_mips & 1 == 0 {
+            SampledState::TopMipZero
+        } else {
+            SampledState::Uploaded
+        };
+        (state, Some(t.info.clone()))
+    }
+
     /// The format of the host texture of title texture `key`.
     pub fn format_of(&self, key: usize) -> Option<Format> {
         let key = self.owner_of(key);
@@ -2089,6 +2132,7 @@ impl<B: PresentBackend> Title<B> {
                 format,
                 mips: if base { (0, usize::MAX) } else { (mip, 1) },
                 slices: if base { (0, usize::MAX) } else { (slice, 1) },
+                cube: false,
             };
             if let Some((_, texture)) = t.target_views.iter().find(|(cached, _)| *cached == view) {
                 return Some((texture.clone(), format));
@@ -2446,13 +2490,18 @@ impl<B: PresentBackend> Title<B> {
     /// At each sync: covered copies ([`Self::give_up_overlapped`]) that nothing uses any more are
     /// given up as the budget gives one up ([`Self::evictable`]: no heap entry shows one, so no
     /// work in flight reads it through an entry, and no list holds one), and none a submission in
-    /// flight names. Under a texture budget (`budget.limit > 0`), a covered copy whose heap
-    /// entries were not overwritten yet is also given up once all GPU work queued before it was
-    /// covered has finished, clearing its stale heap entries (`evict_texture`).
+    /// flight names. Over a texture budget (`budget.live > budget.limit`), a covered copy whose
+    /// heap entries were not overwritten yet is also given up once all GPU work queued before it
+    /// was covered has finished, clearing its stale heap entries (`evict_texture`). Under the
+    /// budget such a copy stays, as with no budget: a shader that indexes the heap reads a cleared
+    /// entry as transparent black, and the title still reads covered copies (30 November, Series
+    /// S, a 13.8 GiB budget with 7.3 GiB of copies: 73,576 covered copies given up in a run, 29,715
+    /// made again because a table named them, and about 24,800 given-up textures with cleared
+    /// entries in the heaps heap-indexing work bound, against none with no budget).
     /// One named again later is made again from title memory.
     fn give_up_covered(&mut self) {
         self.retire_gpu_epochs();
-        let has_budget = self.budget.limit > 0;
+        let has_budget = self.budget.limit > 0 && self.budget.live > self.budget.limit;
         let mut entries: Vec<(u64, usize)> = self.covered.iter().map(|(&k, &e)| (e, k)).collect();
         entries.sort_unstable();
         for (covered_epoch, k) in entries {
@@ -3585,8 +3634,21 @@ pub const DEFAULT_TEXTURE_BUDGET: u64 = 2048 << 20;
 /// Bytes of decoded host texture copies to allow: `VICTORY_METAL_TEXTURE_BUDGET_MB` MiB, else
 /// [`DEFAULT_TEXTURE_BUDGET`]. `0` (or anything not a number) turns the budget off.
 pub fn texture_budget(var: Option<&str>) -> u64 {
+    texture_budget_on(var, 0)
+}
+
+/// [`texture_budget`] on a Mac whose [`suggested_texture_budget`] is `suggested`: unset, the
+/// larger of [`DEFAULT_TEXTURE_BUDGET`] and that figure. The title's shaders index its descriptor
+/// heaps themselves, so a copy the budget gives up while a heap entry shows it is read as
+/// transparent black until a table names it again. In a Series S world on a Mac with a 28,753 MiB
+/// Metal working set (30 November, `VICTORY_TRACE_SAMPLED`), the 2 GiB budget left the heaps that
+/// heap-indexing work bound with cleared entries for about 43,500 given-up textures, because the
+/// copies the GPU writes held about 2,000 of the 2,048 MiB. With no budget the copies came to
+/// 10,064 MiB (7,908 MiB sampled), under that Mac's 13,789 MiB figure, and no entry was cleared by
+/// the budget. A Mac whose working set leaves less keeps the 2 GiB.
+pub fn texture_budget_on(var: Option<&str>, suggested: u64) -> u64 {
     match var.map(str::trim) {
-        None | Some("") => DEFAULT_TEXTURE_BUDGET,
+        None | Some("") => DEFAULT_TEXTURE_BUDGET.max(suggested),
         Some(v) => v.parse::<u64>().map_or(0, |mb| mb << 20),
     }
 }
@@ -4211,17 +4273,36 @@ impl<B: PresentBackend> Title<B> {
         if !self.release_pages || self.budget.limit == 0 || self.budget.live > self.budget.limit {
             return;
         }
+        // What is released already, summed once: `release_pages` sums the released copies for
+        // its limit at every call, and this pass offered it every idle copy at every sync. Under a
+        // budget the world's copies fit in (30 November: some 31,000 copies, 3 GiB released, the
+        // limit), that was 850 ms of each world frame under the host's lock (`jobs_ms`).
+        let mut released = self.released_bytes();
+        if released >= self.release_limit {
+            return;
+        }
         let (quiet_secs, quiet_frames) = (release_seconds(), release_frames());
-        let keys: Vec<usize> = self
+        let mut keys: Vec<(usize, u64)> = self
             .textures
             .iter()
             .filter(|(k, t)| {
                 !self.released.contains_key(k)
                     && !self.budget.named.contains_key(k)
+                    && !t.zero_copy
+                    && !t.gpu_written
                     && idle_enough(now, t.last_used_at, t.last_frame, frame, quiet_secs, quiet_frames)
             })
-            .map(|(&k, _)| k)
+            .map(|(&k, t)| (k, t.info.size as u64))
             .collect();
+        // Within the limit, in the map's order as before.
+        keys.retain(|&(_, size)| {
+            let fits = released.saturating_add(size) <= self.release_limit;
+            if fits {
+                released += size;
+            }
+            fits
+        });
+        let keys: Vec<usize> = keys.into_iter().map(|(k, _)| k).collect();
         // `VICTORY_TRACE_RELEASE_RSS`: whether giving pages back frees any RAM. The pool's Metal
         // buffer maps the same pages (`newBufferWithBytesNoCopy`), which may keep them resident.
         let trace = env_set!("VICTORY_TRACE_RELEASE_RSS") && !keys.is_empty();
@@ -4354,6 +4435,61 @@ impl<B: PresentBackend> Title<B> {
         r.under_copies = self.memory_under_copies().0;
         r.duplicate_copies = self.duplicate_copies().0;
         r
+    }
+}
+
+/// What a sampled title texture holds when a submission is encoded (`VICTORY_TRACE_SAMPLED`,
+/// [`Title::sampled_state`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SampledState {
+    /// No copy: a descriptor named it while the budget was spent and no submission has made it.
+    Deferred,
+    /// No copy: the budget gave it up and nothing has made it again.
+    Evicted,
+    /// No copy yet, and neither of those.
+    Pending,
+    /// Another texture's copy, which this key shares ([`Title::share_texture`]).
+    Shared,
+    /// Not a texture the host knows.
+    Unknown,
+    /// Sampled where the title wrote it.
+    ZeroCopy,
+    /// A render target, depth or unordered-access texture: the GPU's contents.
+    Written,
+    /// Its title pages were given back; the copy holds the bytes.
+    Released,
+    /// Made but not uploaded yet: Metal's fresh (zero) texels.
+    NotUploaded,
+    /// Its last upload was all zeros.
+    Blank,
+    /// Made without its first `n` levels, which had no mapped page.
+    Trimmed(usize),
+    /// Its last read met an unmapped or protected range (zeros there).
+    Partial,
+    /// A mip chain whose top level was all zeros at its last upload.
+    TopMipZero,
+    /// Uploaded whole.
+    Uploaded,
+}
+
+impl SampledState {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Deferred => "deferred",
+            Self::Evicted => "evicted",
+            Self::Pending => "pending",
+            Self::Shared => "shared",
+            Self::Unknown => "unknown",
+            Self::ZeroCopy => "zero_copy",
+            Self::Written => "written",
+            Self::Released => "released",
+            Self::NotUploaded => "not_uploaded",
+            Self::Blank => "blank",
+            Self::Trimmed(_) => "trimmed",
+            Self::Partial => "partial",
+            Self::TopMipZero => "top_mip_zero",
+            Self::Uploaded => "uploaded",
+        }
     }
 }
 

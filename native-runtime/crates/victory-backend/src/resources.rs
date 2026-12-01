@@ -177,6 +177,9 @@ pub struct ViewDesc {
     pub mips: (usize, usize),
     /// First slice, count.
     pub slices: (usize, usize),
+    /// Seen as a cube (six slices) or an array of cubes (a multiple of six): a title's cube view
+    /// of a 2D texture array. Sampling takes a direction then, not coordinates and a slice.
+    pub cube: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

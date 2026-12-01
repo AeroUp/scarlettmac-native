@@ -156,14 +156,16 @@ pub(crate) fn with_title<R>(f: impl FnOnce(&mut MetalTitle) -> R) -> Option<R> {
         let (gpu_optimal, standard) = console.title_memory();
         match Metal::new_for_title((gpu_optimal + standard) as u64) {
             Ok(metal) => {
-                let budget =
-                    super::textures::texture_budget(std::env::var("VICTORY_METAL_TEXTURE_BUDGET_MB").ok().as_deref());
-                let idle_frames =
-                    super::textures::idle_frames(std::env::var("VICTORY_TEXTURE_IDLE_FRAMES").ok().as_deref());
                 let suggested = super::textures::suggested_texture_budget(
                     metal.recommended_working_set(),
                     (gpu_optimal + standard) as u64,
                 );
+                let budget = super::textures::texture_budget_on(
+                    std::env::var("VICTORY_METAL_TEXTURE_BUDGET_MB").ok().as_deref(),
+                    suggested,
+                );
+                let idle_frames =
+                    super::textures::idle_frames(std::env::var("VICTORY_TEXTURE_IDLE_FRAMES").ok().as_deref());
                 tracing::info!(
                     console = console.name(),
                     title_memory_mib = (gpu_optimal + standard) / (1 << 20),
@@ -397,6 +399,9 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         if t.ensure_queue(queue as usize).is_err() {
             t.let_named_go(named);
             return;
+        }
+        if super::sampled_trace::enabled() {
+            super::sampled_trace::note_submission(t, segments.iter().map(|(l, _)| l));
         }
         if unlocked {
             t.submit_synced(queue as usize, segments);

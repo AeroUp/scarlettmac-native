@@ -590,6 +590,20 @@ fn static_sampler_descriptor(w: &[u32; 10]) -> Retained<MTLSamplerDescriptor> {
     sd
 }
 
+/// The type of a texture view over a texture of type `ty`, `width` by `height`, with `slices`
+/// slices: the texture's own, or for a `cube` view of a 2D array (or a cube) a cube or an array of
+/// cubes. A cube view needs square slices in sixes.
+fn cube_view_type(cube: bool, ty: MTLTextureType, width: usize, height: usize, slices: usize) -> Result<MTLTextureType, String> {
+    if !cube {
+        return Ok(ty);
+    }
+    let array = matches!(ty, MTLTextureType::Type2DArray | MTLTextureType::TypeCube | MTLTextureType::TypeCubeArray);
+    if !array || width != height || slices == 0 || slices % 6 != 0 {
+        return Err(format!("a cube view of {slices} slices of a {width}x{height} {ty:?} texture"));
+    }
+    Ok(if slices == 6 { MTLTextureType::TypeCube } else { MTLTextureType::TypeCubeArray })
+}
+
 fn static_sampler(
     dev: &ProtocolObject<dyn MTLDevice>,
     w: &[u32; 10],
@@ -1342,6 +1356,10 @@ impl ResourceBackend for Metal {
                 v.mips, v.slices
             ));
         };
+        // A cube view of a 2D array: six square slices are one cube, more (a multiple of six) an
+        // array of them. Sampled through the array's own type, a cube's direction would be read as
+        // coordinates and a slice.
+        let ty = cube_view_type(v.cube, ty, t.tex.width(), t.tex.height(), layers.length)?;
         // SAFETY: the ranges are inside the texture.
         let tex = unsafe {
             match stencil {
@@ -4352,6 +4370,7 @@ mod render_target_tests {
             format: Format::Rgba8Unorm,
             mips: (1, 1),
             slices: (1, 1),
+            cube: false,
         }).expect("narrowed render target");
         assert_eq!((target.tex.width(), target.tex.height()), (4, 4));
 
@@ -5465,7 +5484,7 @@ mod heap_usage_tests {
         m.write_texture(&heap, 2, &b, 0.0);
         m.write_texture(&heap, 3, &c, 0.0);
         // A view of `c` is `c`'s memory: one allocation, its latest use theirs.
-        let view = m.create_texture_view(&c, &ViewDesc { format: Format::Rgba8Unorm, mips: (0, 1), slices: (0, 1) }).unwrap();
+        let view = m.create_texture_view(&c, &ViewDesc { format: Format::Rgba8Unorm, mips: (0, 1), slices: (0, 1), cube: false }).unwrap();
         m.write_texture(&heap, 4, &view, 0.0);
         // `a` is named by entries last used at frames 10 and 50, `b` at 20, `c` never, its view at 5.
         let mut all = m.heap_allocations(&heap, &[10, 50, 20, 0, 5, 0, 0, 0]).unwrap();
@@ -5830,3 +5849,127 @@ mod release_tests {
     }
 }
 
+
+#[cfg(test)]
+mod cube_view_tests {
+    use super::*;
+    use objc2_foundation::NSString;
+
+    /// Samples `bound` through an argument buffer's `texturecube` (as a heap entry shows a texture
+    /// to a translated shader: its resource ID) along the six axes +x -x +y -y +z -z, and returns
+    /// the red channel of each (0-255).
+    fn sample_axes(m: &Metal, bound: &ProtocolObject<dyn MTLTexture>) -> [u32; 6] {
+        const SRC: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct Entry { texturecube<float> cube; };
+kernel void probe(constant Entry &entry [[buffer(0)]],
+                  sampler s [[sampler(0)]],
+                  device uint *out [[buffer(1)]]) {
+    const float3 axes[6] = { float3(1, 0, 0), float3(-1, 0, 0), float3(0, 1, 0),
+                             float3(0, -1, 0), float3(0, 0, 1), float3(0, 0, -1) };
+    for (int i = 0; i < 6; i++) {
+        out[i] = uint(round(entry.cube.sample(s, axes[i]).x * 255.0));
+    }
+}
+"#;
+        let lib = m
+            .dev
+            .newLibraryWithSource_options_error(&NSString::from_str(SRC), None)
+            .map_err(|e| e.localizedDescription().to_string())
+            .expect("the probe compiles");
+        let f = lib.newFunctionWithName(&NSString::from_str("probe")).expect("probe");
+        let pso = m.dev.newComputePipelineStateWithFunction_error(&f).expect("the probe pipeline");
+        let s = m
+            .create_sampler(&SamplerDesc {
+                min: Filter::Nearest,
+                mag: Filter::Nearest,
+                mip: Filter::Nearest,
+                address: [Address::Clamp; 3],
+                border_color: BorderColor::TransparentBlack,
+                max_anisotropy: 1,
+                compare: Compare::Never,
+            })
+            .unwrap();
+        let entry = m.dev.newBufferWithLength_options(8, MTLResourceOptions::StorageModeShared).unwrap();
+        let id = resource_id(bound.gpuResourceID());
+        // SAFETY: the buffer holds 8 bytes: the entry's one resource ID.
+        unsafe { entry.contents().as_ptr().cast::<u64>().write(id) };
+        let out = m.dev.newBufferWithLength_options(24, MTLResourceOptions::StorageModeShared).unwrap();
+        let q = m.dev.newCommandQueue().unwrap();
+        let cb = q.commandBuffer().unwrap();
+        let e = cb.computeCommandEncoder().unwrap();
+        e.setComputePipelineState(&pso);
+        // SAFETY: the kernel's argument indices, and one thread, as the probe declares them.
+        unsafe {
+            e.setBuffer_offset_atIndex(Some(&entry), 0, 0);
+            e.setBuffer_offset_atIndex(Some(&out), 0, 1);
+            e.setSamplerState_atIndex(Some(&s.0), 0);
+            e.useResource_usage(ProtocolObject::from_ref(bound), MTLResourceUsage::Read);
+        }
+        e.dispatchThreads_threadsPerThreadgroup(
+            MTLSize { width: 1, height: 1, depth: 1 },
+            MTLSize { width: 1, height: 1, depth: 1 },
+        );
+        e.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        let ptr = out.contents().as_ptr().cast::<u32>();
+        // SAFETY: the GPU wrote the kernel's six results there.
+        std::array::from_fn(|i| unsafe { *ptr.add(i) })
+    }
+
+    /// A 2D array of `slices` 4x4 RGBA8 slices, slice `i` all `10 * (i + 1)` in red.
+    fn faces(m: &Metal, slices: usize) -> Texture {
+        let mut d = TextureDesc::d2(Format::Rgba8Unorm, 4, 4);
+        d.dim = TexDim::D2Array;
+        d.depth_or_layers = slices;
+        let t = m.create_texture(&d).unwrap();
+        for slice in 0..slices {
+            let red = 10 * (slice as u8 + 1);
+            m.upload_texture(&t, 0, slice, &[red, 0, 0, 255].repeat(16), 16, 0);
+        }
+        t
+    }
+
+    /// A title's cube view of six slices of a 2D array is a cube on the host: a direction along
+    /// each axis reads its face (D3D's face order +x -x +y -y +z -z is the slice order). The array
+    /// itself, which every cube view used to show, does not sample as a cube.
+    #[test]
+    fn a_cube_view_samples_each_face_by_direction() {
+        let m = Metal::new().expect("Metal device");
+        let t = faces(&m, 12);
+        let view = |slices, cube| ViewDesc { format: Format::Rgba8Unorm, mips: (0, 1), slices, cube };
+        let cube = m.create_texture_view(&t, &view((0, 6), true)).expect("a cube view");
+        assert_eq!(cube.tex.textureType(), MTLTextureType::TypeCube);
+        assert_eq!(sample_axes(&m, &cube.tex), [10, 20, 30, 40, 50, 60]);
+        // The second cube of the array: its first face is slice 6.
+        let second = m.create_texture_view(&t, &view((6, 6), true)).expect("a cube view");
+        assert_eq!(sample_axes(&m, &second.tex), [70, 80, 90, 100, 110, 120]);
+        // Both cubes, as an array of cubes.
+        let both = m.create_texture_view(&t, &view((0, 12), true)).expect("a cube array view");
+        assert_eq!(both.tex.textureType(), MTLTextureType::TypeCubeArray);
+        // The plain array view, as before: not a cube, and not its faces.
+        let array = m.create_texture_view(&t, &view((0, 6), false)).unwrap();
+        assert_eq!(array.tex.textureType(), MTLTextureType::Type2DArray);
+        let read = sample_axes(&m, &array.tex);
+        println!("a 2D array sampled as a cube reads {read:?}");
+        assert_ne!(read, [10, 20, 30, 40, 50, 60], "the array does not sample as the cube");
+    }
+
+    /// A cube view needs square slices in sixes; anything else is refused (the host then shows
+    /// the slices as they are).
+    #[test]
+    fn a_cube_view_needs_square_slices_in_sixes() {
+        assert_eq!(cube_view_type(false, MTLTextureType::Type2D, 4, 2, 1), Ok(MTLTextureType::Type2D));
+        assert_eq!(cube_view_type(true, MTLTextureType::Type2DArray, 4, 4, 6), Ok(MTLTextureType::TypeCube));
+        assert_eq!(cube_view_type(true, MTLTextureType::Type2DArray, 4, 4, 18), Ok(MTLTextureType::TypeCubeArray));
+        assert!(cube_view_type(true, MTLTextureType::Type2DArray, 4, 4, 5).is_err());
+        assert!(cube_view_type(true, MTLTextureType::Type2DArray, 4, 2, 6).is_err());
+        assert!(cube_view_type(true, MTLTextureType::Type2D, 4, 4, 1).is_err());
+        let m = Metal::new().expect("Metal device");
+        let t = faces(&m, 5);
+        let view = ViewDesc { format: Format::Rgba8Unorm, mips: (0, 1), slices: (0, 5), cube: true };
+        assert!(m.create_texture_view(&t, &view).is_err());
+    }
+}

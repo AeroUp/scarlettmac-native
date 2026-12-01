@@ -721,6 +721,7 @@ Off by default, environment variables of the host process. The native host's swi
 - `VICTORY_TRACE_WRITES=1`: on macOS, a warning for every bottom-of-pipe value write a list records (value, address, whether a pool holds it, the list), every memory-value wait (address, comparison, reference, the list) and every `ExecuteCommandLists` (queue and lists): which list of which queue owes the word another queue waits for. About 100 lines a world frame. Without it, a value write the host has to drop (its address in no mapped pool, or not preparable) is still a warning, once per page (`native host drops a value write`): a queue may wait for that word for good.
 - `VICTORY_TRACE_FREED=1`: names host and GPU uses of title memory the title's allocator has freed. `XMemAllocDefault` notes every range it hands out, `XMemFreeDefault` the ones it takes back (the block header holds the size), and `Host::resolve` — the way every host and GPU use of title memory begins — logs any range it is asked to map that overlaps a freed span, with both ranges and a serial. Part-reuse leaves the freed ends beside it. What it cannot see: the title can hook the allocator, and pools it sub-allocates inside a live block free and reuse memory without any call here; this names the `XMem`-granularity class only (#339: a host copy or a GPU write into freed memory, one candidate for the corrupted pool links).
 - `VICTORY_TRACE_RELEASE_RSS=1`: on macOS, each batch of decoded copies whose title pages are released logs `released_mib` beside the process's resident size and `phys_footprint` change across it: whether releasing frees RAM (see "Title pages given back to the OS").
+- `VICTORY_TRACE_SAMPLED=1`: on macOS, once a second, `sampled textures:` what the texture views each submission's tables name held when it was encoded: views, distinct textures and MiB by state (`deferred`, `evicted`, `pending`: no copy, read as zeros; `not_uploaded`; `blank`, its last upload all zeros; `trimmed`, made without leading levels that had no mapped page; `partial`; `top_mip_zero`; `uploaded`; `zero_copy`; `written`, the GPU's own; `released`; `shared`, another texture's copy), the formats of the states that are not `uploaded`, `written` or `zero_copy`, how many levels the trimmed ones lack, the views asking for a minimum LOD clamp or a first mip past 0, the view and texture dimensions, the cube views by state and format, the swizzle modes, and the layouts the host cannot address. For the heaps that heap-indexing work binds (shaders that index the heap themselves, which no table names): that work's count, the textures those heaps show, and their entries cleared now with the textures behind them and how many of those the texture budget gave up (a shader reading one reads transparent black). It also logs the first 48 distinct heap samplers by filter, LOD range, bias and anisotropy (the host's sampler takes no LOD range). Off unless set; it walks each submission's tables again.
 - `VICTORY_TRACE_TEXTURE_SYNC=1`: on macOS, once a second, what keeping the host's textures in step with title memory cost (`texture sync in the last ..`): the submissions that read textures (batches), the textures and MiB they read (those never uploaded before, those read and found unchanged, the blank ones, those with memory that could not be read at once), the time under the host's lock (probing the hot textures, with how many of them went to be read whole; probing the blank ones; uploading), the time the submitting thread spent reading without the lock and the reading threads' time by step (read, hash, detile), and the placements that replaced another at their address (with how many of those had been at that address before). See "Texture sync without the host's lock". It also logs the texture budget once a second (`host texture copies: ..`; "A byte budget on host texture copies" below), whose size `VICTORY_METAL_TEXTURE_BUDGET_MB=<n>` sets (off unless set), and with `VICTORY_TEXTURE_IDLE_FRAMES=<n>` how many frames a copy may go unused before it is given up (off unless set); the line separates what a heap entry shows from what the budget may take, and how much of that only entries no work in flight can read yet (the copies a bindless title leaves pinned). The figures are logged with the budget off too.
 - `VICTORY_TRACE_TEX_SYNC=1`: every 64 presents, one `tex sync reasons` line splitting the bytes the submissions read whole (the frame line's `tex_mb`) by why each texture was listed: `first` (never uploaded), `scanner` (the scanner thread saw its memory change), `probe` (a hot or blank texture's probe did), `partial` (its last whole read met unmapped pages), `copy-back` (`VICTORY_TEXTURE_BACK` wrote it back) and `other` (a copy given up and made again, a trimmed one whose fine mips were mapped), each as `count/MiB`. Then the bytes by what the reads found: `changed` (not what the host texture held), `same`, `streamed` (a host writer such as DirectStorage wrote it since the last read), `gpu_overlap` (its memory overlaps a title-memory range GPU work wrote this window or the last: a dispatch's unordered-access buffer views, a buffer copy or fill, a texture download, a zero-copy texture the GPU wrote) and `dup` (another texture over overlapping memory was read in the same frame); the scanner's backlog (`count/MiB` still marked changed); and the five textures with the most bytes read: key, title address (for `VICTORY_WATCH_TITLE`), MiB and reads, how many found a change or a host write, the main reason, size, DXGI format, dimensions, mips, tiling, render target or UAV, `streak` (frames in a row read, and the window's longest), `distinct` (contents among its last eight reads: 2 of 8 is two contents alternating), `gpu_overlap`, and the other host copies over its memory (all, GPU-written, zero-copy). Use it with `VICTORY_TRACE_FRAME=1`, whose `frame texture sync reasons` line has the coarse split per frame.
 - `VICTORY_TARGET_SYNC_NAMED=1`: a texture the title made for the GPU to write (render target, depth, unordered access) whose host copy the GPU has not written takes a change the scanner or a probe found in its title memory only at a submission that names it (`textures::waits_for_name`); until then the change stays marked. A submission names a texture through the records of the tables its draws and dispatches bind (shader-resource and unordered-access views), and through what its commands use outside the tables (`textures::command_textures`, matched to the host texture or one of its target views): a draw's colour and depth targets, a clear, and the source and destination of a texture copy, a resolve, an upload from a buffer or a download into one. A held change is also read when the GPU first writes the texture (`Title::read_held_change`): a draw is made the GPU's at the first submission after it is recorded, and a copy's destination when it is recorded, which need not be the submission that names it, and from then on the host copy is no longer filled from title memory, so a draw that loads or blends onto it, or a partial clear or copy into it, starts from the title's bytes. Off by default. Meant for the world's 3840x2160 targets nothing draws, whose memory the title's transient buffers rewrite every frame ("What a world frame's texture reads are"). Shortcut: a shader that indexes the heap itself does not name a texture, so a target only such a shader samples keeps its last content until a table or a command names it or the GPU writes it. `VICTORY_TRACE_TEXTURE_SYNC` counts the changes left waiting and those read at the GPU's first write.
@@ -1458,10 +1459,16 @@ A placement can also cover another's memory without sharing its title address: t
 pool pages mapped at two virtual addresses. The host indexes each live placed texture by its pool
 chunks as well (`PoolTable::pool_ranges`, `Title::placed_pools`), and a placement overlapping
 another by title address or by pool pages marks the older copy `covered` (`Title::give_up_overlapped`)
-at the current GPU epoch. Once nothing uses it, `Title::give_up_covered` gives it up; under a byte
-budget (`VICTORY_METAL_TEXTURE_BUDGET_MB`) it also takes one a stale heap entry still shows, and
+at the current GPU epoch. Once nothing uses it, `Title::give_up_covered` gives it up; *over* the
+byte budget (`VICTORY_METAL_TEXTURE_BUDGET_MB`) it also takes one a stale heap entry still shows, and
 clears that entry, once every GPU epoch queued before it was covered has retired
-(`Title::retire_gpu_epochs`). A covered copy a descriptor mirror or a table scan realizes again
+(`Title::retire_gpu_epochs`). Under the budget such a copy stays, as with no budget (30 November):
+the title still reads covered copies through the heaps its shaders index, and a cleared entry
+reads transparent black. With a 13.8 GiB budget and 7.3 GiB of copies, a Series S world gave up
+73,576 covered copies in a run, made 29,715 of them again because a table named them, and left the
+heaps that heap-indexing work bound with cleared entries for about 24,800 given-up textures at any
+time (`VICTORY_TRACE_SAMPLED`); with no budget, none. Test:
+`a_covered_copy_a_heap_shows_stays_under_the_budget`. A covered copy a descriptor mirror or a table scan realizes again
 while an overlapping placement is still live (`Title::covered_evicted`) is marked covered again, so
 it is not left resident beside the placement that replaced it (#8, #430: 11,400 covered copies
 pinned in descriptor heaps held a 16 GB Mac out of memory).
@@ -1480,7 +1487,7 @@ title released the texture. Nothing bounded their total: on a 16 GB M4, Series S
 about 13,000 copies during the first load after the menus while the footprint grew about 7.6 GB,
 and Metal then failed ordinary command buffers with `kIOGPUCommandBufferCallbackErrorOutOfMemory`.
 
-* **The budget.** A small decoded pool, 512 MiB by default (`DEFAULT_TEXTURE_BUDGET`), because a
+* **The budget.** A small decoded pool, 2 GiB by default (`DEFAULT_TEXTURE_BUDGET`; see below for a Mac with more room), because a
   texture Metal can address is sampled straight from title memory and holds none (the next
   subsection): the target is a total footprint near the console's (8 GB on a Series S), and the
   decoded copies are hundreds of MiB, not the title's memory.
@@ -1491,6 +1498,21 @@ and Metal then failed ordinary command buffers with `kIOGPUCommandBufferCallback
   host's own allocations and the app, at least 1536 MiB (`MIN_TEXTURE_BUDGET`); it is an upper
   bound, not the target. On the 18 GB M3 Pro the Series S runs of 27 November were on that is
   2453 MiB (working set 13,639, title 7,776). A copy counts its size in title memory.
+  **Unset, the budget is the larger of 2 GiB and that figure** (`texture_budget_on`, 30
+  November). The title's shaders index its descriptor heaps themselves, and a copy the budget gives
+  up while a heap entry shows it reads as transparent black ("What may go" below). In a Series S
+  world on a Mac with a 28,753 MiB working set, the 2 GiB budget was held by the copies the GPU
+  writes (about 2,000 MiB of render targets, depth and unordered-access textures), so the copies
+  filled from title memory were given up almost as soon as they were made: the heaps that
+  heap-indexing work bound (5,600 to 7,500 draws and dispatches a second) had cleared entries for
+  about 43,500 given-up textures at any time, and 100,519 copies were given up while an entry
+  showed them over the run (`VICTORY_TRACE_SAMPLED`, `VICTORY_TRACE_TEXTURE_SYNC`). With no budget
+  the copies came to 10,064 MiB (7,908 MiB of BC mip chains and other copies filled from title
+  memory), the heaps showed about 28,900 textures with none cleared by the budget, the footprint
+  was 20.4 GB against 14.9 GB, and world frames were as slow as before (median 800 against
+  756 ms). That Mac's figure is 13,789 MiB, which the world's copies fit under. A Mac whose
+  figure is under 2 GiB (16 GB, Series S) keeps 2 GiB and the trade; `VICTORY_METAL_TEXTURE_BUDGET_MB=2048`
+  restores the fixed budget anywhere.
 * **When a copy is made.** A descriptor write realized a copy immediately (`glue::mirror`), and a
   world's heaps name every texture the title's streamer has resident, far more than a frame draws
   with: in the run of 27 November 22:23 the live copies were 5.4 GB against the 3 GB budget while
@@ -1607,7 +1629,11 @@ and Metal then failed ordinary command buffers with `kIOGPUCommandBufferCallback
   (3 GiB by default) across the copies, counted from what is out. The fault path's page set holds
   4 GiB of pages, and a page made `PROT_NONE` but not in the set would fault into the loader's
   handler rather than ours — a crash instead of a restore — so `release_pages` refuses the release
-  that would cross the cap. The memory line counts `streamed_mib` (decoded bytes the streamer
+  that would cross the cap. The pass over idle copies sums what is out once and stops at the cap
+  (30 November): it offered every idle copy to `release_pages`, which sums the released copies at
+  each call, and once a world's copies fit under the budget (some 31,000 copies, the 3 GiB cap
+  reached) that took about 850 ms of every world frame under the host's lock (`jobs_ms` with
+  `VICTORY_TRACE_LOCK=1`). The memory line counts `streamed_mib` (decoded bytes the streamer
   filled), split into `streamed_detiled_mib` (only the console's swizzle kept them from being
   sampled in place) and `streamed_bcpack_mib` (unpacked from BCPack/BCn), `streamed_total_mib`
   (bytes host writers wrote since the start), `streamed_released_mib` (given back at the upload),
@@ -1932,6 +1958,19 @@ copies per new byte in the last 12 s, until macOS ran out of memory (#301). Two 
 #### Texture views over 2D arrays
 
 Object and placed `TEXTURE2DARRAY` SRVs select the requested mip levels and array slices.
+`TEXTURECUBE` and `TEXTURECUBEARRAY` SRVs are cube views on the host (`ViewDesc::cube`, a Metal
+`TypeCube` view of the 2D array): six faces from slice 0, or for an array of cubes the six from
+the view's first face. The translator declares every cube image a `TextureCube` and leaves out a
+cube array's slice (`cube_direction`), so an array of cubes is shown as its first cube rather than
+as a `TypeCubeArray`, which a program declaring a cube is not promised to sample.
+`VICTORY_CUBE_VIEWS=0` binds the 2D array as before (for an A/B). They used to bind the array itself, and a shader sampling a cube by
+direction then read the first face whatever the direction (measured on an M3 Pro:
+`cube_view_tests` in `victory-metal` reads `[10, 10, 10, 10, 10, 10]` from a 2D array whose six
+faces are 10 to 60 along +x -x +y -y +z -z, and the faces through a cube view). A Series S world
+binds about 150 cube views and 18 cube array views a second through tables (`VICTORY_TRACE_SAMPLED`,
+`view_and_texture_dimensions` 9 and 10 over 2D arrays); what they hold, reflections or lighting
+probes, is not traced. A cube view of slices that are not square or not in sixes is refused by
+Metal and the host shows the slices as before.
 UAVs select one mip and the requested slices. Level 0 and slice 0 of the Metal view refer to
 the first mip and slice in the descriptor. A count of `UINT_MAX` includes the remaining mips
 or slices from that starting index. The host refuses an array view with an empty range.
